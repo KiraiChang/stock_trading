@@ -83,6 +83,24 @@
 * **上版後的確認**：當天收盤後只確認正常路徑——`daily_close` 照常、`symbols_total` 大於 0，緊接一筆 `sr_zone_verify` 成功，log ⛔ 沒有 `watchlist fetch failed`。
 * **回滾**：換回上版前標記的 image（即 I-139 的版本），⛔ 不用動 DB；init 上的 I-141 要在下次部署前 revert。
 * 上版後⛔ 不需要特別觀察：只有讀不到自選清單時才會走到，正常情況看不到差別。
+* ✅ **上版紀錄（2026-11-30，live `2e0bf1d` → `f64ace8`）**：
+  * **時段改到 15:12～15:50**：14:05～14:50 錯過了；15:00 收盤批次之前⛔ 不能上，所以當天的 `daily_close` 跑的是舊版（I-139），第一個走新程式的變成當晚的排程，收盤後的確認延到 12-01。
+  * **合併**：11-30 早上 I-139 的確認通過後才合併（merge commit `f64ace8`，父 commit 是 `c53a00d`、`3ef00a4`），tree `3e3a380cfd33`；除了 docs，跟 `i141` 完全相同；`i140` ⛔ 沒有合併；`backend/scripts/test.sh` 在 `i141` 工作區通過。
+  * **部署前**（15:07:31）：所有工作表都沒有執行中或排隊中的工作（`job_runs` running，回測、籌碼同步、日 K 回補、模型訓練、SR 評估的 pending／running 都是 0）；
+    15:00 `daily_close` `success`（11 檔，15:02:00 結束）、`sr_zone_verify` `success`（433，15:02:36 結束）；盤中 55 輪；migration 80；`deploy.sh` sha `abcf1c019b25`，`--preflight` 通過；
+    image：backend `982d1d8e3f36`、python-server `e61c90d7c6b6`、python-worker `b5c67d329690`（I-139 的版本）；`StartedAt` 11-27 14:08:03（台北）；`Config.Env` 50 行、雜湊 `a4eccbc0aa79`；
+    backend 執行檔 `6e083f1cb457`；前端入口 `index-0Wfo9j7j.js`；log 的 `watchlist fetch failed` 0 次。
+    live 改過的排程時間：`CHIP_SYNC_CRON` 22:00、`SR_ANALYSIS_CHIP_CRON` 23:00、`SR_ANALYSIS_CRON` 17:00、`EVALUATION_UNIVERSE_CRON` 16:00、`CORPORATE_ACTION_CRON` 06:30、`DELISTING_CRON` 07:00；`SR_EVALUATION_CRON` ⛔ 沒有改（預設 22:30）。
+  * **回滾標籤**：三個 `pre-i141`，ID 跟部署前的 image 一致。
+  * **部署**：15:08:44 再確認一次所有工作表都是 0，接著跑 `deploy.sh`。⚠️ **比 15:12 的時段早了約 3 分半**（指令的檢查條件只寫了 15:50 之前、漏了 15:12 之後），
+    但收盤批次 15:02:36 就全部結束，`down` 約在 15:11～15:12，⛔ 沒有打斷任何工作。`git pull` `2e0bf1d..f64ace8`，用新 image 檢查設定 `config ok (production=true)`，
+    readiness 第 1 次確認就通過，`deploy rc=0`。新 backend 啟動 **2026-11-30 15:12:09（台北）**。
+  * **部署後**（15:12:43）：git `f64ace8`；三個服務 `running`、RestartCount 0，image：backend `beb8cfa48022`、python-server `96ab43b2a2b2`、python-worker `c0e900b67814`；
+    `Config.Env` 50 行、雜湊 `a4eccbc0aa79`（⛔ 沒有變）；backend 執行檔 `f411f10a2fb1`；log 的 `redis connected`＋`scheduler started` 2 行、設定契約錯誤 0、panic 0、`"version":80`；
+    前端入口 `index-0Wfo9j7j.js`（⛔ 沒有變）；migration 80；所有工作表都是 0；python `/health` 回 ok。
+  * **python 的 image 又換了 ID**（重新 build、`python/` ⛔ 沒有改）：新舊 image 核對都是 `libgomp1` `14.2.0-19`、`/app` 檔案雜湊 `fff301889a12`、`pip freeze` 雜湊 `cd18f89342f1`，內容⛔ 沒有變。
+  * **還沒做的**：12-01 15:05 之後確認 11-30 15:10 以後的排程——當晚 16:00、17:00、22:00 `chip_daily_sync`（`symbols_total` 大於 0）、22:30、23:00，
+    12-01 的 `pre_market`、盤中 55 輪、15:00 `daily_close`（`symbols_total` 大於 0）與緊接的 `sr_zone_verify`；log 的 `watchlist fetch failed` 與兩種 unavailable 都是 0 次、`redis connected` 1 次。
 
 ## 九、實作備註（2026-11-24）
 

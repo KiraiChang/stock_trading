@@ -231,7 +231,10 @@
     `libgomp1` `14.2.0-19`、`/app` 檔案雜湊 `fff301889a12`、`pip freeze` 雜湊 `cd18f89342f1`，跟 dev 的 python image 也相同。所以內容⛔ 沒有變，⛔ 不需要回滾。
   * **畫面**：排程頁有「交易日與臨時休市」面板、顯示交易日；首頁自選清單⛔ 沒有出現「今日休市」（當天是交易日）。⛔ 沒有在 live 試設定或取消。
   * **第一個排程之後**：15:00 `daily_close` `success`、15:02 `sr_zone_verify` `success`（⛔ 不是 `skipped`）；`redis connected` 1 次；`trading calendar unavailable`、`trading day override unavailable` 都是 0 次；當天 `market_closed` 0 筆。
-  * **還沒做的**：第一個週末（11-28、11-29）與第一個交易日（11-30）的確認照下面原本的安排（`pre_market` 與盤中照常、`market_closed` 0 筆、兩種 unavailable 都是 0 次）；週末的首頁應該顯示「今日休市（週末）」。
+  * ✅ **第一個週末與第一個交易日**（2026-11-30 09:54 live 唯讀查詢）：11-28、11-29 只有 `delisting_reconcile` 與 `stock_symbol_sync`，都是 `success`（盤前、盤中、收盤本來就只排週一到週五）；
+    11-30 `pre_market` `success`（⛔ 不是 `skipped`）、盤中 09:00～09:50 共 11 輪全部 `success`、`corporate_action_sync` 照常；當天 `market_closed` 0 筆、`market_day_overrides` 0 筆、running 0；
+    backend 週末⛔ 沒有重啟（`StartedAt` 還是 11-27 14:08:03、RestartCount 0），`redis connected` 1 次，兩種 unavailable 與 panic 都是 0 次。週末首頁的「今日休市（週末）」⛔ 沒有在 live 看過，由元件測試與 dev 驗收涵蓋。
+    同日 15:00 `daily_close` `success`（11 檔）、15:02 `sr_zone_verify` `success`，之後 I-141 上版（見 I-141 計畫書第八節）。
 * **上版安排**（2026-11-24 準備）：預定 **11-28（週六）08:45 之後**，在 I-123 新版窗口（11-23～11-27）的交接做完之後；live 從 `941f11e` 拉到當時 init 的 HEAD
   （上版前在 dev 核對：`941f11e` 之後除了 docs 只有本案的程式與前端；`i140` 分支⛔ 不能已經合併進 init）。程序照 T-088 那次（部署前檢查 → 回滾標籤 `pre-i139` → `deploy.sh` → 部署後確認），設定鍵、compose、`deploy.sh`、python 都⛔ 沒有改。
   部署後要看到：migration 80、`market_day_overrides` 存在且 0 筆、前端入口換成新版、`/api/v1/market-day-overrides` 未帶 token 回 401（換版前 404）、首頁自選清單顯示「今日休市（週末）」；

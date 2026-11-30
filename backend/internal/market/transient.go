@@ -10,7 +10,8 @@ import (
 	"syscall"
 )
 
-// 暫時性錯誤的判定（I-123～I-126 計畫書 docs/plans/i123-i126-job-retry.md「3.1」）。
+// 暫時性錯誤的判定（I-123～I-126，已收斂；現況規格見 docs/architecture/data-pipeline.md「失敗後的自動重跑」，
+// 計畫書原文 git show 81deced:docs/plans/i123-i126-job-retry.md 的「3.1」）。
 //
 // **只認型別、⛔ 不比對訊息文字**：訊息文字是給人與 log 看的，改一個字就會讓判定靜默失效；
 // 型別判定則由編譯器與測試守住。joberr.Classify 走的是另一條路（為了安全的使用者可見字串，

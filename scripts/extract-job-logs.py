@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """I-122 的 E2：取出 `job_runs` 時間窗內的 backend log，遮罩並驗證之後才寫檔。
 
-規格：`docs/plans/i122-live-batch-failures.md`「三」E2（順序寫死的 1～7）與「十二」實作備註。
+規格：I-122 的計畫書（已收斂刪除，原文 `git show 81deced:docs/plans/i122-live-batch-failures.md`）「三」E2（順序寫死的 1～7）與「十二」實作備註；
+做法摘要在 `docs/development-workflow.md`「live 排程失敗的唯讀查證」。
 
 ⚠️ **這支工具會在記憶體裡經手含 secret 的原始 log 與容器的環境變數**，所以：
 

@@ -622,7 +622,7 @@ migration 76 已套用，兩張新表與 `stock_symbols` 的兩個新欄位、FK
 | 項目 | 結果 |
 |---|---|
 | `job_runs`（保留期內 10-04～11-03，31 輪） | success 19、failed 12、**⛔ 沒有 partial** → 能確認的 19 輪 A 類都是 0（A > 0 一定收成 partial、`error` 帶 `source_missing`） |
-| failed 的 12 輪 | 全部⛔ 不是對帳邏輯的問題：`timeout` 4 輪（10-06、10-08、10-13、10-14，取 CSV 逾時，與 `issue.md` I-123 同類）；`internal_error` 8 輪**全部是前置不成立**——那 8 天的 `stock_symbol_sync` 都是 `partial`（`symbol_sync:timeout`）。當時整輪失敗記成 partial、對帳的前置不成立記成 `internal_error`；I-126 之後分別是 `failed` 與 `delisting_reconcile:stock_symbol_sync_not_ready`，2026-11-02 起由自動重跑吸收（[`data-pipeline.md`](./architecture/data-pipeline.md)「失敗後的自動重跑」） |
+| failed 的 12 輪 | 全部⛔ 不是對帳邏輯的問題：`timeout` 4 輪（10-06、10-08、10-13、10-14，取 CSV 逾時，與 I-123 同類；I-123 已收斂，見 `architecture/data-pipeline.md`「live 的觀察（2026-11-13～11-27，新主機）」）；`internal_error` 8 輪**全部是前置不成立**——那 8 天的 `stock_symbol_sync` 都是 `partial`（`symbol_sync:timeout`）。當時整輪失敗記成 partial、對帳的前置不成立記成 `internal_error`；I-126 之後分別是 `failed` 與 `delisting_reconcile:stock_symbol_sync_not_ready`，2026-11-02 起由自動重跑吸收（[`data-pipeline.md`](./architecture/data-pipeline.md)「失敗後的自動重跑」） |
 | 快照 | 09-09～11-03 共 40 筆、全部 accepted、分佈在 40 天；`row_count` 一直是 265 |
 | 事件與投影 | 事件 265 筆 active、0 筆 missing；投影 1 筆 job-owned（`2867`）、人工值 0 |
 

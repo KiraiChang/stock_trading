@@ -26,7 +26,7 @@
   重用會讓兩件無關的事共用一個代號。**`I-070` 已經發生過一次**（先發給 T-045 的事件鏈墓碑，
   移除後又發給 T-040 的 `keep_symbols` 靜默丟棄，兩筆現在都已收斂），
   見 `todo.md` T-045 那段的註記。
-- **下一個新編號從 `I-142` 起算。**（**I-141 於 2026-11-24 發出**——I-139 實作時讀碼發現、dev 驗收後使用者裁決另立：盤前、收盤、籌碼同步讀不到自選清單時記成 `success`。**I-140 於 2026-11-24 發出**——T-088 的 live 同步驗證比對訊號量時發現盤中的 `SUPPORT_BOUNCE` 每天約 105～120 筆、佔全部訊號八成（使用者決定立 issue）。**I-139 於 2026-11-20 發出**——準備 T-088 上版時發現 scheduler 不認得休市日：平日的休市日照樣跑盤中與收盤排程。**I-137 於 2026-11-20 收斂**——review 確認，live 2026-11-20 上版（`03e7028`→`31e5566`），部署前的唯讀盤點依現存資料重建 9 筆任務，未發現截斷（K 棒被刪掉或事後改寫無法還原，見 `database-schema.md`），上版後的實跑與 live 畫面確認都通過。現況規格在 `architecture.md` 的回測流程（依日期範圍取資料、暖身、交易與統計起點、任務上限、日期驗證、backtrader 限單檔、資料不足、前端、程式註解裡的 I-137）與「寫入失敗的一致性契約」的 `backtest_jobs.error`、`database-schema.md` 的 `backtest_results`（`data_coverage` 的格式、新舊界線與部署前的盤點、回滾）與 `backtest_jobs` 的 schema 時序、`api-reference.md` 的回測端點、`development-workflow.md` 的 `BACKTEST_MAX_SYMBOLS` 與 `check-backtest-contract.py`、`backtest-modular-strategy.md` 的暖身段；modular 的平方成長由 `todo.md` T-086 承接、backtrader 的多檔由 I-138 承接；條目與計畫書原文見 `git show 64019c4:docs/issue.md`、`git show 64019c4:docs/plans/i137-backtest-date-range.md`；**編號不回收**。**I-138 於 2026-11-19 發出**——I-137 規劃時讀碼發現 backtrader 策略只看第一檔資料；裁決 Q4：I-137 先把 `breakout_v1` 限成單檔，真正的多檔回測另立本筆、分開 review。**I-132、I-133、I-134 於 2026-11-19 收斂**（同日 `todo.md` T-083 也收斂）——使用者確認 review 通過。I-132（live 2026-11-16 部署）：現況在 `architecture.md`「設定契約（backend 啟動時檢查）」、Redis 的啟動語意與「程式註解裡的 I-132」，`development-workflow.md` 的「live 的 Redis」、`.env`／`env_file`、「新增設定鍵（例如排程開關）要改的地方」與「部署腳本：失敗即停」；I-133：`development-workflow.md` 的 `DOCKER_USER_MODE` 與「程式註解裡的 I-133」；I-134（live 2026-11-18 首次上版，遺留 0 筆）：`architecture.md` 的回測兩條路徑與原子認領、`database-schema.md` 的 `backtest_jobs`（`execution_owner`、狀態轉移、「程式註解裡的 I-134」）、`development-workflow.md` 的「部署前的回測雙零檢查」與 `smoke-dev-backtest-claim.sh`、`api-reference.md` 的 409；自動化的部署前檢查由 `todo.md` T-084 承接。條目與計畫書原文見 `git show 85849b9:docs/issue.md`、`git show 85849b9:docs/plans/i132-redis-silent-disable.md`、`git show 85849b9:docs/plans/i133-rootless-docker-user.md`、`git show 85849b9:docs/plans/i134-backtest-claim.md`；**編號不回收**。**I-135、I-136 於 2026-11-19 收斂**——review 確認，live 都已上版（I-135 `7a97ac5`、I-136 `03e7028`），I-136 上版後 live 第一筆有交易的 `breakout_v1` 兩份共用查詢都 0 筆不符；I-135 的驗收門檻是「dev 有交易的實跑＋live 部署後檢查」（使用者裁決）。現況規格在 `database-schema.md` 的 `backtest_trades`（欄位定義、寫入前的核對、精度界線、費用的新舊界線、時間與資料庫、程式註解裡的 I-135／I-136）與 `backtest_results`，`architecture.md` 的回測流程，`development-workflow.md` 的 `smoke-dev-backtest-claim.sh`（`trades` 情境、費用核對、在 live 唯讀核對一筆任務）；固定 1 股、`pnl_pct` 口徑與費用細節規則由 `todo.md` T-085 承接，N 根截斷由 I-137 承接；條目與計畫書原文見 `git show 419856e:docs/issue.md`、`git show 419856e:docs/plans/i135-backtrader-trades.md`、`git show 419856e:docs/plans/i136-tw-commission.md`；**編號不回收**。**I-136、I-137 於 2026-11-18 發出**——I-135 計畫書 review 的另案裁決：I-136 是 backtrader 費用模型的費率與扣稅路徑錯誤（優先處理），I-137 是回測只取最近 N 根 K 棒、較早的日期範圍被靜默截掉（backtrader 1000 根、modular 2000 根）。**I-135 於 2026-11-18 發出**——I-134 的 dev 實測挑驗收用的策略時發現：`breakout_v1`（backtrader 引擎）只要產生交易，取交易明細就會失敗（使用者決定立 issue）。**I-134 於 2026-11-18 發出**——T-083 live 部署的開始條件 review 時發現：python 服務重啟後，執行中的回測會一直停在 `running`（使用者決定立 issue）。**I-133 於 2026-11-16 發出**——I-132 的 E 實作時，新主機上 `backend/scripts/test.sh` 在 rootless Docker 下寫不進 cache（使用者決定立 issue）。**I-124、I-125、I-126 於 2026-11-13 收斂**——觀察期判讀（舊主機 11-03～11-09）通過、review 確認：I-124 的 recovery mode 沒有再出現（⛔ 不追查原因），I-125 部署後沒有新的卡住紀錄，I-126 的整輪失敗都記成 `failed`、`0/0`；現況在 `api-reference.md` 的 `/scheduler/status` 與 `data-pipeline.md`「失敗後的自動重跑」（含「live 的觀察」「程式註解裡的 I-124／I-125／I-126」）；⚠️ 結束寫入的重試與 DB 連線類的暫時性判定在 live 上沒有被觸發過；原文見 `git show 9a061af:docs/issue.md`；計畫書跟 I-123 共用、保留到 I-123 收斂；**編號不回收**。**I-129 於 2026-11-13 收斂**——review 確認；上 live 之前查證 p5 已全面生效、⛔ 不需要補做換版程序；現況規格在 `sr-zone-scoring.md`「進場許可的 RR 判斷看 execution gate」「I-129 的量測欄位」「I-129 離線影響量測的判準」，換版程序與上線紀錄在 `development-workflow.md`「決策語意換版上 live：先更新 governance、再刷新快照」，量測工具在同檔「I-129 的離線影響量測工具」；跑測分析 review 的 R1 由 `todo.md` T-002、R2～R4 由 I-130 承接；原文見 `git show c749964:docs/issue.md` 與 `git show c749964:docs/plans/i129-execution-gate-authority.md`；**編號不回收**。**I-131 於 2026-11-13 收斂**——全表比對確認新 live 是用停機後的最終 dump 還原的，⛔ 沒有資料缺口，合併計畫（改到 v8）不執行；比對紀錄（輸入指紋、逐表結果、差異解釋）與搬遷的規則歸檔在 `development-workflow.md`「live 主機搬遷：先停寫、再做最終 dump，搬完要比對」，在 dev 查真實資料的做法在同檔「在 dev 查 live 的真實資料：作業專用 volume」；repo 外的證據在 `~/old_vps_archive/20261112/i131_compare/`；條目與計畫書原文見 `git show aec6bbe:docs/issue.md`、`git show aec6bbe:docs/plans/old-vps-data-merge.md`；**編號不回收**。**I-132 於 2026-11-13 發出**——新機 live 的 backend 重啟時沒帶到 Redis 密碼，Redis 被靜默停用（11-02 之後第二次）；使用者裁決部署範本的版控和啟動檢查一起立案。**I-131 於 2026-11-12 發出**——舊 VPS 證據搬遷時核對時間序，發現新 live 的 DB 是用停機前一天的 dump 還原的、之後到停機的資料不在新 DB。**I-130 於 2026-11-10 發出**——承接 I-129 跑測分析 review 的 R2～R4（Replay 成交歸因與風險報酬量測口徑）。**I-129 於 2026-11-03 發出**——由 `todo.md` T-065 改列（描述的是矛盾結果，依分流規則屬於本清單；**T-065 編號不回收**，比照 T-068 → I-100）。**I-128 於 2026-11-03 發出、同日修正並收斂**——T-071 收斂時（只改註解）跑 `backend/scripts/test.sh`，發現 store 的一個測試用寫死的日期、過了 30 天的查詢窗口就必定失敗；修法是測試改用相對於今天的日期。規則歸檔在 `development-workflow.md`「4. 測試不要依賴『真實今天』」的「反方向」；原文見 `git show 2bb7279:docs/issue.md`；**編號不回收**。**I-127 於 2026-11-03 收斂**——原因是 dev DB 裡的帳號早就存在、密碼不同，而 register 對既有 email 只回 409、⛔ 不改密碼；dev 取得 JWT 的做法歸檔在 `development-workflow.md`「dev 取得 JWT：每次用新的驗收帳號」，register 的錯誤回應在 `api-reference.md`；原文見 `git show 8eaf166:docs/issue.md`；**編號不回收**。**I-127 於 2026-11-02 發出**——I-123～I-126 階段 B 的 dev 實測時發現 dev 驗收清單的登入步驟拿不到 token。**I-123～I-126 於 2026-10-30 發出**——I-122 的調查查出的四個問題：I-123 live 容器對外連線的間歇失敗（DNS 查詢逾時、IPv6 不可達）、I-124 10-22 live 的 postgres 進入 recovery mode、I-125 `job_runs` 的結束寫入失敗後停在 `running`、I-126 `job_runs` 看不出整輪失敗與前置條件不成立。**I-122 於 2026-10-29 發出**——I-074 ⑪ 執行前查排程狀態時，看到當天 live 有四個批次失敗或 partial（使用者裁決另立 issue 調查）。**I-121 於 2026-10-29 發出**——I-074 ⑪ 判讀 B 之後，依 ⑪ 計畫 D4 (a) 承接 I-074 欄位表的「已知限制（open）①」（acceptance 的 raw 複製失敗時，頂層留下看似成功的報告）。**I-120 於 2026-10-29 發出**——I-074 ⑩ 正式執行結果的分析時發現 `python -m` 的 runpy 警告（模組會執行兩次）。**I-119 於 2026-10-27 發出**——I-074 ⑨-1 正式驗收結果的分析時發現 acceptance 報告的 host MemAvailable 低點只涵蓋磁碟取樣的階段。**I-118 於 2026-09-23 發出**——I-074 ③b 的 review 修正時量到 replay 腳本會洩漏 git worktree。**I-117 於 2026-09-23 發出**——由 I-074 Stage 2 開工前盤點發現（Stage 1 的 comparator／finalizer／recovery 都會整份載入兩份 after artifact，超過 mem-guard）。⚠️ **`I-114` 是跳號，⛔ 不得再發用**——2026-09-17 發 I-115 時誤把本行索引文字裡的 `I-114` 當成已發出的條目，於是直接跳到 I-115；依「編號只增不重用」，I-114 就此列為**已跳過**。**I-115 / I-116 於 2026-09-17 發出**——I-115 由 I-074 Stage 1 正式執行時踩到（Stage 1 強制要求 `--before-ref` 卻不使用它，六步程序漏寫）；I-116 由同一次執行的 `InconsistentVersionWarning` 查出（凍結 bundle 的可重現性只靠 image 還在）。**I-113 於 2026-09-10 發出**——由 I-107 步驟 1 量測時發現 cohort 母體對不上（`evaluation_universe` 135 筆 `active` vs full-market report 可辨識的 134 檔，⚠️ **兩者是不同的母體定義**且沒有對帳）。**I-104 / I-105 / I-112 於 2026-09-09 收斂**——三筆的現況都歸檔在 `architecture.md`：I-104 的「**外來錯誤必須先分類，不得把原始錯誤寫進使用者可見欄位**」與**合法形式表**在「寫入失敗的一致性契約」；I-105 的「`verification_unavailable` 一定要帶得出成因」在「日 K 缺漏偵測」；I-112 的 `<stage>_failed:N (symbol:reason, …)` 在「逐檔失敗要帶得出哪一檔、哪個階段、什麼類別」。**編號都不回收。** **I-112 於 2026-09-08 發出**——`todo.md` T-070（已收斂）的 live 觀察時發現 `corporate_action_sync` 的逐檔失敗不寫進 `error`。**I-109 / I-110 / I-111 於 2026-09-07 發出、2026-09-08 全部修復並收斂**——三筆都由 `todo.md` T-071 的實作與 review 分出：I-109 是 `parseROCDate` 收下不存在的民國年（現況歸檔在 `architecture.md`「民國日期的解析是嚴格的」）；I-110 是前端 job 清單漂移（歸檔在 `development-workflow.md`「新增排程還要同步前端的 job 清單」，並由 `scripts/check-job-names.sh` 擋住）；I-111 是 SQLite 的 `busy_timeout` 保護不到 deferred transaction 的升級（歸檔在 `database-schema.md` 的 CAS 契約，改用 `BEGIN IMMEDIATE`）。**編號都不回收。** **I-108 於 2026-09-04 發出**——由 I-106 計畫書的非有限值實測分出；**I-106 / I-107 於 2026-09-03 發出**——I-107 由 I-106 的 review 分出（TR SMA(14) 與 Wilder ATR(14) 的公式分歧）；I-106 來自 T-040 regression baseline 實跑——T-040 regression baseline 實跑時發現 `atr_pct` 的窗口與註解不符、且 evaluation 與 runtime 用的是兩個不同的 ATR 演算法；**I-103 / I-104 / I-105 於 2026-09-02 發出**——I-103 由 I-102 計畫書 review 分出（Yahoo 批次路徑給不出逐檔寫入失敗）；I-104 由 I-102 實作 review 分出（其餘排程與 job 紀錄仍直接寫入原始錯誤）；I-105 來自 `2867` 跨月當天 live 首次 `partial`（`verification_unavailable` 的成因被丟棄）；I-101 / I-102 於 2026-09-01 發出——前者來自 live 的 indicator upsert 溢位、**已於同日修復並收斂**（未完成的 live 部署由 `todo.md` T-069 承接，**該筆已於 2026-09-02 部署驗收完成並收斂**），後者由它的 review 分出、**2026-09-02 實作部署完成並收斂**（現況規格歸檔在 `architecture.md`「寫入失敗的一致性契約」與 `api-reference.md` 的兩條端點，未完成的執行期觀察由 `todo.md` T-070 承接）；I-100 於 2026-09-01 發出，由 `todo.md` T-068 同日改列——**T-068 編號不回收**；**I-099 於 2026-08-31 發出後同日作廢**——誤把 `deploy.sh` 的保守預設當成與 live 的衝突，實際上該檔是範本、所有開關一律預設 `false` 是既有慣例；**編號不回收**；I-098 於 2026-08-31 由 I-096 的 review 發現分出；I-081～I-083 於 2026-08-21 發出（**I-081 / I-082 於 2026-08-27 隨 `todo.md` T-055 收斂**），I-084～I-087 於 2026-08-24 發出，I-088～I-092 於 2026-08-25 發出（**I-091 於 2026-08-28 收斂**），I-093 / I-094 於 2026-08-26 發出（I-093 已於同日收斂，**I-094 於 2026-08-28 收斂**），I-095～I-097 於 2026-08-27 發出，其中 **I-097 於同日改列 `todo.md` T-064**——編號**不回收**。）
+- **下一個新編號從 `I-142` 起算。**（**I-122、I-123 於 2026-11-30 收斂**——使用者裁決：I-123 的新版窗口（11-23～11-27）照 2026-11-27 定的新收斂標準（看得到、被吸收或可補救、⛔ 不造成錯的資料、重疊／卡住 0 且每次啟動都 `redis connected`）四項都成立；網路的根因（舊主機的 DNS 查詢逾時、IPv6 不可達）記成已知限制、⛔ 不再追查。I-122 的後續 I-123～I-126 都已收斂，一起收斂。現況在 `architecture/data-pipeline.md` 的「失敗後的自動重跑」「live 的觀察（2026-11-13～11-27，新主機）」與「程式註解裡的 I-123／I-124／I-125／I-126」，查證的做法在 `development-workflow.md`「live 排程失敗的唯讀查證」，證據的保留在同檔「作業資料的保留條件」（刪除時點由使用者決定）；`2867` 天天 `partial` 併進 I-113；條目與計畫書原文見 `git show 81deced:docs/issue.md`、`git show 81deced:docs/plans/i123-i126-job-retry.md`、`git show 81deced:docs/plans/i122-live-batch-failures.md`；**編號不回收**。**I-141 於 2026-11-24 發出**——I-139 實作時讀碼發現、dev 驗收後使用者裁決另立：盤前、收盤、籌碼同步讀不到自選清單時記成 `success`。**I-140 於 2026-11-24 發出**——T-088 的 live 同步驗證比對訊號量時發現盤中的 `SUPPORT_BOUNCE` 每天約 105～120 筆、佔全部訊號八成（使用者決定立 issue）。**I-139 於 2026-11-20 發出**——準備 T-088 上版時發現 scheduler 不認得休市日：平日的休市日照樣跑盤中與收盤排程。**I-137 於 2026-11-20 收斂**——review 確認，live 2026-11-20 上版（`03e7028`→`31e5566`），部署前的唯讀盤點依現存資料重建 9 筆任務，未發現截斷（K 棒被刪掉或事後改寫無法還原，見 `database-schema.md`），上版後的實跑與 live 畫面確認都通過。現況規格在 `architecture.md` 的回測流程（依日期範圍取資料、暖身、交易與統計起點、任務上限、日期驗證、backtrader 限單檔、資料不足、前端、程式註解裡的 I-137）與「寫入失敗的一致性契約」的 `backtest_jobs.error`、`database-schema.md` 的 `backtest_results`（`data_coverage` 的格式、新舊界線與部署前的盤點、回滾）與 `backtest_jobs` 的 schema 時序、`api-reference.md` 的回測端點、`development-workflow.md` 的 `BACKTEST_MAX_SYMBOLS` 與 `check-backtest-contract.py`、`backtest-modular-strategy.md` 的暖身段；modular 的平方成長由 `todo.md` T-086 承接、backtrader 的多檔由 I-138 承接；條目與計畫書原文見 `git show 64019c4:docs/issue.md`、`git show 64019c4:docs/plans/i137-backtest-date-range.md`；**編號不回收**。**I-138 於 2026-11-19 發出**——I-137 規劃時讀碼發現 backtrader 策略只看第一檔資料；裁決 Q4：I-137 先把 `breakout_v1` 限成單檔，真正的多檔回測另立本筆、分開 review。**I-132、I-133、I-134 於 2026-11-19 收斂**（同日 `todo.md` T-083 也收斂）——使用者確認 review 通過。I-132（live 2026-11-16 部署）：現況在 `architecture.md`「設定契約（backend 啟動時檢查）」、Redis 的啟動語意與「程式註解裡的 I-132」，`development-workflow.md` 的「live 的 Redis」、`.env`／`env_file`、「新增設定鍵（例如排程開關）要改的地方」與「部署腳本：失敗即停」；I-133：`development-workflow.md` 的 `DOCKER_USER_MODE` 與「程式註解裡的 I-133」；I-134（live 2026-11-18 首次上版，遺留 0 筆）：`architecture.md` 的回測兩條路徑與原子認領、`database-schema.md` 的 `backtest_jobs`（`execution_owner`、狀態轉移、「程式註解裡的 I-134」）、`development-workflow.md` 的「部署前的回測雙零檢查」與 `smoke-dev-backtest-claim.sh`、`api-reference.md` 的 409；自動化的部署前檢查由 `todo.md` T-084 承接。條目與計畫書原文見 `git show 85849b9:docs/issue.md`、`git show 85849b9:docs/plans/i132-redis-silent-disable.md`、`git show 85849b9:docs/plans/i133-rootless-docker-user.md`、`git show 85849b9:docs/plans/i134-backtest-claim.md`；**編號不回收**。**I-135、I-136 於 2026-11-19 收斂**——review 確認，live 都已上版（I-135 `7a97ac5`、I-136 `03e7028`），I-136 上版後 live 第一筆有交易的 `breakout_v1` 兩份共用查詢都 0 筆不符；I-135 的驗收門檻是「dev 有交易的實跑＋live 部署後檢查」（使用者裁決）。現況規格在 `database-schema.md` 的 `backtest_trades`（欄位定義、寫入前的核對、精度界線、費用的新舊界線、時間與資料庫、程式註解裡的 I-135／I-136）與 `backtest_results`，`architecture.md` 的回測流程，`development-workflow.md` 的 `smoke-dev-backtest-claim.sh`（`trades` 情境、費用核對、在 live 唯讀核對一筆任務）；固定 1 股、`pnl_pct` 口徑與費用細節規則由 `todo.md` T-085 承接，N 根截斷由 I-137 承接；條目與計畫書原文見 `git show 419856e:docs/issue.md`、`git show 419856e:docs/plans/i135-backtrader-trades.md`、`git show 419856e:docs/plans/i136-tw-commission.md`；**編號不回收**。**I-136、I-137 於 2026-11-18 發出**——I-135 計畫書 review 的另案裁決：I-136 是 backtrader 費用模型的費率與扣稅路徑錯誤（優先處理），I-137 是回測只取最近 N 根 K 棒、較早的日期範圍被靜默截掉（backtrader 1000 根、modular 2000 根）。**I-135 於 2026-11-18 發出**——I-134 的 dev 實測挑驗收用的策略時發現：`breakout_v1`（backtrader 引擎）只要產生交易，取交易明細就會失敗（使用者決定立 issue）。**I-134 於 2026-11-18 發出**——T-083 live 部署的開始條件 review 時發現：python 服務重啟後，執行中的回測會一直停在 `running`（使用者決定立 issue）。**I-133 於 2026-11-16 發出**——I-132 的 E 實作時，新主機上 `backend/scripts/test.sh` 在 rootless Docker 下寫不進 cache（使用者決定立 issue）。**I-124、I-125、I-126 於 2026-11-13 收斂**——觀察期判讀（舊主機 11-03～11-09）通過、review 確認：I-124 的 recovery mode 沒有再出現（⛔ 不追查原因），I-125 部署後沒有新的卡住紀錄，I-126 的整輪失敗都記成 `failed`、`0/0`；現況在 `api-reference.md` 的 `/scheduler/status` 與 `data-pipeline.md`「失敗後的自動重跑」（含「live 的觀察」「程式註解裡的 I-124／I-125／I-126」）；⚠️ 結束寫入的重試與 DB 連線類的暫時性判定在 live 上沒有被觸發過；原文見 `git show 9a061af:docs/issue.md`；計畫書跟 I-123 共用、保留到 I-123 收斂；**編號不回收**。**I-129 於 2026-11-13 收斂**——review 確認；上 live 之前查證 p5 已全面生效、⛔ 不需要補做換版程序；現況規格在 `sr-zone-scoring.md`「進場許可的 RR 判斷看 execution gate」「I-129 的量測欄位」「I-129 離線影響量測的判準」，換版程序與上線紀錄在 `development-workflow.md`「決策語意換版上 live：先更新 governance、再刷新快照」，量測工具在同檔「I-129 的離線影響量測工具」；跑測分析 review 的 R1 由 `todo.md` T-002、R2～R4 由 I-130 承接；原文見 `git show c749964:docs/issue.md` 與 `git show c749964:docs/plans/i129-execution-gate-authority.md`；**編號不回收**。**I-131 於 2026-11-13 收斂**——全表比對確認新 live 是用停機後的最終 dump 還原的，⛔ 沒有資料缺口，合併計畫（改到 v8）不執行；比對紀錄（輸入指紋、逐表結果、差異解釋）與搬遷的規則歸檔在 `development-workflow.md`「live 主機搬遷：先停寫、再做最終 dump，搬完要比對」，在 dev 查真實資料的做法在同檔「在 dev 查 live 的真實資料：作業專用 volume」；repo 外的證據在 `~/old_vps_archive/20261112/i131_compare/`；條目與計畫書原文見 `git show aec6bbe:docs/issue.md`、`git show aec6bbe:docs/plans/old-vps-data-merge.md`；**編號不回收**。**I-132 於 2026-11-13 發出**——新機 live 的 backend 重啟時沒帶到 Redis 密碼，Redis 被靜默停用（11-02 之後第二次）；使用者裁決部署範本的版控和啟動檢查一起立案。**I-131 於 2026-11-12 發出**——舊 VPS 證據搬遷時核對時間序，發現新 live 的 DB 是用停機前一天的 dump 還原的、之後到停機的資料不在新 DB。**I-130 於 2026-11-10 發出**——承接 I-129 跑測分析 review 的 R2～R4（Replay 成交歸因與風險報酬量測口徑）。**I-129 於 2026-11-03 發出**——由 `todo.md` T-065 改列（描述的是矛盾結果，依分流規則屬於本清單；**T-065 編號不回收**，比照 T-068 → I-100）。**I-128 於 2026-11-03 發出、同日修正並收斂**——T-071 收斂時（只改註解）跑 `backend/scripts/test.sh`，發現 store 的一個測試用寫死的日期、過了 30 天的查詢窗口就必定失敗；修法是測試改用相對於今天的日期。規則歸檔在 `development-workflow.md`「4. 測試不要依賴『真實今天』」的「反方向」；原文見 `git show 2bb7279:docs/issue.md`；**編號不回收**。**I-127 於 2026-11-03 收斂**——原因是 dev DB 裡的帳號早就存在、密碼不同，而 register 對既有 email 只回 409、⛔ 不改密碼；dev 取得 JWT 的做法歸檔在 `development-workflow.md`「dev 取得 JWT：每次用新的驗收帳號」，register 的錯誤回應在 `api-reference.md`；原文見 `git show 8eaf166:docs/issue.md`；**編號不回收**。**I-127 於 2026-11-02 發出**——I-123～I-126 階段 B 的 dev 實測時發現 dev 驗收清單的登入步驟拿不到 token。**I-123～I-126 於 2026-10-30 發出**——I-122 的調查查出的四個問題：I-123 live 容器對外連線的間歇失敗（DNS 查詢逾時、IPv6 不可達）、I-124 10-22 live 的 postgres 進入 recovery mode、I-125 `job_runs` 的結束寫入失敗後停在 `running`、I-126 `job_runs` 看不出整輪失敗與前置條件不成立。**I-122 於 2026-10-29 發出**——I-074 ⑪ 執行前查排程狀態時，看到當天 live 有四個批次失敗或 partial（使用者裁決另立 issue 調查）。**I-121 於 2026-10-29 發出**——I-074 ⑪ 判讀 B 之後，依 ⑪ 計畫 D4 (a) 承接 I-074 欄位表的「已知限制（open）①」（acceptance 的 raw 複製失敗時，頂層留下看似成功的報告）。**I-120 於 2026-10-29 發出**——I-074 ⑩ 正式執行結果的分析時發現 `python -m` 的 runpy 警告（模組會執行兩次）。**I-119 於 2026-10-27 發出**——I-074 ⑨-1 正式驗收結果的分析時發現 acceptance 報告的 host MemAvailable 低點只涵蓋磁碟取樣的階段。**I-118 於 2026-09-23 發出**——I-074 ③b 的 review 修正時量到 replay 腳本會洩漏 git worktree。**I-117 於 2026-09-23 發出**——由 I-074 Stage 2 開工前盤點發現（Stage 1 的 comparator／finalizer／recovery 都會整份載入兩份 after artifact，超過 mem-guard）。⚠️ **`I-114` 是跳號，⛔ 不得再發用**——2026-09-17 發 I-115 時誤把本行索引文字裡的 `I-114` 當成已發出的條目，於是直接跳到 I-115；依「編號只增不重用」，I-114 就此列為**已跳過**。**I-115 / I-116 於 2026-09-17 發出**——I-115 由 I-074 Stage 1 正式執行時踩到（Stage 1 強制要求 `--before-ref` 卻不使用它，六步程序漏寫）；I-116 由同一次執行的 `InconsistentVersionWarning` 查出（凍結 bundle 的可重現性只靠 image 還在）。**I-113 於 2026-09-10 發出**——由 I-107 步驟 1 量測時發現 cohort 母體對不上（`evaluation_universe` 135 筆 `active` vs full-market report 可辨識的 134 檔，⚠️ **兩者是不同的母體定義**且沒有對帳）。**I-104 / I-105 / I-112 於 2026-09-09 收斂**——三筆的現況都歸檔在 `architecture.md`：I-104 的「**外來錯誤必須先分類，不得把原始錯誤寫進使用者可見欄位**」與**合法形式表**在「寫入失敗的一致性契約」；I-105 的「`verification_unavailable` 一定要帶得出成因」在「日 K 缺漏偵測」；I-112 的 `<stage>_failed:N (symbol:reason, …)` 在「逐檔失敗要帶得出哪一檔、哪個階段、什麼類別」。**編號都不回收。** **I-112 於 2026-09-08 發出**——`todo.md` T-070（已收斂）的 live 觀察時發現 `corporate_action_sync` 的逐檔失敗不寫進 `error`。**I-109 / I-110 / I-111 於 2026-09-07 發出、2026-09-08 全部修復並收斂**——三筆都由 `todo.md` T-071 的實作與 review 分出：I-109 是 `parseROCDate` 收下不存在的民國年（現況歸檔在 `architecture.md`「民國日期的解析是嚴格的」）；I-110 是前端 job 清單漂移（歸檔在 `development-workflow.md`「新增排程還要同步前端的 job 清單」，並由 `scripts/check-job-names.sh` 擋住）；I-111 是 SQLite 的 `busy_timeout` 保護不到 deferred transaction 的升級（歸檔在 `database-schema.md` 的 CAS 契約，改用 `BEGIN IMMEDIATE`）。**編號都不回收。** **I-108 於 2026-09-04 發出**——由 I-106 計畫書的非有限值實測分出；**I-106 / I-107 於 2026-09-03 發出**——I-107 由 I-106 的 review 分出（TR SMA(14) 與 Wilder ATR(14) 的公式分歧）；I-106 來自 T-040 regression baseline 實跑——T-040 regression baseline 實跑時發現 `atr_pct` 的窗口與註解不符、且 evaluation 與 runtime 用的是兩個不同的 ATR 演算法；**I-103 / I-104 / I-105 於 2026-09-02 發出**——I-103 由 I-102 計畫書 review 分出（Yahoo 批次路徑給不出逐檔寫入失敗）；I-104 由 I-102 實作 review 分出（其餘排程與 job 紀錄仍直接寫入原始錯誤）；I-105 來自 `2867` 跨月當天 live 首次 `partial`（`verification_unavailable` 的成因被丟棄）；I-101 / I-102 於 2026-09-01 發出——前者來自 live 的 indicator upsert 溢位、**已於同日修復並收斂**（未完成的 live 部署由 `todo.md` T-069 承接，**該筆已於 2026-09-02 部署驗收完成並收斂**），後者由它的 review 分出、**2026-09-02 實作部署完成並收斂**（現況規格歸檔在 `architecture.md`「寫入失敗的一致性契約」與 `api-reference.md` 的兩條端點，未完成的執行期觀察由 `todo.md` T-070 承接）；I-100 於 2026-09-01 發出，由 `todo.md` T-068 同日改列——**T-068 編號不回收**；**I-099 於 2026-08-31 發出後同日作廢**——誤把 `deploy.sh` 的保守預設當成與 live 的衝突，實際上該檔是範本、所有開關一律預設 `false` 是既有慣例；**編號不回收**；I-098 於 2026-08-31 由 I-096 的 review 發現分出；I-081～I-083 於 2026-08-21 發出（**I-081 / I-082 於 2026-08-27 隨 `todo.md` T-055 收斂**），I-084～I-087 於 2026-08-24 發出，I-088～I-092 於 2026-08-25 發出（**I-091 於 2026-08-28 收斂**），I-093 / I-094 於 2026-08-26 發出（I-093 已於同日收斂，**I-094 於 2026-08-28 收斂**），I-095～I-097 於 2026-08-27 發出，其中 **I-097 於同日改列 `todo.md` T-064**——編號**不回收**。）
   **發出新編號時記得把這一行一起往前推**——上一次就是漏了這步，I-089 發出去之後
   這裡還寫著「從 I-089 起算」，差一點又重用一次（I-070 已經發生過）。
   **現存條目**裡最大的是 I-141（⚠️ 本行下方的歷史索引仍看得到更大的編號，那是紀錄不是條目）。**I-074 於 2026-10-29 收斂**（長期內容在 `sr-zone-scoring.md` 與 `development-workflow.md`；原文見 `git show 20eacb2:docs/issue.md`）。**I-119、I-121 於 2026-10-30 收斂**（T-077 刪除了 acceptance／sizing harness，兩筆失去對象而解除；I-119 的判讀注意事項在 `sr-zone-scoring.md`「I-074 Stage 2 的容量驗收」的 ⑨-1、⑨-2 正式結果；原文見 `git show 7a3e042:docs/issue.md`；**編號不回收**）。I-109～I-111 於 2026-09-08 收斂、I-104／I-105／I-112 於 2026-09-09 收斂，I-113 於 2026-09-10 發出，I-115 / I-116 於 2026-09-17 發出（**`I-114` 跳號、⛔ 不得再發用**），I-117 / I-118 於 2026-09-23 發出（I-074 Stage 2 開工前盤點與 ③b 的 review），I-119 於 2026-10-27 發出（I-074 ⑨-1 正式驗收結果的分析），I-120／I-121／I-122 於 2026-10-29 發出（I-074 ⑩ 的分析、⑪ 之後的 D4、⑪ 當天的 live 批次異常），I-123～I-126 於 2026-10-30 發出（I-122 的調查），I-127 於 2026-11-02 發出（I-123～I-126 階段 B 的 dev 實測）、2026-11-03 收斂，I-128 於 2026-11-03 發出並收斂（T-071 收斂時的 Go 測試），I-129 於 2026-11-03 由 `todo.md` T-065 改列，**下一個可用的是 I-130**；I-102 已於 2026-09-02 收斂、編號不回收——I-096 / I-098
@@ -70,8 +70,8 @@
   不能有任何「見 I-0xx」形式的活指標。
   **本節自己會出現在輸出裡**（上面提到 I-040 / I-056 / I-069 / I-070～I-072 / I-076 /
   I-081～I-084 / I-086～I-090 / I-093、I-096、I-098、已作廢的 I-099、已收斂的 I-101、
-  本檔現有的 I-100 / I-103 / I-106 / I-107 / I-108 / I-113 / I-115～I-118 / I-120 / I-122 / I-123 / I-130 / I-138 / I-139 / I-140 / I-141、已收斂的 I-074 / I-102 / I-104 / I-105 / I-109～I-112 / I-119 / I-121 / I-127 / I-128、
-  已跳號的 I-114、已收斂的 I-124～I-126 / I-129 / I-131 / I-132～I-137，以及下一個可用的 I-142），
+  本檔現有的 I-100 / I-103 / I-106 / I-107 / I-108 / I-113 / I-115～I-118 / I-120 / I-130 / I-138 / I-139 / I-140 / I-141、已收斂的 I-074 / I-102 / I-104 / I-105 / I-109～I-112 / I-119 / I-121 / I-127 / I-128、
+  已跳號的 I-114、已收斂的 I-122～I-126 / I-129 / I-131 / I-132～I-137，以及下一個可用的 I-142），
   那是預期的，不是殘留。
 
   ⚠️ **I-074**（2026-10-29 收斂）的引用只剩名稱（「I-074 Stage 2」、`i074_*` 檔名）與帶 `20eacb2` 的歷史引用。
@@ -2916,6 +2916,14 @@ B 的形狀：
 
 ---
 
+#### 併入：缺漏偵測每天對 `2867` 記 `partial`（2026-11-30，I-123 判讀時發現；使用者裁決併進本筆）
+
+* `candle_gap_detection` 從 2026-11-16 起**每個交易日**都是 `partial`、`verification_unavailable: 1 筆驗不了`（在那之前是 `timeout`），log 是
+  `candle gap verification unavailable`、`symbol` `2867`、TWSE 的月資料回「很抱歉，沒有符合條件的資料!」。偵測的母體是 `evaluation_universe` 的 135 檔（含已下市、仍是 `active` 的 `2867`），
+  所以每天都會去驗它、每天都驗不到。2026-11-26 `corporate_action_sync` 的 `dividends_failed:1` 也是 `2867`。
+* 影響：⛔ 不會造成錯的資料，但缺漏偵測天天顯示 `partial`，真的有缺漏時容易被忽略。依據：I-123 新版窗口的判讀（`architecture/data-pipeline.md`「live 的觀察（2026-11-13～11-27，新主機）」）。
+* 處理時一併考慮：已下市（`is_listed=false`）但仍 `active` 的標的，缺漏偵測與公司行動同步要不要略過或另外標示（本筆的可逆契約⛔ 不變：⛔ 不自動停用）。
+
 ### I-115：Stage 1 強制要求 `--before-ref`，但那一趟根本不用它；六步程序漏寫，正式執行第一步就失敗
 
 | 欄位 | 內容 |
@@ -3176,176 +3184,6 @@ InconsistentVersionWarning: Trying to unpickle estimator LabelEncoder from versi
 * (a) 維持現狀，只記成已知限制；(b) 讓 `python -m` 的目標⛔ 不被 package 的 `__init__` import（例如另設薄的入口模組），或改容器的入口指令。
   ⚠️ (b) 的 `evaluation` 那一種原本在 replay 側（`e1cbbbd` 的 worktree），只能經 tooling patch 進入、會牽動封存值。2026-10-30 T-077 刪除了產生器與漂移測試，`evaluation.py` 與 `replay_bundle/` ⛔ 不再凍結——要修就照一般流程另立計畫；`stage2_archive` 那一種：HEAD 的入口（`finalize-stage2-evidence.sh`）已於 T-077 刪除，但 B／C 判讀器仍會在 `base_commit`（`832f678`）的暫存複本裡執行**封存版本**的 finalizer——2026-10-30 的判讀器真跑，`judge.err` 照樣有 `stage2_archive` 的 runpy 警告。這條路徑跑的是 `832f678` 的程式，修改 HEAD 的 `__init__` 或入口⛔ 不會消除它（判讀器⛔ 不再修改，見 [`sr-zone-scoring.md`](./sr-zone-scoring.md)「I-074 Stage 2 的晉升與 B／C 判讀器」）。HEAD 這一側會以 `python -m` 執行 `evaluation` 的是保留的 `run-evaluation.sh`，以及經 `lib/replay-args.sh` 組出命令的 `run-replay-offline.sh`。
 
-### I-122：2026-10-29 live 的四個批次失敗或 partial（`delisting_reconcile`、`intraday`、`stock_symbol_sync`、`corporate_action_sync`）
-
-| 欄位 | 內容 |
-|---|---|
-| 狀態 | 已查明／⚠️ 待 review（調查計畫 v3：[`plans/i122-live-batch-failures.md`](./plans/i122-live-batch-failures.md)；判讀見下方「判讀」；後續各自追蹤在 I-123～I-126） |
-| 嚴重度 | 中——主因是 live 容器對外連線的間歇失敗（DNS 查詢逾時 18 次、IPv6 不可達 19 次；I-123），10-23 起每個交易日都有、而且在增加；四個工作的程式本身照設計運作，另查出兩個資料庫與記錄的問題（I-124、I-125）與兩個可觀測性缺口（I-126） |
-| 分類 | Backend / 排程（live） |
-| 建立日期 | 2026-10-29 |
-| 來源 | I-074 ⑪ 執行前，使用者以 `s11 status` 唯讀查詢 live 的 `/scheduler/status`（2026-10-29 14:09:59～14:11:06 +08:00）；使用者裁決（2026-10-29）另立 issue 調查 |
-| 證據 | repo 外 `~/i122_evidence/20261030T155430/`（使用者 2026-10-30 15:54 +08:00 依計畫「三」執行 E0～E3；`SHA256SUMS` 本身的 SHA-256 `2aa614a6…`）。⚠️ **保存到 I-122～I-126 全部收斂為止**——I-123～I-126 都引用這批證據；要刪之前，先確認其他各筆已不再需要，或已把需要的部分另外封存並改好引用。遮罩：L1 命中 25 處（全是 URL 的 query）、L2 0 處；L3 通過（比對 4 個鍵與 DSN 的密碼，`REDIS_PASSWORD` 是空值、未比對）。使用者確認 2026-10-21 之後⛔ 沒有輪替過任何 secret，所以 L3 涵蓋這段期間的全部值。2026-11-12 主機搬遷的驗證紀錄見表格下方「主機搬遷（2026-11-12）」 |
-
-#### 主機搬遷（2026-11-12；2026-11-12～13 處理）
-
-* **這次實際驗證過的**：①舊機上用目錄裡的 `SHA256SUMS` 驗過一次：0 筆不符，`SHA256SUMS` 本身的雜湊仍是 `2aa614a6…`；②搬到新機的**相同路徑**後再驗一次，結果相同，接著把既有檔案設成唯讀；③舊 live 的 log 目錄（backend、python-server、python-worker，共 44 個檔；backend 是 `backend-2026-10-30.log`～`backend-2026-11-12.log`）封存在新機 `~/old_vps_archive/20261112/logs/`，跟舊機產生的 sha256 清單核對全部 OK；④舊機上 backend 的 log 目錄**已經沒有** 10-17～10-29 的檔案。
-* **沿用既有紀錄或推論的，這次⛔ 沒有驗證**：④的原因推定是 14 天輪替（`LOG_RETENTION_DAYS=14`，見下方「環境（E0，2026-10-30）」），⛔ 沒有找到刪除紀錄；本筆需要的 log 片段已經在 10-30 保全進證據目錄，這點根據的是計畫「三」的 E0～E3 紀錄，這次⛔ 沒有逐項比對內容。
-* 舊 DB 的兩份 dump（都在 `~/old_vps_archive/20261112/db/`，唯讀）：`trading.dump`（11-11 15:42，85,705,876 bytes，SHA-256 `b7a1b922…`）與 `final/stock_trading.dump`（11-12 16:05 停機後的最終 dump，87,361,200 bytes，SHA-256 `1d9495fd…`；`job_runs` 最大 id 5673，最後一筆是 11-12 15:02 的 `sr_zone_verify`）。
-* ⚠️ 觀察期的 `job_runs` 要用**最終 dump** 查，⛔ 不用新 live 的 DB：新 live 是用最終 dump 還原的（2026-11-13 全表比對確認，紀錄見 `development-workflow.md`「2026-11-12 搬遷的比對紀錄」），但它的保留期清理會逐日刪掉最舊的紀錄（11-13 已刪到 10-13）。最終 dump 已還原成 dev 作業 volume `stock_trading_dev_i131_pgdata` 裡的 `merge_old`（⚠️ 這個 volume **保留到本筆與 I-123～I-126 的觀察期判讀完成**，保留條件見 `development-workflow.md`「2026-11-12 搬遷的比對紀錄」），查詢要照 `development-workflow.md`「在 dev 查 live 的真實資料：作業專用 volume」帶隔離 override 啟動。
-
-#### 已知症狀（2026-10-29，只有 `/scheduler/status` 每個工作的**最新一筆**；錯誤內容⛔ 沒有看過）
-
-當天的狀態（`工作 狀態 started_at finished_at`，原樣）：
-
-```text
-corporate_action_sync partial 2026-10-29T06:30:00.199952+08:00 2026-10-29T07:05:50.925467+08:00
-delisting_reconcile failed 2026-10-29T07:00:00.109684+08:00 2026-10-29T07:00:00.11823+08:00
-intraday failed 2026-10-29T13:30:00.004216+08:00 2026-10-29T13:30:10.03156+08:00
-stock_symbol_sync partial 2026-10-29T06:30:00.203341+08:00 2026-10-29T06:30:10.208657+08:00
-```
-
-前一天（2026-10-28，I-074 ⑩ 的 precheck P4）同一組工作都是 success：
-
-```text
-corporate_action_sync success 2026-10-28T06:30:00.10813+08:00 2026-10-28T07:06:03.684043+08:00
-delisting_reconcile success 2026-10-28T07:00:00.102385+08:00 2026-10-28T07:00:09.845211+08:00
-intraday success 2026-10-28T13:30:00.00064+08:00 2026-10-28T13:30:09.594616+08:00
-stock_symbol_sync success 2026-10-28T06:30:00.111129+08:00 2026-10-28T06:31:31.03089+08:00
-```
-
-* `delisting_reconcile` 從開始到結束約 8 毫秒（前一天約 10 秒）；`stock_symbol_sync` 10 秒（前一天約 91 秒）。
-* 同一份狀態裡的其他工作：`candle_gap_detection` 是 partial（2026-10-28 那一筆；⑩ 的 precheck 時也是 partial），`sr_evaluation` 是 disabled，其餘（`pre_market`、`daily_close`、`sr_zone_verify`、`evaluation_universe_sync`、`sr_analysis`、`chip_daily_sync`、`sr_analysis_chip`）是 success；running 0。
-* 證據來源：I-074 ⑪ 的狀態檔（repo 外 `~/i074_stage2_formal/judge-20261029T061203Z/status.txt`，SHA-256
-  `6406855de7ef50ea8c860237a49bc19b0887c6938d11f1236f1cd3fd9a3f58ad`）與 ⑩ 的 `precheck.txt`；兩者都已於 2026-10-29 I-074 收斂時依使用者確認刪除，
-  上面兩段是刪除前原樣抄錄的。
-
-#### 原本的待查（2026-10-30 都已回答，見下方）
-
-1. 保存證據 → 已保存（上方「證據」）。2. partial ⛔ 不等於缺陷 → 見「判讀」。3. `delisting_reconcile` 的 8 毫秒 → 前置條件不成立，已由錯誤訊息確認。
-4. 之後幾天是否重複 → 10-30 仍然發生（`stock_symbol_sync`、`delisting_reconcile`、`intraday` 9 輪）。
-
-#### 環境（E0，2026-10-30）
-
-* backend 容器 2026-10-28 06:13Z 建立，image `ba964c44…`；工作目錄 `/app`，掛載點只有 `/app/logs/backend`。
-* `/app` 底下以 `config.` 開頭的檔只有 `config.yaml`，SHA-256 `9641662d…` 等於 git 的 `backend/config.yaml`（最後一次變更 `48c7458`）；
-  `STOCK_SYMBOLS_TIMEOUT_SEC`／`STOCK_SYMBOLS_FETCH_DELAY_SEC` 沒有設定 → 有效值是程式預設 **300 秒／3 秒**；`LOG_RETENTION_DAYS=14`。
-* log 檔 `backend-2026-10-17.log`～`backend-2026-10-30.log` 都在（每天 2 KB～134 KB）。
-
-#### 事實（`job_runs` 2026-10-22～10-30 15:54 ＋ 遮罩後的 log；時間是台北）
-
-**`stock_symbol_sync`**：10-24（id 4736）、10-29（4939）、10-30（5005）都是 partial、`0/1`、`symbol_sync:timeout`、剛好 10 秒；其餘 6 天 success（55～91 秒）。
-三次的 log 相同：`twse isin source fetch failed`（`elapsed` 10.00～10.01 秒、`status` 0、`body_bytes` 0）→ `stock symbol sync failed`：
-`dial tcp: lookup isin.twse.com.tw on 127.0.0.11:53: read udp 127.0.0.1:<port>->127.0.0.11:53: i/o timeout`。
-
-**`delisting_reconcile`**：同樣那三天（4737、4940、5006）failed、`0/0`、`delisting_reconcile:internal_error`、耗時不到 0.1 秒；log 都是
-`delisting reconcile failed`：`stock_symbol_sync has not succeeded today`。其餘 6 天 success。
-
-**`intraday`**：31 輪 failed（10-22 0、10-23 1、10-26 5、10-27 4、10-28 5、10-29 7、10-30 9；週末不跑），每輪都是 `11/11`、`fetch_failed:11`、剛好 10 秒。
-log 都是 `intraday batch fetch failed`，錯誤分兩種：13 次 `lookup tw.stock.yahoo.com on 127.0.0.11:53 … i/o timeout`、
-18 次 `dial tcp [2001:4998:24:704::8000]:443: connect: network is unreachable`。每天的對照組（最接近失敗的一輪 success）都是
-`fetched intraday batch candles`（requested 11、stored 11）。I-122 抄錄的 10-29 13:30 那一輪（4996）是後者。
-
-**`corporate_action_sync`**：
-
-| id | 日期 | `job_runs` | log |
-|---|---|---|---|
-| 4573 | 10-22 | **aborted**（10-28 14:13:08 才回收），`0/0` | 06:31:24 起 49 檔 `recompute adj factor failed`（48 檔 `FATAL: the database system is in recovery mode (SQLSTATE 57P03)`、1 檔 `unexpected EOF`）→ `列出有 K 棒的標的失敗` → `job_runs finish failed`（同一個錯誤）。當天的逐檔同步⛔ 沒有做 |
-| 4671 | 10-23 | partial `166/1`：`dividends_failed:1 (00847B:internal_error)` | `yahoo dividends 00847B: HTTP 404` |
-| 4740 | 10-26 | success `189/0` | |
-| 4806 | 10-27 | partial `194/1`：`(00793B:internal_error)` | `yahoo dividends 00793B: HTTP 404` |
-| 4872 | 10-28 | success `177/0` | |
-| 4938 | 10-29 | partial `175/3`：`(1321:timeout, 2867:internal_error, 6679:internal_error)` | 1321 DNS 逾時；2867 `HTTP 404`；6679 IPv6 `network is unreachable` |
-| 5004 | 10-30 | partial `166/3`：`(00407A:timeout, 00847B:internal_error, 6578:conn_refused)` | 00407A DNS 逾時；00847B `HTTP 404`；6578 `connection reset by peer` |
-
-**涵蓋範圍**：4573 的時間窗是 10-22 06:29:55～10-28 14:13:13，所以**這段期間的 log 是完整的**（之後只有時間窗內的行）。
-完整的這段期間裡：資料庫錯誤只有 10-22 06:31:24 那一次；DNS 逾時與 IPv6 不可達只出在上述三處。整份輸出裡，**DNS 逾時 18 次**（最早 10-24 06:30:10）、**IPv6 不可達 19 次**（最早 10-23 12:15:10；19 次都是同一個位址 `2001:4998:24:704::8000`）。
-
-#### 判讀（計畫「四」）
-
-| 工作 | 歸類 | 依據 |
-|---|---|---|
-| `stock_symbol_sync` | **基礎設施的暫時性問題（DNS）** → I-123 | 失敗在 DNS 查詢，HTTP 請求⛔ 沒有送出（`status` 0、`body_bytes` 0）；10 秒對得上 Go resolver 的預設（每次 5 秒、試 2 次；⚠️ 容器的 `resolv.conf` 未查），300 秒的 HTTP 逾時⛔ 沒有用到。⛔ 不是 TWSE 的問題、⛔ 不是程式缺陷；照設計⛔ 不重試（`twse_isin.go` 的說明：失敗由人工按手動同步補） |
-| `delisting_reconcile` | **照設計的連帶失敗**（根因跟著 `stock_symbol_sync`） | 錯誤就是前置條件的 sentinel（`ErrStockSymbolSyncNotReady`） |
-| `intraday` | **基礎設施（對外連線）** → I-123；⚠️ **持續而且增加** | 13 次是 **DNS 逾時**（直接證據）。18 次是連 Yahoo 的 IPv6 位址時 **`network is unreachable`**，⚠️ **原因待查**：它們也都剛好 10 秒（Yahoo 報價 client 的逾時是 20 秒，⛔ 不是 client 逾時），可能是「A 記錄的查詢逾時、只拿到 AAAA、容器⛔ 沒有 IPv6 路由」（Go 的 resolver 允許 A／AAAA 只回一部分結果），但這只是假說，log ⛔ 沒有記錄 A／AAAA 的查詢結果，⛔ 不能據此判定是 DNS。⛔ 不是收盤時點的邊界問題（13:30 那輪與其他輪相同） |
-| `corporate_action_sync`（partial） | **照設計的 partial**（少數標的） | Yahoo 對 00847B、00793B、2867 回 404，輪到該分片時就會重複（00847B 在 10-23、10-30 兩次）；DNS 逾時 2 檔（1321、00407A）、IPv6 不可達 1 檔（6679）歸 I-123；6578 是上游重設連線 |
-| `corporate_action_sync`（10-22 aborted） | **資料庫事件** → I-124（已收斂）；**記錄的缺口** → I-125（已收斂） | DB 進入 recovery mode 讓這輪提早失敗，結束狀態也寫不進去，停在 `running` 直到重啟回收 |
-
-* 計畫書「二」推測的兩個可觀測性缺口**都證實了** → I-126（已收斂）：`stock_symbol_sync` 的整輪失敗記成 partial；`delisting_reconcile` 的前置條件不成立記成 `internal_error`。
-* ⛔ 不另立 issue：404 與 `network is unreachable` 記成 `internal_error`、`connection reset` 記成 `conn_refused`——符合規格
-  （[`architecture.md`](./architecture.md)「寫入失敗的一致性契約」：分類不出來一律 `internal_error`；`joberr` 把 reset 歸在 `conn_refused`）。
-
-#### 影響
-
-* 股票主檔 10-24、10-29、10-30 沒有更新，終止上市對帳同樣三天沒做（10-29、10-30 連續兩天）。
-* 盤中：**31 輪（5 分鐘一輪）沒有取得新資料**（10-30 一天 9 輪，55 輪中約 16%）。抓取失敗之後，那一輪仍以資料庫裡既有的 K 棒評估所有標的（`runIntradayBatch`；例如 4880 失敗的同一秒仍有 `signal generated`），下一輪⛔ 不會回頭重播已錯過的訊號；10-29 13:30 那輪（4996）已是當日最後一輪。⚠️ **缺的 K 棒之後有沒有補回、訊號有沒有遺漏，尚未驗證**。
-* 公司行動：10-22 那一輪的逐檔同步沒有做；其餘每天 1～3 檔失敗。
-* 狀態頁：4573 在 10-22 06:31～10-23 06:30 顯示「執行中」（`/scheduler/status` 取每個工作最新一筆，隔天的新一輪才蓋掉；`running` ⛔ 不會被標成 stale）。
-
-#### 後續
-
-| issue | 內容 |
-|---|---|
-| I-123 | live 容器對外連線的間歇失敗：DNS 查詢逾時、IPv6 不可達（⚠️ 最優先：每個交易日都在失敗） |
-| I-124 | 2026-10-22 06:31 live 的 postgres 進入 recovery mode（原因未查）（✅ 2026-11-13 已收斂，現況見 `architecture/data-pipeline.md`「程式註解裡的 I-124／I-125／I-126」） |
-| I-125 | `job_runs` 的結束寫入失敗後沒有重試，紀錄停在 `running`，回收後的 `aborted` 訊息與事實不符（✅ 2026-11-13 已收斂，現況見 `architecture/data-pipeline.md`「程式註解裡的 I-124／I-125／I-126」） |
-| I-126 | `job_runs` 看不出「整輪失敗」與「前置條件不成立」（✅ 2026-11-13 已收斂，現況見 `architecture/data-pipeline.md`「程式註解裡的 I-124／I-125／I-126」） |
-
-收斂：本筆的結論 review 之後即可收斂（後續由上表各自追蹤；各筆都已有自己的「證據」欄指向同一批證據）；作法歸檔到 `development-workflow.md`（計畫「十」）。⚠️ 收斂 I-122 時⛔ 不刪 `~/i122_evidence/`——要等 I-123～I-126 也都收斂。
-
-### I-123：live 容器對外連線間歇失敗——DNS 查詢逾時與 IPv6 不可達（2026-10-23 起，逐日增加）
-
-| 欄位 | 內容 |
-|---|---|
-| 狀態 | **⚠️ 新版窗口（11-23～11-27）已判讀：照 2026-11-27 的新收斂標準四項都成立，建議收斂、待使用者裁決**（2026-11-30 交接與判讀，見計畫書「十二」的「新版窗口的判讀」）。以下是之前的狀態：**新主機觀察延長一次；第二輪已被 T-088 換版截斷（2026-11-21 15:21:59 上 live，換版前已封存），新版窗口 11-23～11-27、11-28 08:00 之後交接（見計畫書「十二」）**（2026-11-20 使用者裁決照原門檻延長：第一輪 11-13～11-19 的 5 個交易日，層二 log 未見 DNS 逾時與網路不可達；intraday 275 輪中 273 輪成功，只有 11-18 兩輪最終失敗（Yahoo 回 HTTP 500、⛔ 不相連），超過「每天 ≤ 1 輪」；判讀、延長的討論與第二輪的做法見計畫書「十二」的「新主機觀察的判讀」）。之前：**新主機觀察中**（2026-11-13 使用者裁決：舊主機的觀察期判讀通過，判讀見 [`plans/i123-i126-job-retry.md`](./plans/i123-i126-job-retry.md)「十二」的「觀察期判讀」；但 DNS 逾時與 IPv6 不可達是**舊主機**的網路環境，改在新主機觀察 11-13～11-19 共 5 個交易日——新 live 已有 R4 的原因碼——之後與 I-122 一起收斂）。原狀態：進行中（⛔ 不追查原因——使用者 2026-10-30 裁決：視為網路波動或第三方維修，改由自動重跑吸收；計畫 v4（已確認）：[`plans/i123-i126-job-retry.md`](./plans/i123-i126-job-retry.md)；重跑（階段 B）✅ review 通過（2026-11-02，commit `a1e6075`）；✅ 2026-11-02 17:39 上 live（重跑已開，三項確認通過）；⚠️ 觀察 11-03 起的 5 個交易日（使用者執行）；觀察期的追加修正 R3～R5（層二 log 補原因碼與 run_id、觀察工具改讀持久化 log、部署確認補 Redis）✅ review 通過（R4 尚未上 live）：計畫書「十二」的「觀察期」） |
-| 嚴重度 | 中～高：每個交易日都有批次失敗，而且在增加；影響盤中報價（`intraday`）、股票主檔同步與終止上市對帳、公司行動同步 |
-| 分類 | 基礎設施 / live 主機的 Docker 網路 |
-| 建立日期 | 2026-10-30 |
-| 來源 | I-122 的調查 |
-| 證據 | repo 外 `~/i122_evidence/20261030T155430/`（I-122 保全；說明見 I-122 的「證據」；2026-11-12 主機搬遷後在新機相同路徑，`SHA256SUMS` 已在新機實際重驗）。⚠️ **保存到 I-122～I-126 全部收斂為止** |
-
-#### 事實（I-122 的證據）
-
-兩種失敗**分開記數**（⚠️ 第二種的原因未查，⛔ 不併成「DNS 類」）：
-
-| | DNS 查詢逾時 | IPv6 不可達 |
-|---|---|---|
-| 錯誤 | `dial tcp: lookup <主機> on 127.0.0.11:53: read udp 127.0.0.1:<port>->127.0.0.11:53: i/o timeout` | `dial tcp [2001:4998:24:704::8000]:443: connect: network is unreachable` |
-| 次數（10-22 06:30～10-30 15:54） | **18**：`intraday` 13、`stock_symbol_sync` 3、配息查詢 2 | **19**：`intraday` 18、配息查詢 1 |
-| 最早 | 10-24 06:30:10 | 10-23 12:15:10 |
-| 對象 | `tw.stock.yahoo.com` 15 次、`isin.twse.com.tw` 3 次 | 19 次都是同一個位址（Yahoo） |
-| 耗時 | 10 秒 | 也是 10 秒（`intraday` 的 `job_runs` 起訖；Yahoo 報價 client 的逾時是 20 秒） |
-
-* `intraday` 每天的失敗輪數（DNS 逾時＋IPv6 不可達）：10-23 0＋1、10-26 3＋2、10-27 2＋2、10-28 1＋4、10-29 2＋5、10-30 5＋4；10-22 整天沒有。
-* DNS 逾時出現在兩個不同的網域——⛔ 不是單一上游。10-28 06:13Z backend 容器重建之後兩種都仍然發生。
-* 10-22 06:30～10-28 14:13 log 完整的期間，其他工作的 log ⛔ 沒有這兩種錯誤。
-
-#### 之後的案例（I-122 的證據以外）
-
-* **2026-11-02 17:30～17:39 之間，部署時的 docker build**：I-123～I-126 補 live 設定後重新部署時，建置在取得 token 時 DNS 逾時
-  （`failed to fetch anonymous token: … dial tcp: lookup auth.docker.io: i/o timeout`，解析 `FROM alpine:3.20` 時），build 失敗；
-  稍後重跑成功（17:39 部署完成，見計畫書「十二」的「live 部署」）。同一天 16:20 的 dev build，同一步「load metadata for alpine:3.20」花了 22.7 秒
-  （其他 metadata 都是 0 秒；原因⛔ 未確認；那份 log 已隨 T-078 收斂刪除）。
-  * 查詢由哪個程序發出、走哪條解析路徑（dockerd、BuildKit 的 client session、上游 DNS），光憑這段錯誤⛔ 無法確認——列為**未確認**；
-    依 2026-10-30 的裁決⛔ 不另行追查。
-  * 對處置的影響：自動重跑只涵蓋 backend 程式裡的工作；**部署時的 docker build ⛔ 不在重跑範圍**，遇到時等一下再重跑部署。
-
-#### 判讀（⚠️ 推論）
-
-* **DNS 查詢逾時**：容器經 Docker 內建 DNS（`127.0.0.11:53`）查詢時，間歇在 10 秒內沒有回應（直接證據）。問題可能在 host 的上游 DNS
-  或 Docker 內建 DNS 的轉送——⚠️ **未查**，⛔ 不先推定。
-* **IPv6 不可達**：⚠️ **原因待查**。一個假說是「A 記錄的查詢逾時、只拿到 AAAA、容器⛔ 沒有 IPv6 路由」——耗時與 DNS 逾時相同，
-  而 Go 的 resolver 允許 A／AAAA 只回一部分結果（[`net.Resolver`](https://pkg.go.dev/net@go1.25.0#Resolver)）；但 log ⛔ 沒有記錄 A／AAAA 的查詢結果，
-  這只支持假說、⛔ 不能證實。也可能與 DNS 無關（例如 IPv4 也連不上時只回報 IPv6 的錯誤）。
-
-#### 待查（⚠️ 另立計畫；live 主機上的查詢一律唯讀、由使用者執行）
-
-1. host 的 DNS 設定與上游、dockerd 的 log 有沒有 DNS 轉送錯誤；容器的 `resolv.conf`。
-2. **IPv6 路由**：backend 容器與 host 有沒有 IPv6 位址與預設路由；compose 的網路有沒有開 IPv6。
-3. **A／AAAA 的查詢結果**：失敗當下兩種記錄各自有沒有回應（例如在容器裡分別查 A 與 AAAA、記下耗時與結果）。
-4. 失敗時刻的分布（是否與時段或負載有關）。
-5. 處置方向：修 host 端的 DNS；或 compose 指定 DNS；或停用 IPv6 的解析／連線；或 backend 對這類失敗重試（`stock_symbol_sync` 目前照設計⛔ 不重試）。⛔ 不在 I-122 處理。
-
 ### I-130：Replay 成交歸因與風險報酬量測口徑補強（承接 I-129 跑測分析 review 的 R2～R4）
 
 | 欄位 | 內容 |
@@ -3524,7 +3362,7 @@ G_new 的平均 R −0.170306 是這個混合口徑的模擬值，⛔ 不是已�
 
 | 欄位 | 內容 |
 |---|---|
-| 狀態 | 規劃中：計畫書 [`docs/plans/i140-intraday-bounce-dedup.md`](./plans/i140-intraday-bounce-dedup.md) v1.3 ✅ 複審通過（2026-11-24）；7.1 的 live 匯出與離線初估已完成（B 約擋掉已送出的 31%），實作與 7.3 重播排在 I-139 上版之後（2026-11-24 已取證；同日 review 裁決首版方向：只做盤中 1 分 K 的 `SUPPORT_BOUNCE` 去重，見「方向裁決」；實作排在 I-139 上版之後） |
+| 狀態 | **⚠️ 2026-11-30 裁決 (b)：用 A 上版（production 維持 A，帶 migration 081，排在 T-087 合併之前）；切到 B 要等 `todo.md` T-091（保存每輪實際讀到的最後一根 1 分 K）上 live、跑完下一個完整觀察窗口，再決定要不要採用 B**——7.3 的覆蓋率預檢不通過（上限 57.3%）、補充重播 B 送出 −32%、15 分鐘內重複 224→0，細節在計畫書（`i140` 分支）第十節。以下是之前的狀態：規劃中：計畫書 [`docs/plans/i140-intraday-bounce-dedup.md`](./plans/i140-intraday-bounce-dedup.md) v1.3 ✅ 複審通過（2026-11-24）；7.1 的 live 匯出與離線初估已完成（B 約擋掉已送出的 31%），實作與 7.3 重播排在 I-139 上版之後（2026-11-24 已取證；同日 review 裁決首版方向：只做盤中 1 分 K 的 `SUPPORT_BOUNCE` 去重，見「方向裁決」；實作排在 I-139 上版之後） |
 | 嚴重度 | 中：⛔ 不是資料錯誤，但訊號是給人決策用的，同一類觀察訊號洗版會稀釋 BREAKOUT／BREAKDOWN，也讓「訊號量」失去判讀價值 |
 | 分類 | Go／訊號引擎 |
 | 建立日期 | 2026-11-24 |

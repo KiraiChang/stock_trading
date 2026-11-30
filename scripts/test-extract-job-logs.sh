@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# scripts/extract-job-logs.py 的迴歸測試（I-122 D1；規格見 docs/plans/i122-live-batch-failures.md「八」）。
+# scripts/extract-job-logs.py 的迴歸測試（I-122 D1；規格見計畫書原文 git show 81deced:docs/plans/i122-live-batch-failures.md 的「八」）。
 #
 # ⚠️ 以 fake docker 執行（PATH 最前面放 $TD/bin/docker），⛔ 不碰 live、⛔ 不需要 image。
 # ⚠️ 失敗的案例一律檢查三件事：結束碼非零、輸出目錄裡⛔ 沒有任何檔（含暫存檔）、stderr ⛔ 不含 fixture 裡的假 secret 與 log 原文。

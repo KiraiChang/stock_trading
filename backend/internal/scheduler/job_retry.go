@@ -14,7 +14,8 @@ import (
 	"github.com/trading/backend/pkg/timeutil"
 )
 
-// 暫時性失敗的自動重跑（I-123～I-126 計畫書 docs/plans/i123-i126-job-retry.md）。
+// 暫時性失敗的自動重跑（I-123～I-126，已收斂；現況規格見 docs/architecture/data-pipeline.md「失敗後的自動重跑」，
+// 計畫書原文 git show 81deced:docs/plans/i123-i126-job-retry.md）。
 //
 //   - 層一（本檔）：三個每日工作整輪失敗、原因是暫時性時，隔 interval 重跑；
 //     主檔成功之後連帶觸發被它擋下的對帳。

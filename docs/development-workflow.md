@@ -248,6 +248,23 @@ dev 平常的帳密是公開的，所以 live 的真實資料（users、持倉�
 4. **還原與查詢**：dump 先核對 SHA-256；`pg_restore` 加 `--no-owner --no-acl`，結束碼不是 0 就停下。查詢一律帶唯讀的 `PGOPTIONS`，畫面只輸出筆數、時間範圍、雜湊。兩份 DB 要比對時，用 `copy … to stdout | copy … from stdin` 在兩個 DB 之間傳 `(主鍵, 整列 md5, 時間欄)`，比對在 postgres 裡做，⛔ 不寫成檔案、⛔ 不把大表載進記憶體。
 5. **結束**：`docker compose … stop postgres`（⛔ 不用 `down -v`，那會刪掉原本的 dev volume）。作業期間不帶 override 跑了 dev compose 的話，postgres 會換回原本的 volume，真實資料⛔ 不會暴露，但作業會中斷。作業 volume 保持未掛載，不再需要時用 `docker volume rm` 指名刪除。
 
+### live 排程失敗的唯讀查證：`job_runs`＋遮罩過的 log（I-122 的做法）
+
+排程在 live 失敗或 `partial`、要查原因時的做法（I-122，2026-10-30；I-122 已於 2026-11-30 收斂）。全部唯讀，由專人在 live 執行，Claude 只判讀輸出：
+
+* **證據目錄**：每次一個新目錄（例如 I-122 的 `~/i122_evidence/20261030T155430/`，mode 700、⛔ 不進 repo），每一步的輸出都進這個目錄，最後產生 `SHA256SUMS`。每一步都檢查結束碼，任何一步失敗就停下回報，⛔ 不跳過、⛔ 不改寫法重試。
+* **E0 環境**：`docker container inspect` 記 backend 的建立時間、image、工作目錄與掛載點；環境變數**只在 docker 的 template 裡篩出要看的鍵**（例如 `LOG_RETENTION_DAYS`、逾時設定），
+  其他值⛔ 不離開 docker，⛔ 不得改成印出整份 env。另記 `/app` 的檔名與 `config.yaml` 的 SHA-256，有效值依「環境變數 → 設定檔 → 程式預設」推導；推不出來就記「ENV 未覆寫，實際值待確認」，⛔ 不印設定檔、⛔ 不推測。
+* **E1 `job_runs`**：`psql -q -v ON_ERROR_STOP=1` 開唯讀 session（`SET default_transaction_read_only = on`），用 `\copy … TO STDOUT WITH CSV HEADER` 匯出時間範圍內的紀錄（`error` 是安全字串，可以原樣存）與每日彙總。
+  `\copy` 必須寫在同一行；⛔ 不能拿掉 `ON_ERROR_STOP=1`——少了它，SQL 失敗時 psql 照樣回 0，「檢查結束碼」就攔不到。
+* **E2 log**：`scripts/extract-job-logs.py --windows e1_job_runs.csv --out e2_logs_masked.jsonl --report e2_report.txt`（`python3 -I`）。工具由 E1 推出時間窗
+  （每筆非 success 取前後 5 秒，另外每個工作每天取一筆 success 當對照組），自己用 `docker exec … cat` 逐一讀 UTC 日期的 log 檔、檢查結束碼，
+  在記憶體裡完成過濾、遮罩（L1 拿掉 URL 的 query；L2 依形狀遮 token、JWT、連線字串與長字串）、序列化與 L3 實值比對（5 個 secret 環境變數**目前**的值與變體都⛔ 不能出現），
+  全部通過才寫檔；失敗只印類別與計數、⛔ 不印原文。L3 ⛔ 不涵蓋已輪替的舊值與非環境變數的憑證。迴歸測試 `scripts/test-extract-job-logs.sh`（fake docker，⛔ 不碰 live）。
+* **log 檔的日期是 UTC**：`backend-YYYY-MM-DD.log` 涵蓋台北當天 08:00～隔天 08:00，執行當下 UTC 日期的那個檔還在寫入；保留期 `LOG_RETENTION_DAYS`（預設 14 天），要查的日期太舊就已經被輪替刪掉。
+* **判讀**：每一種失敗分開記數，⛔ 不把不同的錯誤併成同一類；原因沒有直接證據的寫「待查」、⛔ 不先推定。
+* 原本的計畫書（E0～E3 的完整指令、工具的規格與實作備註）：`git show 81deced:docs/plans/i122-live-batch-failures.md`；I-122 的條目原文：`git show 81deced:docs/issue.md`。
+
 ### live 主機搬遷：先停寫、再做最終 dump，搬完要比對
 
 2026-11-12 live 從舊 VPS 搬到新主機（I-131，已收斂；比對紀錄見本節最後）。留下的規則：
@@ -266,8 +283,9 @@ dev 平常的帳密是公開的，所以 live 的真實資料（users、持倉�
 
 **作業資料的保留條件**（I-131 收斂之後仍然有效，⛔ 不因為 I-131 結案就清理）：
 
-* dev 的作業 volume `stock_trading_dev_i131_pgdata`（含 `merge_old`、`merge_live`）與 `stock_trading_dev_i131_redisdata`：**保留到 I-122～I-126 的觀察期判讀完成**。判讀要用 `merge_old` 查舊機的 `job_runs`（新 live 的保留期清理已經刪掉最舊的紀錄）。判讀完成、而且確認不再需要之後，才用 `docker volume rm` 指名刪除；⛔ 不用 `down -v`。
+* dev 的作業 volume `stock_trading_dev_i131_pgdata`（含 `merge_old`、`merge_live`）與 `stock_trading_dev_i131_redisdata`：原定**保留到 I-122～I-126 的觀察期判讀完成**——I-122～I-126 已在 2026-11-30 全部收斂，條件已滿足，**刪除時點由使用者決定**（volume 裡另有 2026-11-30 交接還原的 `merge_live_1128` 與 `i140_*`，I-123 判讀與 I-140 重播用的）。判讀要用 `merge_old` 查舊機的 `job_runs`（新 live 的保留期清理已經刪掉最舊的紀錄）。判讀完成、而且確認不再需要之後，才用 `docker volume rm` 指名刪除；⛔ 不用 `down -v`。
 * `~/i131_merge/live/` 裡的新 live dump（`live_analysis_20261113T104129.dump`，真實資料，目錄 700）：**刪除時點由使用者決定**，Claude ⛔ 不自行刪除。
+* I-122 的證據 `~/i122_evidence/20261030T155430/`（`SHA256SUMS` 的雜湊 `2aa614a6…`）、`~/old_vps_archive/20261112/`（舊機的 log 與兩份 dump）、`~/i131_merge/live/obs1119/`、`obs1121/`、`obs1128/`（I-123 的交接檔）：原定保存到 I-122～I-126 全部收斂，條件已滿足，**刪除時點由使用者決定**，Claude ⛔ 不自行刪除。
 * `~/i131_merge/creds/` 的臨時密碼與 `isolation.override.yml`：跟作業 volume 一起保留（啟動作業 volume 時要用），一起刪除。
 
 ##### 怎麼查的
@@ -1053,7 +1071,7 @@ I-137 起，回測有幾個值三個 runtime 都要相同，⛔ 只改其中一�
    下一輪排程就生效；盤中才設定的話，之前已執行的輪次照實保留。
 3. 設錯了用「取消這一天的手動設定」（也要填原因），回到依日曆判斷。每次儲存與取消都留在下方的操作紀錄。
 4. 日曆把交易日判成休市（理論上不會，日曆逐列分類並驗年份）時，用「手動照常開市」推翻。
-5. **I-123 之類的觀察窗口**遇到確認休市的日子：把日期與公告出處寫進確認休市清單（`OBS_V2_CLOSED_DAYS`），另存一份預定交易日清單補上順延的交易日（規則在 I-123 計畫書）。
+5. **I-123 之類的觀察窗口**遇到確認休市的日子：把日期與公告出處寫進確認休市清單（`OBS_V2_CLOSED_DAYS`），另存一份預定交易日清單補上順延的交易日（規則原文在 `git show 81deced:docs/plans/i123-i126-job-retry.md` 的「新版窗口的預定交易日」；做法摘要在 `architecture/data-pipeline.md`「live 的觀察（2026-11-13～11-27，新主機）」）。
 
 **部署時段在休市日**：平日的休市日盤中與收盤取數不跑了，但盤前清理、`sr_zone_verify`、傍晚的評估標的池、籌碼與 SR 分析的排程還在，部署照平日的時段。
 **週末**只有每天跑的 06:30 `stock_symbol_sync` 與 07:00 `delisting_reconcile`（含 08:45 前的自動重跑），其餘 cron 都只限平日——

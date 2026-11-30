@@ -97,7 +97,7 @@ delisting:
                                               # 正確性由「當日 stock_symbol_sync 必須已成功」那條依賴保證。
   timeout_sec: 0                              # 環境變數：DELISTING_TIMEOUT_SEC，0 代表沿用程式預設（60 秒）
 
-# 暫時性失敗的自動重跑（I-123～I-126 計畫書 docs/plans/i123-i126-job-retry.md；現況規格見
+# 暫時性失敗的自動重跑（I-123～I-126，已收斂；計畫書原文 git show 81deced:docs/plans/i123-i126-job-retry.md；現況規格見
 # docs/architecture/data-pipeline.md「失敗後的自動重跑」）。只認型別判得出的暫時性錯誤
 # （DNS 逾時、連線層錯誤、HTTP 5xx、DB 連線類），4xx／429／解析錯誤／預算用完⛔ 不重跑。
 # ⚠️ 只控制三層：stock_symbol_sync／corporate_action_sync（整輪早退）／delisting_reconcile 的整輪重跑

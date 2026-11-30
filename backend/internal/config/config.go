@@ -32,7 +32,8 @@ type Config struct {
 	Backtest           BacktestConfig           `mapstructure:"backtest"`
 }
 
-// JobRetryConfig 是暫時性失敗的自動重跑（I-123～I-126 計畫書 docs/plans/i123-i126-job-retry.md「3.7」）。
+// JobRetryConfig 是暫時性失敗的自動重跑（I-123～I-126，已收斂；現況規格見 docs/architecture/data-pipeline.md「失敗後的自動重跑」，
+// 計畫書原文 git show 81deced:docs/plans/i123-i126-job-retry.md 的「3.7」）。
 //
 // ⚠️ **只控制層一～三**（每日工作的整輪重跑、intraday 的批次重試、公司行動失敗標的的第二輪）；
 // 結束寫入的重試與 I-126 的狀態修正是缺陷修正，⛔ 不受這個開關控制。

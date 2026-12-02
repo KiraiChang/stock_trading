@@ -197,6 +197,7 @@ postgres 短暫進入 recovery mode——都是網路波動或第三方維修造
   `evaluation_universe_sync` 讀不到候選清單是 `partial`。
 * I-141 修改的三個每日排程（`pre_market`、`daily_close`、`chip_daily_sync`）都⛔ 不在自動重跑（`job_retry`）的範圍內，狀態改變只影響可觀測性（`job_runs`、`/scheduler/status`、排程頁）。
   `intraday` 有既有的輪內批次重試（`job_retry` 的層二，重試的是 Yahoo 批次），讀不到自選清單時那一輪在抓取之前就結束、⛔ 不會重試。
+* live：2026-11-30 上版；首個完整交易日（12-01）的收盤批次、`sr_zone_verify` 與容器 log 都通過，2026-12-02 收斂。議題與計畫書原文見 `git show 79f6ef0:docs/issue.md`、`git show 79f6ef0:docs/plans/i141-watchlist-fetch-status.md`。
 
 ### 休市日的閘門（I-139）
 

@@ -234,7 +234,7 @@
   * ✅ **第一個週末與第一個交易日**（2026-11-30 09:54 live 唯讀查詢）：11-28、11-29 只有 `delisting_reconcile` 與 `stock_symbol_sync`，都是 `success`（盤前、盤中、收盤本來就只排週一到週五）；
     11-30 `pre_market` `success`（⛔ 不是 `skipped`）、盤中 09:00～09:50 共 11 輪全部 `success`、`corporate_action_sync` 照常；當天 `market_closed` 0 筆、`market_day_overrides` 0 筆、running 0；
     backend 週末⛔ 沒有重啟（`StartedAt` 還是 11-27 14:08:03、RestartCount 0），`redis connected` 1 次，兩種 unavailable 與 panic 都是 0 次。週末首頁的「今日休市（週末）」⛔ 沒有在 live 看過，由元件測試與 dev 驗收涵蓋。
-    同日 15:00 `daily_close` `success`（11 檔）、15:02 `sr_zone_verify` `success`，之後 I-141 上版（見 I-141 計畫書第八節）。
+    同日 15:00 `daily_close` `success`（11 檔）、15:02 `sr_zone_verify` `success`，之後 I-141 上版（見 `git show 79f6ef0:docs/plans/i141-watchlist-fetch-status.md` 第八節；I-141 已於 2026-12-02 收斂）。
 * **上版安排**（2026-11-24 準備）：預定 **11-28（週六）08:45 之後**，在 I-123 新版窗口（11-23～11-27）的交接做完之後；live 從 `941f11e` 拉到當時 init 的 HEAD
   （上版前在 dev 核對：`941f11e` 之後除了 docs 只有本案的程式與前端；`i140` 分支⛔ 不能已經合併進 init）。程序照 T-088 那次（部署前檢查 → 回滾標籤 `pre-i139` → `deploy.sh` → 部署後確認），設定鍵、compose、`deploy.sh`、python 都⛔ 沒有改。
   部署後要看到：migration 80、`market_day_overrides` 存在且 0 筆、前端入口換成新版、`/api/v1/market-day-overrides` 未帶 token 回 401（換版前 404）、首頁自選清單顯示「今日休市（週末）」；
@@ -259,7 +259,7 @@
    `queries_v2.tsv` 的 `v2_intraday_daily` 加 `skipped_closed` 欄，`skipped_other` 改成排除 `market_closed`。
 
 **讀碼時順帶發現、⛔ 不在本案修的**：`pre_market` 讀不到自選清單時呼叫 `finishRun(…, 0, 0, …)`，狀態推導成 `success`（摘要有 `watchlist_fetch`）。
-`daily_close` 同樣的路徑也是如此。這是既有行為，跟休市日無關；要不要比照 T-088 的盤中改成 `failed`，另外決定。→ 2026-11-24 使用者裁決：另立 `issue.md` I-141（三個排程都改記 `failed`，查證時發現 `chip_daily_sync` 也一樣；`daily_close` 尾端照跑），⛔ 不跟本案一起上版。
+`daily_close` 同樣的路徑也是如此。這是既有行為，跟休市日無關；要不要比照 T-088 的盤中改成 `failed`，另外決定。→ 2026-11-24 使用者裁決：另立 `issue.md` I-141（2026-12-02 已收斂；三個排程都改記 `failed`，查證時發現 `chip_daily_sync` 也一樣；`daily_close` 尾端照跑），⛔ 不跟本案一起上版。
 
 **驗證**（2026-11-21）：
 

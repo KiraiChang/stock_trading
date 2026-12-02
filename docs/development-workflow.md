@@ -943,6 +943,17 @@ repo 的 `deploy.sh` 是範本（I-132 的 A3，2026-11-16）：複製到 script
 ⚠️ **live 的 scripts 目錄⛔ 沒有裝 `dc.sh`**（2026-11-30 實查）：給 live 的手動 compose 指令要寫成
 `DC=(docker compose -f compose.yml --project-directory "$PD")`、`"${DC[@]}" …`（跟 `deploy.sh` 相同，project 名稱才會是 `stock_trading`）。
 
+**live 的 `deploy.sh` 現況**（2026-12-02 16:12 換上 T-084＋T-087＋T-092 版；換檔紀錄在 `docs/plans/t087-migration-in-deploy.md` 第七節）：
+* SHA-256 `8baf84f041c7…`：`init` `1e90000` 的範本（`c95744cd…`）只改「要填的值」的 6 行——
+  `PROJECT_DIR="/opt/stacks/deploy/stock_trading/build/stock_trading/"`、`DEPLOY_BRANCH="init"`、`REDIS_ENV_FILE="/opt/stacks/scripts/redis/.env"`、
+  `DB_CONTAINER="postgres-postgres-1"`、`DB_USER="trading_user"`、`BACKUP_DIR="/opt/stacks/deploy/db-backups"`；`DB_NAME`（`trading`）、`TRIAL_PG_IMAGE`（`postgres:16-alpine`）用範本的預設值。
+* 舊檔備份在同目錄的 `deploy.sh.bak-202612021612`（`abcf1c019b25`）。⚠️ 舊檔⛔ 沒有 migration 的步驟：換回去之後只能在⛔ 沒有待套用的 migration 時拿它部署。
+* 備份目錄 `/opt/stacks/deploy/db-backups`（`app`、700）。scripts 目錄的狀態檔：`.deploy.lock`（部署鎖）、`.deploy-rollback`（回滾清單）、`.deploy-dbcheck`；
+  套用過 migration 才有 `.deploy-db-after`；出現 `.deploy-incomplete` 表示上一次部署或回滾沒有完成（見下方「回滾」）。
+* 範本改版之後，live 的檔照同一個程序重做：範本與新檔的 SHA-256 重算、6 行逐一替換（每行剛好 1 行）、先用暫存檔試跑 `--preflight` 再換檔，換之前先備份。
+* ⚠️ **已知限制**（T-092 實作複審時發現，⛔ 沒有改）：`deploy.sh` 會繼承操作者 shell 的 `COMPOSE_PROJECT_NAME`（compose 讓它優先於資料夾名稱），⛔ 沒有擋。
+  live 的 project 名稱來自 build 目錄的資料夾名（`stock_trading`），在 live 執行 `deploy.sh` 之前⛔ 不要設這個變數。
+
 流程（任何一步失敗都回傳非 0，而且在 `down` 之前就停下；錯誤訊息⛔ 不帶機密）：
 
 1. **preflight**（都在 `git pull` 之前）：build 目錄是 git checkout、在 `DEPLOY_BRANCH`、追蹤中的檔案沒有本機修改；`compose.yml` 存在；
@@ -1022,7 +1033,7 @@ repo 的 `deploy.sh` 是範本（I-132 的 A3，2026-11-16）：複製到 script
 2026-11-16 live 第一次用新版部署就因此停在第 5 步的探測（120 秒後被 `timeout` 砍掉，當時的訊息誤報成「不認得 `-check-config`」；
 ⛔ 還沒 down）；readiness 的 `compose exec` 也會卡住，而且是在 down 之後。測試在偽終端機（`script`）裡執行 `deploy.sh` 重現這個情況。
 
-**回滾**（T-092，2026-12-02；計畫書 `docs/plans/t092-deploy-rollback.md`）：⚠️ 部署失敗時⛔ 沒有自動回滾，只會回報失敗並印出 `./deploy.sh --rollback`，由人判斷要不要退回。
+**回滾**（T-092，2026-12-02 上 live、已收斂；計畫書原文 `git show 79f6ef0:docs/plans/t092-deploy-rollback.md`）：⚠️ 部署失敗時⛔ 沒有自動回滾，只會回報失敗並印出 `./deploy.sh --rollback`，由人判斷要不要退回。
 
 * **回滾目標**：pull 之前，三個服務都要存在、`running`、`RestartCount` 0、backend 與 python-server 的 `/health` 正常（不符合就停下，⛔ 不把壞掉或沒上線成功的 image 存成回滾目標）。
   替**正在跑的容器的 image**（⛔ 不是 `latest`——前一次部署如果 build 完才失敗，`latest` 已經指向沒上線的新 image）打 `<image>:rb-<run_id>`，逐一核對；
@@ -1117,7 +1128,7 @@ I-134 之後，被中斷的任務會在 python 重啟時收成 `failed`／`inter
 * ⛔ **不留跳過檢查的選項**（T-084 使用者裁決）：真的要在有回測時部署，改用人工流程（手動 build、`down`、`up -d --no-build`），並先處理那些回測。
 * psql／docker 的 stderr 丟掉，只依結束碼分類；訊息只帶兩個數字與 `DB_CONTAINER`。
 * 第二次檢查到 `down` 之間仍有幾秒的空窗，所以「部署期間⛔ 不送回測」的規範照舊保留。
-* live 換上新版 `deploy.sh` 之前，部署手冊 A 段的人工查詢照做；換上之後 A 段的查詢保留當作紀錄，判定以 `deploy.sh` 為準。
+* live 已在 2026-12-02 換上這版 `deploy.sh`（含回測檢查）：部署手冊 A 段的人工查詢保留當作紀錄，判定以 `deploy.sh` 為準。
 
 **`./deploy.sh --preflight`**：只跑第 1、2 步（含第一次回測檢查，加上讀 `MemAvailable`）與回滾目標的唯讀檢查（T-092：未完成標記存在、健康門檻不過、推不出 image 名稱、
 查不到 DB 的實例識別或版本指紋就失敗；有回滾清單時順便用 `DB_CONTAINER` 核對目前的 DB：相同時只說 `DB_CONTAINER` 那邊通過、註明 compose 連到的 DB 還沒核對（preflight ⛔ 不跑 compose，
@@ -1136,13 +1147,18 @@ scripts 目錄試跑（腳本只認自己所在的目錄）。
 → compose 的 DSN 指到別的 DB（一般回滾被擋、改回來之後通過）→ `latest` 是不認得 `-migrate` 的 image（用 `dbcheck-` 標籤查 DB、通過）；
 結束一律清掉容器、image、網路與暫存目錄）。
 
-**live 的 `deploy.sh`**（2026-11-16）：是這份範本、只替換 `PROJECT_DIR`、`DEPLOY_BRANCH`（`init`）、`REDIS_ENV_FILE` 三行，版本以 SHA-256 固定
-（先用暫存檔名 `--preflight` 試跑，再備份、換上）。目前換上的是 `bd89610` 的範本（含上面 stdin 的修正；2026-11-16 換上；經過見 `git show 85849b9:docs/plans/i132-redis-silent-disable.md` 第八節）。
-⚠️ 這一版還⛔ 沒有回測檢查、migration 與回滾的步驟。換上 T-084＋T-087＋T-092 的範本時要換的行從三行變**六行**（T-092 ⛔ 沒有新增要填的值）：加 `DB_CONTAINER`＝`postgres-postgres-1`、`DB_USER`＝`trading_user`、
-`BACKUP_DIR`＝`/opt/stacks/deploy/db-backups`（新建、700）。`TRIAL_PG_IMAGE`（`postgres:16-alpine`）與 `DB_NAME`（`trading`）的範本預設值就是 live 的值，⛔ 不用改
-（2026-11-26 live 盤點確認：主機上已經有跟 live DB 同一個 `postgres:16-alpine`）。
-換上之前另要唯讀核對 `DB_CONTAINER`／`DB_NAME` 就是三個服務正在用的 DB（程序見 `docs/plans/t084-deploy-backtest-check.md` 第八節；換檔的完整程序與指令見
-`docs/plans/t087-migration-in-deploy.md` 第七節「live `deploy.sh` 換檔程序」）。
+**live 的 `deploy.sh` 的換檔歷史**（現況見上方「live 的 `deploy.sh` 現況」）：
+* 2026-11-16（歷史紀錄，I-132）：換上 `bd89610` 的範本，只替換 `PROJECT_DIR`、`DEPLOY_BRANCH`（`init`）、`REDIS_ENV_FILE` 三行，版本以 SHA-256 固定
+  （先用暫存檔名 `--preflight` 試跑，再備份、換上；經過見 `git show 85849b9:docs/plans/i132-redis-silent-disable.md` 第八節）。那一版（`abcf1c019b25`）⛔ 沒有回測檢查、migration 與回滾的步驟。
+* 2026-12-02：換上 T-084＋T-087＋T-092 的範本（`8baf84f041c7`），要換的行從三行變**六行**：加 `DB_CONTAINER`＝`postgres-postgres-1`、`DB_USER`＝`trading_user`、
+  `BACKUP_DIR`＝`/opt/stacks/deploy/db-backups`（新建、700）。`TRIAL_PG_IMAGE`（`postgres:16-alpine`）與 `DB_NAME`（`trading`）的範本預設值就是 live 的值，⛔ 不用改
+  （2026-11-26 live 盤點確認：主機上已經有跟 live DB 同一個 `postgres:16-alpine`）。11-16 那一版備份成 `deploy.sh.bak-202612021612`。
+
+**換檔前的 DB 核對**（之後範本改版、重做 live 的檔時照做）：
+換上之前另要唯讀核對 `DB_CONTAINER`／`DB_NAME` 就是三個服務正在用的 DB：三個服務 `DATABASE_DSN` 的 host 與 database 要對得上（只取這兩項比對，⛔ 不印 DSN 與密碼），
+再從 python-server 用它自己的 DSN 唯讀查實例識別（SQL 同 `deploy.sh` 的 `INSTANCE_SQL`），跟用 `DB_CONTAINER`／`DB_USER`／`DB_NAME` 查到的逐字比對；不一致就⛔ 不換檔。
+2026-12-02 換檔時用的腳本是 repo 外的 `~/t092_swap/t087swap_dbcheck.sh`（T-084 計畫書第八節，原文 `git show 79f6ef0:docs/plans/t084-deploy-backtest-check.md`）。
+換檔的完整程序與指令見 `docs/plans/t087-migration-in-deploy.md` 第七節「live `deploy.sh` 換檔程序」。
 
 ### python 的套件版本與升級（T-083）
 

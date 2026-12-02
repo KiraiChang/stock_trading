@@ -15,7 +15,8 @@ import (
 
 // I-141：盤前、收盤、籌碼同步讀不到自選清單時明確記 failed、0/0；清單讀得到但是空的仍是 success；
 // daily_close 讀不到自選清單時，收盤尾端（sr_zone_verify）照跑、狀態各自獨立。
-// 計畫書 docs/plans/i141-watchlist-fetch-status.md 第六節。
+// 現況規格見 docs/architecture/data-pipeline.md「讀不到自選清單：整輪記 failed（I-141）」；
+// 計畫書原文 git show 79f6ef0:docs/plans/i141-watchlist-fetch-status.md 的第六節。
 
 // okZoneRepo 回一筆分析、一個 zone，Verify 成功並記下 UpdateZoneStatus（尾端會更新 zone 狀態）。
 type okZoneRepo struct {

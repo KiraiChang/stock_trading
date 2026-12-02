@@ -6,7 +6,7 @@
 `--as-of` 固定的是**列範圍**，指紋能告訴你內容變了，但當 DB 歷史被修正、還原係數更新或
 model bundle 被替換時，**能做的只有中止**——沒有 bundle 就沒有任何機制重新執行原來那份輸入。
 
-規格見 docs/issue.md I-100 計畫書「六、bundle 規格與 canonical 規則」。
+規格見 docs/sr-zone-scoring.md「bundle 的規格」（原計畫在 I-100「六、bundle 規格與 canonical 規則」，git show f664ced:docs/issue.md）。
 """
 from __future__ import annotations
 

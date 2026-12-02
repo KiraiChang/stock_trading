@@ -15,7 +15,7 @@ reader 看得到空目錄、輸家只能在空目錄上中止（達不到 no-op�
 ⛔ **probe 不通過就 fail-closed，本模組不提供弱化的 fallback**：`O_EXCL` 發布鎖的
 no-clobber 只在合作者之間成立，用弱化保證去發布「不可竄改的證據」是本末倒置。
 
-完整規格見 docs/issue.md I-100 計畫書「七-B、Stage 0 的整包原子發布」。
+完整規格見 docs/development-workflow.md「Stage 0 的整包原子發布契約」（原計畫在 I-100「七-B、Stage 0 的整包原子發布」，git show f664ced:docs/issue.md）。
 """
 from __future__ import annotations
 

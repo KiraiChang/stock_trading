@@ -1691,7 +1691,7 @@ fsync**。no-op 路徑的 fsync 失敗回同一個碼，且⛔ 完全不修改�
 
 ⚠️ **每過一天還原係數還會再變**，重產出來的是**另一份**輸入——要換 bundle 等於整個驗證重來。
 
-**2026-09-11 的實證**（原記於 `issue.md` I-100（該筆待移除））：同一條 Stage 0 指令在 D 日與 D+1
+**2026-09-11 的實證**（原記於 `issue.md` I-100，已於 2026-12-02 收斂；原文 `git show f664ced:docs/issue.md`）：同一條 Stage 0 指令在 D 日與 D+1
 各跑一次，列身分集合完全相同（14,352 列），但**產出的是不同的 bundle**：
 
 | | D 日 | D+1 |
@@ -1819,6 +1819,7 @@ Stage 2 會撞上同一道牆。見 [I-117](./issue.md#i-117stage-1-的-comparat
 Lifecycle Engine 抽離，`lifecycle_engine.py` 是該 commit 才新增的）。
 ⚠️ 用 `ecbc141^` 這種**綁定固定 SHA** 的寫法，D 與 D+1 才會拿到同一個值——
 ⛔ 不要寫成 `HEAD^` 之類會隨時間漂移的表達式。
+**維持必填**（I-115，2026-12-02 使用者裁決；review 建議）：Stage 1 用 `AFTER_REF` 選程式版本，`--before-ref` 留在執行來源紀錄；跨日比對只忽略 `--output-dir` 的值，I-129 也沿用這個契約。改成選填會增加新舊紀錄的相容性成本，所以⛔ 不改。
 
 ⚠️ **`REPLAY_DRY_RUN=1` 對 ⑤ ⛔ 無法端到端**（2026-09-18 實測）：orchestrator 的
 comparator 在 dry-run 下**只印 argv、⛔ 不產出 `crossday_artifact.json`**，而 finalizer 的
@@ -2017,7 +2018,7 @@ tag 與 `python/scripts/test.sh` 等腳本共用，也⛔ 沒有任何備份。�
 ② 見證趟  AFTER_REF=e1cbbbd I074_STAGE=2 scripts/run-replay-offline.sh --bundle <bundle> \
              --output-dir <run 目錄>/witness --before-ref 'ecbc141^' --i074-preflight
            ⚠️ `AFTER_REF=e1cbbbd`：after' 跑的是**原始 e1cbbbd**、⛔ 不設 TOOLING_PATCH（E7 會擋）
-           ⚠️ `--before-ref` 與 D+1 相同；Stage 1 模式⛔ 不使用它，只是 CLI 必填（見 issue.md I-115）
+           ⚠️ `--before-ref` 與 D+1 相同；Stage 1 模式⛔ 不使用它，只是 CLI 必填（I-115，維持必填）
            ⚠️ `I074_STAGE` 是封閉列舉（1／2），只決定用哪一份 identity，⛔ 不是路徑
            ⚠️ **E7 在 Docker 之前就驗**：runner 用 Stage 1 信任錨比對這一趟的 base commit 與
               tooling patch——錯設 AFTER_REF 或殘留 TOOLING_PATCH 會**立刻**中止（⛔ 不燒完一整趟）

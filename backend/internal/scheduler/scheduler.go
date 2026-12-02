@@ -671,7 +671,7 @@ func (s *Scheduler) runPreMarketWork(ctx context.Context) {
 	// **傳 callback 取得逐檔失敗**——BackfillHistory 本來就支援（fetcher.go 的 onSymbol），
 	// 傳 nil 只拿得到總數，聯集就得退化成 max() 而低估：A 回補失敗、B 評估失敗時
 	// 真正的聯集是 2，max(1,1) 只算成 1，甚至可能把該判 failed 的輪次判成 partial。
-	// （Yahoo 批次那條給不出逐檔資訊，那是 issue.md I-103 的範圍，不是這裡。）
+	// （Yahoo 批次那條的逐檔結果由 I-103 處理，見 docs/yahoo-intraday-integration.md，不是這裡。）
 	tally := newJobFailureTally()
 	s.fetcher.BackfillHistory(ctx, symbols, 5, func(symbol string, err error) {
 		if err != nil {

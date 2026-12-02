@@ -21,7 +21,8 @@ import (
 )
 
 // T-088＋I-103：盤中逐檔的抓取與寫入結果、評估前的判定、逐輪逐檔的存證。
-// 計畫書 docs/plans/t088-i103-intraday-data-availability.md 第七節的案例都在這裡（真的 SQLite、真的訊號引擎）。
+// 計畫書第七節的案例都在這裡（真的 SQLite、真的訊號引擎）；計畫書原文 git show f664ced:docs/plans/t088-i103-intraday-data-availability.md，
+// 現況見 docs/yahoo-intraday-integration.md「逐檔結果、能不能評估與存證（T-088＋I-103）」。
 
 type scriptSource struct {
 	mu      sync.Mutex

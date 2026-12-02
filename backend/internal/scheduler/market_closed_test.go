@@ -14,7 +14,8 @@ import (
 	"github.com/trading/backend/internal/tradingday"
 )
 
-// I-139：休市日的閘門只在 cron 入口。計畫書 docs/plans/i139-trading-calendar-scheduler.md 第七節的排程案例。
+// I-139：休市日的閘門只在 cron 入口（現況見 docs/architecture/data-pipeline.md「休市日的閘門（I-139）」；
+// 案例出自計畫書第七節，原文 git show f664ced:docs/plans/i139-trading-calendar-scheduler.md）。
 
 type closedCal struct {
 	err    error

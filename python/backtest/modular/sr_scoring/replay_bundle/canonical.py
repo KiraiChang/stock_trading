@@ -2,8 +2,8 @@
 
 **為什麼要 canonical**：bundle 是「可被獨立複核的證據」，同一份輸入在不同機器、不同
 Python 版本重產時必須得到**逐位元相同**的檔案，否則 `content_hash8` 會漂移，
-「同輸入 → 同 bundle ID」這個契約就不成立（見 docs/issue.md I-100 計畫書「六、bundle
-規格與 canonical 規則」）。
+「同輸入 → 同 bundle ID」這個契約就不成立（現況見 docs/sr-zone-scoring.md「bundle 的規格」；
+原計畫在 I-100「六、bundle 規格與 canonical 規則」，git show f664ced:docs/issue.md）。
 
 三組規則（⛔ 任何一條都不能只在某一端實作——builder 與 loader 都走這裡）：
 

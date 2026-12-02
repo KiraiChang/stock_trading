@@ -239,7 +239,7 @@ def fetch_candles(
 
     **`as_of`（I-100）**：把資料尾端釘在某一個台北交易日（含當日）。沒有它的話，
     這裡取的是**最新** N 根，live 每天收盤新增一根 K 棒，同一條指令隔天就抽到不同的列——
-    decision replay 的 cohort 因此隔天就重現不了（見 docs/issue.md I-100）。
+    decision replay 的 cohort 因此隔天就重現不了（I-100；現況見 docs/sr-zone-scoring.md「Decision Replay 的 as-of 邊界」）。
     ⚠️ 它與 `limit` 是**兩件事**：`limit` 控制根數，`as_of` 控制尾端。
 
     **`conn`**：傳入既有連線時就在該連線上查（Stage 0 的唯讀快照用），

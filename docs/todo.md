@@ -54,7 +54,7 @@
 
 | 欄位 | 內容 |
 |---|---|
-| 狀態 | 規劃中：計畫書 [`docs/plans/t093-weekday-afternoon-batch-shift.md`](./plans/t093-weekday-afternoon-batch-shift.md) v1.3（2026-12-02 併入三輪 review，複審通過、可進實作） |
+| 狀態 | 規劃中：計畫書 [`docs/plans/t093-weekday-afternoon-batch-shift.md`](./plans/t093-weekday-afternoon-batch-shift.md) v1.3（三輪 review 通過）；2026-12-02 repo 已實作、dev 驗證通過，待 live 切換（先 `.env`、後新 image） |
 
 ### T-091：盤中逐檔存證保存每輪評估實際讀到的最後一根 1 分 K（I-140 的精確重播要用）
 

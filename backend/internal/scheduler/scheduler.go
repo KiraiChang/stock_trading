@@ -308,7 +308,7 @@ func (s *Scheduler) Start() {
 	// 它照跑），所以「有沒有排程會觸發它」等同於 daily_close。
 	s.markRegistered("sr_zone_verify")
 
-	// 籌碼採集：與 15:00 收盤掃描解耦，改為傍晚獨立排程（預設 21:00，見
+	// 籌碼採集：與 15:00 收盤掃描解耦，改為晚間獨立排程（預設 22:00，見
 	// config chip.sync.cron）。FinMind 法人資料收盤後傍晚、融資融券更要晚間
 	// 才由 TWSE 發布，若沿用 15:00 會抓到空資料、只能靠隔天 lookback 回補，
 	// 造成資料庫永遠落後一天（見 docs/chip-analysis-design.md 第8節）。
@@ -1393,7 +1393,7 @@ func dropDelistedSymbols(
 // **為什麼跳過是安全的**（見 docs/architecture.md 的日 K 維護段）：
 // 跳過的前提是「已存在的當日日 K 是定案值」。
 // 池內標的**不進盤中掃描**，當日日 K 只有兩個可能來源——`daily_close`（15:00，只涵蓋與
-// watchlist 重疊的那幾檔）與本 job 自己（16:00），兩者都在收盤後。所以不存在
+// watchlist 重疊的那幾檔）與本 job 自己（預設 19:30），兩者都在收盤後。所以不存在
 // 「跳過了一根還會變動的盤中值」。
 //
 // ⚠️ **這個論證依賴「池不進盤中」這條分工。** 若日後池被接進盤中掃描或任何會在盤中寫入
@@ -1726,9 +1726,9 @@ func srAnalysisJobName(withChip bool) string {
 
 // RunSRAnalysis 是 **cron 的入口**：自己取得所有權、自己釋放。
 //
-// **取不到時會寫一筆 failed 的 job_run**，不是靜默返回。兩支 cron 相隔五小時，
-// 撞在一起代表前一輪超時五小時以上，那是事故；而且被丟掉的那一輪
-// **不會在隔天自動補回來**——隔天 17:00 分析的是下一根日 K，
+// **取不到時會寫一筆 failed 的 job_run**，不是靜默返回。兩支 cron 相隔四小時（預設 19:00／23:00），
+// 撞在一起代表前一輪超時四小時以上，那是事故；而且被丟掉的那一輪
+// **不會在隔天自動補回來**——隔天不含籌碼那輪分析的是下一根日 K，
 // 不會補建前一天缺少的 chip-round 分析。看不見就等於沒發生過。
 func (s *Scheduler) RunSRAnalysis(withChip bool) {
 	ctx := context.Background()
@@ -1774,7 +1774,7 @@ func (s *Scheduler) TryStartSRAnalysis(withChip bool) (string, bool) {
 // 見 docs/architecture.md「兩個標的清單」。
 //
 // **為什麼一天跑兩輪**：SR 分析吃籌碼（trading_score 的 Chip 佔 15%），而籌碼要晚間才
-// 發布。17:00 那輪拿到的是前一日籌碼，22:00 那輪才有當日的。兩輪站在同一根 K 棒上，
+// 發布。不含籌碼那輪（預設 19:00）拿到的是前一日籌碼，含籌碼那輪（預設 23:00）才有當日的。兩輪站在同一根 K 棒上，
 // 只有籌碼不同。
 //
 // **序列執行**：這台 host 只有 2GiB。逐檔的峰值等同使用者手動點一次分析；
@@ -1852,14 +1852,14 @@ func (s *Scheduler) runSRAnalysisOwned(ctx context.Context, withChip bool) {
 // srAnalysisSkipReason 回傳 (跳過原因, 是否該跑)。
 //
 // 這裡的判斷全部**從資料推導**，不靠行程內狀態——重啟後行為要一致，而且兩輪的規則
-// 刻意不同（否則 17:00 跑完就會把 22:00 整輪擋掉）。四個跳過條件：
+// 刻意不同（否則不含籌碼那輪跑完就會把含籌碼那輪整輪擋掉）。四個跳過條件（預設時刻：不含籌碼 19:00、含籌碼 23:00）：
 //
 //   - 兩輪共同：最新 K 棒的交易日必須是今天。一次處理掉假日、停牌、daily_close 尚未完成。
-//   - 僅 17:00：今天這根 K 棒已經分析過就不必再算。
-//   - 僅 22:00：**當日籌碼尚未入庫就跳過**（查 chip_scores 本身，不是查最新分析用了什麼）。
-//     21:00 的採集失敗或還沒寫完時跑這一輪，結果會與 17:00 那輪一模一樣——白算一次，
+//   - 僅不含籌碼那輪：今天這根 K 棒已經分析過就不必再算。
+//   - 僅含籌碼那輪：**當日籌碼尚未入庫就跳過**（查 chip_scores 本身，不是查最新分析用了什麼）。
+//     籌碼採集（預設 22:00）失敗或還沒寫完時跑這一輪，結果會與不含籌碼那輪一模一樣——白算一次，
 //     還多推一次 observed_absences。
-//   - 僅 22:00：當日籌碼已入庫、但最新那筆分析已經用過它了，同樣不必再算。
+//   - 僅含籌碼那輪：當日籌碼已入庫、但最新那筆分析已經用過它了，同樣不必再算。
 //
 // **所有查詢都帶 timeframe。** 少了它，使用者手動跑過的 5m 分析會擋掉 1d 的排程。
 func (s *Scheduler) srAnalysisSkipReason(
@@ -1889,15 +1889,15 @@ func (s *Scheduler) srAnalysisSkipReason(
 	}
 
 	if !withChip {
-		// 17:00 那輪：今天這根 K 棒已經分析過就不必再算。
+		// 不含籌碼那輪：今天這根 K 棒已經分析過就不必再算。
 		if latest != nil && taipeiDate(latest.AnalyzedAt).Equal(today) {
 			return "已分析過今日 K 棒", false
 		}
 		return "", true
 	}
 
-	// 22:00 那輪的前提是「當日籌碼已經入庫」。**光看最新分析用的是不是今日籌碼不夠**：
-	// 21:00 的 chip sync 失敗或還沒寫完時，那個條件同樣成立（最新分析用的是昨日籌碼），
+	// 含籌碼那輪的前提是「當日籌碼已經入庫」。**光看最新分析用的是不是今日籌碼不夠**：
+	// chip sync 失敗或還沒寫完時，那個條件同樣成立（最新分析用的是昨日籌碼），
 	// 於是這一輪會拿著昨日籌碼再產生一筆內容相同的分析——白算一次，還多推一次
 	// observed_absences，污染的正是 T-049 要用的 production 母體。所以先查籌碼本身。
 	if s.chipScores != nil {
@@ -1935,7 +1935,7 @@ func taipeiDate(t time.Time) time.Time {
 // chipTradeDateIs 判斷這筆分析用的籌碼是不是 day 當天的。
 //
 // chip_summary 是 Python 產生的 JSON，`trade_date` 缺席或為 null 是**正常**的
-// （該檔當日沒有籌碼資料時就會這樣），一律當成「不是今天」——保守側會讓 22:00 那輪
+// （該檔當日沒有籌碼資料時就會這樣），一律當成「不是今天」——保守側會讓含籌碼那輪
 // 照跑，而不是誤判成已經算過。
 func chipTradeDateIs(chipSummary store.RawJSON, day time.Time) bool {
 	if len(chipSummary) == 0 {

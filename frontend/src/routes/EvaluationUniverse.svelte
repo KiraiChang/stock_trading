@@ -657,7 +657,7 @@
         <p class="text-muted text-xs">
           這裡是**已確認的選池**，與上面兩區的研究過程不同。排程
           <code class="text-white">evaluation_universe_sync</code>
-          每個交易日 16:00 更新這批標的的日 K；<strong class="text-white">預設關閉</strong>，
+          每個交易日晚間（預設平日 19:30）更新這批標的的日 K；<strong class="text-white">預設關閉</strong>，
           未啟用時要用右上角手動對齊。跑 evaluation 前尾端沒對齊，各檔的評估視窗會錯開。
         </p>
 

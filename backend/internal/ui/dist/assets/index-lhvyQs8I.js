@@ -69,7 +69,7 @@ var W0=Object.defineProperty;var V0=(l,e,t)=>e in l?W0(l,e,{enumerable:!0,config
           屆時可用 job_id 查詢。</p>`,ue=m(),be=a("div"),il&&il.c(),se=m(),le=a("textarea"),ae=m(),Q=a("div"),re=a("label"),_e=_(`天數
             `),ve=a("input"),xe=m(),ge=a("span"),Ae=_(pe),ie=_(" 檔，預估 "),oe=_(he),Ce=m(),Te=a("span"),Te.textContent="（FinMind 節流 5 檔/分）",Ye=m(),Re=a("button"),Ee=_(De),Ze=m(),ol&&ol.c(),Ve=m(),ke=a("div"),Oe=a("div"),Qe=a("h2"),Qe.textContent="③ 已入池（系統每日維護日 K）",Ie=m(),ye=a("div"),He=a("button"),it=_(ht),Pe=m(),ot=a("button"),ot.textContent="手動對齊日 K",ft=m(),$e=a("div"),rt=a("p"),rt.innerHTML=`這裡是**已確認的選池**，與上面兩區的研究過程不同。排程
           <code class="text-white">evaluation_universe_sync</code>
-          每個交易日 16:00 更新這批標的的日 K；<strong class="text-white">預設關閉</strong>，
+          每個交易日晚間（預設平日 19:30）更新這批標的的日 K；<strong class="text-white">預設關閉</strong>，
           未啟用時要用右上角手動對齊。跑 evaluation 前尾端沒對齊，各檔的評估視窗會錯開。`,pt=m(),mt=a("details"),Fe=a("summary"),Fe.textContent="匯入 selection report（設定選池成員）",Je=m(),ut=a("div"),St=a("p"),St.innerHTML=`吃 <code class="text-white">scripts/build-selection-report.sh</code> 產出的 JSON。
               <strong class="text-white">逐檔的 bucket 與凍結邊界都從報告取</strong>——
               邊界是 17 位有效數字，手打必然出錯而且沒有東西擋得下來。`,ct=m(),xt=a("div"),Bt=a("label"),Lt=_(`universe_version

@@ -133,7 +133,7 @@ chip:
   sync:
     history_trading_days: 500   # 環境變數：CHIP_SYNC_HISTORY_TRADING_DAYS，backfill 預設回補天數
     batch_size: 50               # 環境變數：CHIP_SYNC_BATCH_SIZE，DB 批次寫入大小
-    cron: "0 21 * * 1-5"        # 環境變數：CHIP_SYNC_CRON，日結籌碼採集排程（台北時區）。
+    cron: "0 22 * * 1-5"        # 環境變數：CHIP_SYNC_CRON，日結籌碼採集排程（台北時區；T-093 起預設 22:00，跟 live 相同）。
                                  # 與 15:00 收盤掃描解耦：FinMind 法人傍晚、融資融券晚間才發布，
                                  # 太早抓會是空資料造成落後一天。需自動重試可設多時段如 "0 18,20,22 * * 1-5"。
 
@@ -145,13 +145,13 @@ chip:
 # 走的是與使用者手動分析**同一條**帶身分追蹤的路徑（會寫 zone_uid）。
 #
 # 兩個 cron 是刻意的：SR 分析吃籌碼（trading_score 的 Chip 佔 15%），而籌碼要晚間才發布。
-#   cron      17:00 → 當日 K 棒 ＋ 前一日籌碼（收盤後盡快有一份）
-#   chip_cron 22:00 → 當日 K 棒 ＋ 當日籌碼（晚於 chip sync 21:00、早於 sr_evaluation 22:30）
+#   cron      19:00 → 當日 K 棒 ＋ 前一日籌碼（收盤後的第一份；T-093 起從 17:00 移到 19:00，平日 14:00～18:00 不排批次）
+#   chip_cron 23:00 → 當日 K 棒 ＋ 當日籌碼（晚於 22:00 的 chip sync 1 小時；T-093 起跟 live 相同）
 # 兩輪都會跳過「最新 K 棒不是今天」的標的；chip_cron 那輪額外跳過「籌碼不是今天」的標的。
 sr_analysis:
   enabled: false                 # 環境變數：SR_ANALYSIS_ENABLED
-  cron: "0 17 * * 1-5"           # 環境變數：SR_ANALYSIS_CRON，台北時區
-  chip_cron: "0 22 * * 1-5"      # 環境變數：SR_ANALYSIS_CHIP_CRON，台北時區
+  cron: "0 19 * * 1-5"           # 環境變數：SR_ANALYSIS_CRON，台北時區
+  chip_cron: "0 23 * * 1-5"      # 環境變數：SR_ANALYSIS_CHIP_CRON，台北時區
   timeframe: "1d"                # 環境變數：SR_ANALYSIS_TIMEFRAME
   limit: 400                     # 環境變數：SR_ANALYSIS_LIMIT，抓取的歷史 K 棒根數
 
@@ -194,14 +194,15 @@ sr_evaluation:
 # 籌碼同步、signal 或 production SR 分析——那是「新標的不能放進 watchlists」的核心約束。
 evaluation_universe:
   enabled: false                 # 環境變數：EVALUATION_UNIVERSE_ENABLED
-  cron: "0 16 * * 1-5"           # 環境變數：EVALUATION_UNIVERSE_CRON，台北時區。
-                                 # 選 16:00：晚於 daily_close（15:00 已確認 FinMind 當日日K已發布，
-                                 # 14:00 曾抓到 count=0），且與 21:00 籌碼採集有近 5 小時緩衝。
+  cron: "30 19 * * 1-5"          # 環境變數：EVALUATION_UNIVERSE_CRON，台北時區。
+                                 # 選 19:30（T-093，原 16:00）：晚於 daily_close（15:00 已確認 FinMind 當日日K已發布，
+                                 # 14:00 曾抓到 count=0）、排在 19:00 的 SR 分析之後；約 26 分鐘＋缺漏偵測，
+                                 # 最晚約 20:02 結束，離 22:00 籌碼採集約 2 小時，不搶 FinMind 的請求額度。
   days: 10                       # 環境變數：EVALUATION_UNIVERSE_DAYS，往前幾個日曆天。
                                  # 10 而非 5 是為了容忍連假；成本與天數無關（1 request/檔）。
 
 # 日 K 缺漏偵測（現況見 docs/architecture.md；原記於 issue.md I-091，已收斂）。**沒有自己的 cron**：跟著 evaluation_universe 那輪
-# （16:00）在回補之後跑，但寫獨立的 job_runs 紀錄 candle_gap_detection——
+# （預設平日 19:30）在回補之後跑，但寫獨立的 job_runs 紀錄 candle_gap_detection——
 # 偵測判 partial 不會污染 evaluation_universe_sync 的狀態。
 #
 # 要解的問題：evaluation_universe_sync 的 success 只代表「請求沒失敗」，不代表

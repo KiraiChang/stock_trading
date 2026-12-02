@@ -517,7 +517,7 @@ gin 不允許同一位置有兩個不同名的 wildcard，那樣寫會在服務�
 
 3. **`snapshots[].gap_days` 不能忽略。** timeline 的解析度**等於 SR 分析的執行頻率**。
    鏈上的空白**不代表那段期間沒有事件**，只代表那段期間沒有分析。分析排程見
-   `POST /scheduler/sr-analysis/run`（live 平日 17:00／23:00，見 [`architecture.md`](./architecture.md)「晚間兩輪的時間」；預設關閉）。
+   `POST /scheduler/sr-analysis/run`（平日 19:00／23:00，見 [`architecture.md`](./architecture.md)「平日收盤後批次的時間」；預設關閉）。
 
    `snapshots` 取自 **`stock_sr_zone_analyses`（所有分析）**，不是事件鏈——
    一次沒有偵測到任何事件的分析不會留下任何鏈，只看鏈會把它報成「沒有觀測」。
@@ -1082,7 +1082,7 @@ log 印 `total=11`、`job_runs` 記 `10`，兩個都叫 total 卻是不同的值
 
 ### POST `/scheduler/evaluation-universe-sync/run`
 
-手動觸發評估標的池的日 K 維護，與 `evaluation_universe_sync` 排程（平日 16:00）共用邏輯。
+手動觸發評估標的池的日 K 維護，與 `evaluation_universe_sync` 排程（平日 19:30）共用邏輯（尾端同樣接著跑 `candle_gap_detection`）。
 立即回應，實際執行在背景；結果查 `GET /scheduler/status` 的 `evaluation_universe_sync`。
 
 **為什麼需要這個入口**：該排程**預設關閉**（一次約 131 個 FinMind 請求、26 分鐘），
@@ -1107,17 +1107,17 @@ log 印 `total=11`、`job_runs` 記 `10`，兩個都叫 total 卻是不同的值
 **Query：** `with_chip=true` 走含當日籌碼那一輪（`sr_analysis_chip`），省略則是不含的那輪。
 
 **為什麼一天兩輪**：SR 分析吃籌碼（`trading_score` 的 Chip 佔 15%），而 FinMind 的法人／
-融資券要晚間才發布。`sr_analysis`（平日 17:00）拿到的是**前一日**籌碼，
-`sr_analysis_chip`（live 平日 23:00，晚於 22:00 的籌碼採集；repo 的預設仍是 22:00／21:00，見 [`architecture.md`](./architecture.md)「晚間兩輪的時間」）才有當日的。兩輪站在同一根 K 棒上，
+融資券要晚間才發布。`sr_analysis`（平日 19:00）拿到的是**前一日**籌碼，
+`sr_analysis_chip`（平日 23:00，晚於 22:00 的籌碼採集，見 [`architecture.md`](./architecture.md)「平日收盤後批次的時間」）才有當日的。兩輪站在同一根 K 棒上，
 只有籌碼不同。
 
-**跳過不是失敗**，每檔各自判斷，`job_runs.symbols_total` 會把跳過的扣掉：
+**跳過不是失敗**，每檔各自判斷。`job_runs.symbols_total` 是自選清單的大小，**跳過的⛔ 不扣**、也⛔ 不算進 `symbols_failed`（I-092 之後；2026-12-02 T-093 更正這裡的舊說法）。分析了幾檔、跳過幾檔只在 log：`sr analysis done` 的 `total`／`analyzed`／`skipped`／`failed`，每一檔的跳過原因在 `sr analysis skipped` 的 `reason`——全部跳過也會記 `success`，判讀時要看 `analyzed`：
 
 | 情況 | 適用 | 原因 |
 |---|---|---|
 | 最新 K 棒不是今天 | 兩輪 | 假日、停牌，或 `daily_close` 還沒跑完 |
-| 已分析過今日 K 棒 | 僅 17:00 那輪 | 同一根 K 棒不必重算 |
-| **當日籌碼尚未入庫** | 僅 23:00 那輪 | 22:00 的籌碼採集失敗或還沒寫完時，這一輪算出來的東西會與 17:00 那輪相同 |
+| 已分析過今日 K 棒 | 僅 19:00 那輪 | 同一根 K 棒不必重算 |
+| **當日籌碼尚未入庫** | 僅 23:00 那輪 | 22:00 的籌碼採集失敗或還沒寫完時，這一輪算出來的東西會與 19:00 那輪相同 |
 | 已用今日籌碼分析過 | 僅 23:00 那輪 | 再算一次結果相同，還會多推一次 zone 身分的缺席計數 |
 | 沒有任何 K 棒 / 沒有任何籌碼資料 | 依上面兩類 | 這檔還沒被採集過（新標的，或來源沒有收錄）。**不是錯誤**，不記 warn |
 | 查不到 K 棒 / 籌碼查詢失敗 | 依上面兩類 | 查詢本身失敗。記 warn，該檔跳過但不影響其餘標的 |
@@ -1153,7 +1153,7 @@ log 印 `total=11`、`job_runs` 記 `10`，兩個都叫 total 卻是不同的值
 `running_job` 是**目前持有所有權**的那一輪，可能與你請求的那一輪不同。
 被擋掉的手動請求**不寫 `job_runs`**（那是連點兩次，不是排程事故）；
 被擋掉的 **cron** 輪次則會寫一筆 `failed` 的 `job_runs`，`error` 欄位帶持有者名稱
-——那一輪**不會在隔天自動補回來**（隔天 17:00 分析的是下一根日 K），所以必須看得見。
+——那一輪**不會在隔天自動補回來**（隔天 19:00 分析的是下一根日 K），所以必須看得見。
 
 ---
 

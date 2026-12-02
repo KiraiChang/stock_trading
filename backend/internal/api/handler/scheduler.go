@@ -79,7 +79,7 @@ func (h *SchedulerHandler) RunEvaluationUniverseSync(c *gin.Context) {
 
 // RunSRAnalysis 手動觸發 SR 分析排程（contract 見 docs/api-reference.md）。
 //
-// `with_chip=true` 走 22:00 那輪的規則（額外要求當日籌碼已入庫）。**這個入口是必要的**：
+// `with_chip=true` 走含籌碼那輪（預設 23:00）的規則（額外要求當日籌碼已入庫）。**這個入口是必要的**：
 // cron 預設關閉，而 todo.md T-049 前置①（新舊兩套 active 事件集合的逐日並行比對）
 // 要的母體得先有辦法補跑；另外排程漏跑時也只有這裡能補。
 // **這裡原本還寫著 issue.md I-074，2026-09-01 移除**：decision replay 讀的是 candles
@@ -158,14 +158,14 @@ var jobStaleThreshold = map[string]time.Duration{
 	"sr_evaluation":     72 * time.Hour,
 	// 平日 06:30 跑一次；跨週末最長間隔是週五到週一，加上緩衝取 80 小時。
 	"corporate_action_sync": 80 * time.Hour,
-	// 平日 16:00 跑一次，同樣跨週末，取 80 小時。
+	// 平日跑一次（預設 19:30），同樣跨週末，取 80 小時。
 	// 本 job 與 sr_evaluation 預設關閉，未註冊時 GetStatus 回 disabled 而不套用這個門檻。
 	"evaluation_universe_sync": 80 * time.Hour,
 	// 跟著 evaluation_universe_sync 那輪跑，所以門檻相同。
 	// 預設關閉；未註冊時 GetStatus 回 disabled 而不套用門檻——那正是「關閉」與
 	// 「該跑卻沒跑」要分得開的原因。
 	"candle_gap_detection": 80 * time.Hour,
-	// SR 分析排程平日各跑一次（17:00 / 22:00），跨週末同樣取 80 小時。
+	// SR 分析排程平日各跑一次（預設 19:00 / 23:00），跨週末同樣取 80 小時。
 	// 預設關閉，未註冊時 GetStatus 回 disabled 而不套用門檻。
 	"sr_analysis":      80 * time.Hour,
 	"sr_analysis_chip": 80 * time.Hour,

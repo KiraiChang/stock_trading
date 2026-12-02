@@ -161,8 +161,8 @@ type ChipSyncConfig struct {
 	BatchSize int `mapstructure:"batch_size"`
 	// Cron 為籌碼每日採集的排程時間（robfig/cron 格式，台北時區）。籌碼採集與
 	// 15:00 收盤掃描解耦：FinMind 的法人資料收盤後傍晚、融資融券更要晚間才由
-	// TWSE 發布，故預設排在 21:00；需要自動重試時可設多時段（例如
-	// "0 18,20,22 * * 1-5"），upsert 天生冪等，重跑安全。
+	// TWSE 發布，故預設排在 22:00（T-093 起，跟 live 相同；原 21:00）；需要自動重試時可設多時段（例如
+	// "0 20,22 * * 1-5"），upsert 天生冪等，重跑安全。
 	Cron string `mapstructure:"cron"`
 }
 
@@ -184,14 +184,13 @@ type SREvaluationConfig struct {
 // （現況見 docs/architecture.md「SR 分析的兩個時段共用一個執行所有權」）。
 //
 // **兩個 cron 是刻意的，不是重複。** SR 分析吃籌碼（trading_score 的 Chip 佔 15%），
-// 而 FinMind 的法人／融資券要晚間才發布（chip.sync.cron 預設 21:00）：
+// 而 FinMind 的法人／融資券要晚間才發布（chip.sync.cron 預設 22:00）：
 //
-//   - Cron（預設 17:00）：當日 K 棒 ＋ **前一日**籌碼。收盤後盡快有一份可看的分析。
-//   - ChipCron（預設 22:00）：當日 K 棒 ＋ **當日**籌碼。晚於籌碼採集、早於
-//     sr_evaluation（22:30）。
+//   - Cron（預設 19:00）：當日 K 棒 ＋ **前一日**籌碼。收盤後的第一份分析（T-093：平日 14:00～18:00 不排批次）。
+//   - ChipCron（預設 23:00）：當日 K 棒 ＋ **當日**籌碼。晚於籌碼採集 1 小時。
 //
 // 兩輪各自有前置檢查，不符就跳過該檔而不是失敗；ChipCron 那輪額外要求籌碼
-// trade_date 是今天，否則跑出來的東西與 17:00 那輪相同，白跑還多推一次
+// trade_date 是今天，否則跑出來的東西與不含籌碼那輪相同，白跑還多推一次
 // observed_absences。**一天兩輪會讓 observed_absences 一天前進兩次**，
 // 於是 MAX_OBSERVED_ABSENCES=3 的實質意義是約 1.5 個交易日而不是 3 個——
 // 那是刻意接受並記錄的，見 docs/sr-zone-scoring.md「資格閘門」。
@@ -241,9 +240,9 @@ type SRZoneVerifyConfig struct {
 // 在 5 req/min 的節流下約 26 分鐘。不該讓它預設開著，比照 sr_evaluation 的處理。
 type EvaluationUniverseConfig struct {
 	Enabled bool `mapstructure:"enabled"`
-	// Cron 為每日維護時間（台北時區）。預設 16:00：晚於 daily_close（15:00，已確認
-	// FinMind 當日日 K 已發布——14:00 曾抓到 count=0），且與 21:00 的籌碼採集有近 5 小時
-	// 緩衝，26 分鐘的執行窗不會重疊。
+	// Cron 為每日維護時間（台北時區）。預設 19:30（T-093，原 16:00）：晚於 daily_close（15:00，已確認
+	// FinMind 當日日 K 已發布——14:00 曾抓到 count=0）與 19:00 的 SR 分析；連同缺漏偵測最晚約 20:02 結束，
+	// 離 22:00 的籌碼採集約 2 小時，⛔ 不搶 FinMind 的請求額度。
 	Cron string `mapstructure:"cron"`
 	// Days 為每次回補往前幾個**日曆天**。10 而非 5 是為了容忍連假與國定假日；
 	// 成本與天數無關（FetchDailyCandles 把日期區間塞在同一個請求裡，1 request/檔）。
@@ -405,7 +404,7 @@ func Load() (*Config, error) {
 	viper.SetDefault("backtest.max_symbols", 20)
 	viper.SetDefault("chip.sync.history_trading_days", 500)
 	viper.SetDefault("chip.sync.batch_size", 50)
-	viper.SetDefault("chip.sync.cron", "0 21 * * 1-5")
+	viper.SetDefault("chip.sync.cron", "0 22 * * 1-5")
 	viper.SetDefault("sr_evaluation.enabled", false)
 	viper.SetDefault("sr_evaluation.cron", "30 22 * * 1-5")
 	viper.SetDefault("sr_evaluation.symbols", []string{})
@@ -423,7 +422,7 @@ func Load() (*Config, error) {
 	viper.SetDefault("corporate_action.timeout_sec", 2700)
 	viper.SetDefault("corporate_action.shard_count", 5)
 	viper.SetDefault("evaluation_universe.enabled", false)
-	viper.SetDefault("evaluation_universe.cron", "0 16 * * 1-5")
+	viper.SetDefault("evaluation_universe.cron", "30 19 * * 1-5")
 	viper.SetDefault("evaluation_universe.days", 10)
 	// 缺漏偵測沒有自己的 cron，跟著 evaluation_universe 那輪跑。**預設關閉。**
 	// 這裡只負責「有沒有設」，合法範圍由 scheduler 的正規化函式把關（config 層沒有 logger）。
@@ -438,11 +437,10 @@ func Load() (*Config, error) {
 	viper.SetDefault("candle_gap_detection.calendar_ttl_hours", 24)
 	viper.SetDefault("candle_gap_detection.breaker_failures", 5)
 	viper.SetDefault("candle_gap_detection.breaker_cooldown_min", 60)
-	// 兩輪都預設關閉。17:00 那輪拿不到當日籌碼，22:00 那輪晚於 chip sync（21:00）
-	// 且早於 sr_evaluation（22:30）。
+	// 兩輪都預設關閉。19:00 那輪拿不到當日籌碼，23:00 那輪晚於 chip sync（22:00）1 小時。
 	viper.SetDefault("sr_analysis.enabled", false)
-	viper.SetDefault("sr_analysis.cron", "0 17 * * 1-5")
-	viper.SetDefault("sr_analysis.chip_cron", "0 22 * * 1-5")
+	viper.SetDefault("sr_analysis.cron", "0 19 * * 1-5")
+	viper.SetDefault("sr_analysis.chip_cron", "0 23 * * 1-5")
 	viper.SetDefault("sr_analysis.timeframe", "1d")
 	viper.SetDefault("sr_analysis.limit", 400)
 	viper.SetDefault("position_analysis.max_position_value", 200000)

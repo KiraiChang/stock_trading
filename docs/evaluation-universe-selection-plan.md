@@ -466,6 +466,8 @@ scripts/run-evaluation.sh --symbols <active>  → 階段 5／6
 
 ### 排程時段：16:00
 
+> ⚠️ **2026-12-02（T-093）起改成平日 19:30**（`sr_analysis` 19:00 之後，平日 14:00～18:00 不排批次）；現況見 `architecture.md`「平日收盤後批次的時間」。本節保留當初選 16:00 的分析。
+
 現有排程與成本：
 
 | 時間 | job | FinMind requests |

@@ -416,7 +416,7 @@ func (s *Scheduler) recordAttempts(
 func (s *Scheduler) expectedTradingDays(cal *market.TradingCalendar, today time.Time) []string {
 	want := s.candleGapCfg.LookbackTradingDays
 	days := make([]string, 0, want)
-	// **從昨天開始往回**：今天的日 K 在 16:00 這輪本來就可能還沒寫進去，
+	// **從昨天開始往回**：今天的日 K 在這一輪（預設平日 19:30）本來就可能還沒寫進去，
 	// 把當天算進預期集合會讓每一輪都誤報整池。
 	for d := today.AddDate(0, 0, -1); len(days) < want; d = d.AddDate(0, 0, -1) {
 		if cal.IsTradingDay(d) {

@@ -193,6 +193,37 @@ A 只重建 backend、⛔ 不 build，從最後一次檢查到停機只有幾秒
 * `development-workflow.md`：重的作業的時段（含 20:00 是最早檢查時間）、live 批次時刻表、切換排程時刻的窗口與漏跑處理（併進「只改 live 的環境變數」）。
 * `todo.md` T-076：移除 ⑤（由本案完成），其餘照舊。
 
+## 十、實作紀錄（2026-12-02，`init` 工作區、未 commit）
+
+**改了什麼**（照第七節）
+* 設定：`backend/config.yaml`、`config.go` 四個預設改成 `0 19`／`30 19`／`0 22`／`0 23`（平日）；`.env.example` 三個鍵改值、新增「籌碼同步排程」一節與 `CHIP_SYNC_CRON`；
+  `docker-compose.dev.yml` 三個鍵的預設值（`CHIP_SYNC_CRON` 原本就⛔ 沒有在 dev compose，沿用 `config.yaml`）。說明註解一併改成新時刻與理由。
+* 前端：評估池頁的文字改成「每個交易日晚間（預設平日 19:30）」；排程頁、API client、`chipFreshness` 的註解。`backend/internal/ui/dist` 重新 build（入口檔名改變，`dist` 照規則進版控）。
+* 測試：`scripts/test-deploy-sh.sh` 的 env_file 解析案例把四個 cron 都列進預期。
+* 文件：`architecture.md`「晚間兩輪的時間」改寫成「平日收盤後批次的時間」（時刻表、先後限制、沿革）；`api-reference.md`（兩個手動端點的時間；更正 SR 分析 `symbols_total` 的說法，
+  補上判讀要看 log 的 `analyzed`／`skipped`）；`development-workflow.md`（重的作業的時段、「只改 live 的環境變數」補上切換窗口、逐支判定與先 `.env` 後 image、批次時刻清單）；
+  `sr-zone-scoring.md`、`evaluation-universe-selection-plan.md`（加註、保留當初選 16:00 的分析）。
+
+**跟第七節不同的地方（偏差，回報）**
+1. **Go 的程式註解也改了**（第七節只列 `config.go`）：`config.go`、`api/handler/scheduler.go`、`analysis/event_timeline.go`、`scheduler/scheduler.go`、`scheduler/candle_gap_detection.go`
+   裡寫「預設 21:00」「17:00 那輪」「16:00 這輪」的註解，不改會跟新預設矛盾。只改註解、⛔ 沒有改程式；SR 分析兩輪的稱呼改成「不含籌碼那輪／含籌碼那輪（預設 19:00／23:00）」，
+   兩輪相隔從五小時改成四小時。`scheduler.go` 引用舊版註解原文的那一句（歷史）⛔ 沒有改；測試名稱裡的 `17:00` 是測試資料，照第四節⛔ 不改。
+2. **多改了兩份文件**：`development-guide.md`、`chip-analysis-design.md` 寫籌碼採集「預設 21:00、repo 待 T-076 同步」，改成預設 22:00；
+   兩處（含 `config.go` 的註解）舉例的多時段重試從 `0 18,20,22` 改成 `0 20,22`（18:00 會落回要空出來的時段）。
+3. **前端 `dist` 要一起 commit**：計畫寫了「前端入口檔名會變」，但沒有列 `dist`；`frontend/scripts/test.sh` 的 dist 檢查要求新 bundle 進版控。
+
+**驗證（dev）**
+* `backend/scripts/test.sh`：17 個套件全過。
+* `scripts/test-deploy-sh.sh`：通過 271、失敗 0（env_file 解析案例含四個 cron 的新值）。
+* `frontend/scripts/test.sh`：`svelte-check` 0 錯誤 0 警告；vitest 26 個檔、206 項全過；`vite build` 成功（dist 未納入版控的提醒是預期的，見偏差 3）。
+* 四個 cron 在 `config.yaml`、`config.go`、`.env.example`、`docker-compose.dev.yml` 一致（dev compose ⛔ 沒有 `CHIP_SYNC_CRON`，用 `config.yaml`）。
+* dev 實跑（重新 build dev backend，`EVALUATION_UNIVERSE_ENABLED=true`、`SR_ANALYSIS_ENABLED=true` 啟動）：容器的有效設定是新值；log 有 `scheduler started`、`cron register failed` 0；
+  `/scheduler/status` 的 `evaluation_universe_sync`、`sr_analysis`、`sr_analysis_chip` 是 `never_run`（已註冊、還沒跑；cron 錯的話會是 `disabled`），`chip_daily_sync` 已註冊；
+  `-check-config` `config ok`。驗完把 dev 的 backend 容器改回預設設定（兩個開關 `false`）、整個 dev stack 停回原狀。
+* `scripts/check-doc-refs.py` 0 問題；`git diff --check` 通過。文件裡剩下的 16:00／17:00 是歷史紀錄（I-074、I-131 的量測、2026-08 的實例）。
+
+**還沒做**：live 的 A（切 `.env`、只重建 backend）與 B（一般部署上新 image）；第一個切換後交易日的實際觸發驗收；完成後 T-076 移除 ⑤、收斂本案。
+
 ## 版本紀錄
 
 | 版本 | 日期 | 內容 |
@@ -202,3 +233,4 @@ A 只重建 backend、⛔ 不 build，從最後一次檢查到停機只有幾秒
 | v1.2 | 2026-12-02 | 併入 v1.1 review：① 撤回「同一窗口先改 `.env` 再部署」——`deploy.sh` 在 `down` 前⛔ 不複查時段與排程；改成先 A（只重建 backend、檢查緊接在重建前）、後 B（15:12～15:50 部署，A 之後到 19:00 ⛔ 沒有排程，另訂 18:40 人工截止）；② 失敗與回滾依停機前後處理，A、B 都要退回時先 `--rollback` 再還原 `.env`；③ 漏跑改成逐支判定（目前生效的觸發時刻 vs 改完的時刻，再看當天紀錄），列出 `partial`／`failed`／`aborted` 與缺漏偵測的處理 |
 | v1.3 | 2026-12-02 | 併入 v1.2 複審：B 的保護對象改成 19:00 的 `sr_analysis`——目標 19:00 前恢復與註冊、保留 18:40 中止點、部署期間⛔ 不手動觸發、跨過觸發時刻照第五節補跑；回滾前核對 `.deploy-rollback` 的 `run_id` 與部署前的三個 image ID，清單不是這一次的就保留現況、⛔ 不回滾 |
 | v1.3（複審通過） | 2026-12-02 | 複審通過，可進實作；標題的版本號更正為 v1.3 |
+| v1.3（實作） | 2026-12-02 | 第十節記實作與 dev 驗證；三個偏差（Go 註解、兩份文件、前端 dist） |

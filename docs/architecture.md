@@ -365,7 +365,7 @@ api-reference.md）。
 | `runIntradayJob` | 盤中**每 5 分鐘** | 1 request |
 | `runPreMarket` | 每日 08:50 | `BackfillHistory(5 天)` |
 | `RunDailyClose` | 每日 15:00 | 1 request ＋ signal 評估 |
-| `runChipDailySync` | 每日 22:00（live；時間見下方「晚間兩輪的時間」） | **2 requests**（法人＋融資券） |
+| `runChipDailySync` | 平日 22:00（見下方「平日收盤後批次的時間」） | **2 requests**（法人＋融資券） |
 | `runSRZoneVerification` | 每日盤後 | SR zone 驗證計算 |
 | SR evaluation 排程 | `symbols: []` 時 | replay 母體 |
 
@@ -382,15 +382,15 @@ api-reference.md）。
 | 盤中分 K | ✅ 每 5 分鐘 | ❌ |
 | 盤前補缺口 08:50 | ✅ | ❌ |
 | 收盤日 K ＋ signal 15:00 | ✅ | ❌ |
-| **日 K 維護 16:00** | ❌ | ✅ **唯一職能** |
+| **日 K 維護 19:30** | ❌ | ✅ **唯一職能** |
 | 籌碼同步 22:00 | ✅ | ❌ |
 | SR zone 驗證 | ✅ 每日盤後 | ❌ |
-| **SR zone production 分析** | ✅ **平日 17:00 ＋ 23:00** | ❌ |
+| **SR zone production 分析** | ✅ **平日 19:00 ＋ 23:00** | ❌ |
 | 排程版 SR evaluation 的母體 | ✅ | ❌ |
 | **公司行動同步 06:30** | ✅ **每個排程日全量** | ⏳ 分片輪替（見下） |
 
 **production 分析排程（2026-08-20 起）**：`watchlists` 每檔每交易日跑**兩輪**帶身分追蹤的
-SR zone 分析——17:00 那輪拿到的是前一日籌碼，23:00 那輪（`sr_analysis_chip`，晚於 22:00 的籌碼採集）才有當日的。
+SR zone 分析——19:00 那輪拿到的是前一日籌碼，23:00 那輪（`sr_analysis_chip`，晚於 22:00 的籌碼採集）才有當日的。
 它是 `stock_sr_zone_analyses` 的 production 母體來源，也是 [`todo.md`](./todo.md) T-049 前置①
 （新舊兩套 active 事件集合逐日並行比對）的前提。
 ⚠️ **它不是 decision replay 的前提**（2026-09-01 更正）——replay 讀的是 `candles`
@@ -398,14 +398,24 @@ SR zone 分析——17:00 那輪拿到的是前一日籌碼，23:00 那輪（`sr
 預設關閉，細節見 [`api-reference.md`](./api-reference.md) 的
 `POST /scheduler/sr-analysis/run`。
 
-**晚間兩輪的時間**（2026-10-28 起）：live 用環境變數覆寫成 `chip_daily_sync` 平日 22:00（`CHIP_SYNC_CRON`）、
-`sr_analysis_chip` 平日 23:00（`SR_ANALYSIS_CHIP_CRON`），讓平日 17:05～22:00 沒有任何批次；**本專案文件寫的都是 live 的時間**。
-兩輪的先後不變：含籌碼那輪必須晚於籌碼採集（約 4 分鐘），兩者隔 1 小時。
-⚠️ repo 的預設值還沒跟上：`backend/config.yaml` 與 `config.go` 仍是 21:00／22:00（`sr_evaluation` 22:30，live 停用），
-repo 的 `.env.example` ⛔ 沒有 `CHIP_SYNC_CRON` 鍵、`SR_ANALYSIS_CHIP_CRON` 仍是 22:00——dev 與照範本新部署的環境跑的是舊時間。
-同步列在 [`todo.md`](./todo.md) T-076（要 build 新 image）。
+**平日收盤後批次的時間**（T-093，2026-12-02 起；live 與 repo 預設相同）：平日 14:00～18:00 只剩 15:00 的收盤批次，其餘排到 19:00 之後。
 
-### 日 K 維護（`evaluation_universe_sync`，平日 16:00）會跳過「今天已有日 K」的標的
+| 時間 | 排程 | 先後限制與理由 |
+|---|---|---|
+| 15:00 | `daily_close`，緊接 `sr_zone_verify` | 時間寫死在程式裡（可設定是 `todo.md` T-076）；約 2.5 分鐘 |
+| 19:00 | `sr_analysis`（`SR_ANALYSIS_CRON`） | 用自選清單與 15:00 寫入的當日日 K（沒有的標的以「最新 K 棒不是今天」跳過）；前一日籌碼；收盤後的第一份分析 |
+| 19:30 | `evaluation_universe_sync`，緊接 `candle_gap_detection`（`EVALUATION_UNIVERSE_CRON`） | 只處理評估池，⛔ 沒有下游依賴、⛔ 不在自動重跑的範圍；約 26 分鐘＋缺漏偵測（預算 5 分鐘），最晚約 20:02 結束，⛔ 不搶 22:00 籌碼採集的 FinMind 額度 |
+| 22:00 | `chip_daily_sync`（`CHIP_SYNC_CRON`） | 法人傍晚、融資券晚間才發布，太早抓會是空資料 |
+| 22:30 | `sr_evaluation`（`SR_EVALUATION_CRON`；live 停用） | 晚於籌碼採集 |
+| 23:00 | `sr_analysis_chip`（`SR_ANALYSIS_CHIP_CRON`） | 晚於籌碼採集 1 小時（採集約 4 分鐘），才有當日籌碼 |
+
+* 沿革：2026-10-28 起 live 用環境變數把籌碼採集與含籌碼的 SR 分析後移到 22:00／23:00（原 21:00／22:00）；2026-12-02（T-093）把 `sr_analysis` 從 17:00、
+  `evaluation_universe_sync` 從 16:00 移到 19:00／19:30，空出平日 14:00～18:00，repo 的預設值也一併對齊 live。部署窗口（平日 14:05～14:50、15:12～15:50）因此只剩收盤批次在附近；
+  部署前「沒有排程在跑」的確認照舊保留。
+* 這幾個 cron 改時間時，先後限制要照上表；`stale` 門檻寫死在程式裡（`api-reference.md`），同一天內延後幾小時⛔ 不受影響，但⛔ 不能改成比門檻稀疏。
+* 改 live 時刻的窗口、當天重跑或漏跑的判定與補跑：`development-workflow.md`「只改 live 的環境變數」。
+
+### 日 K 維護（`evaluation_universe_sync`，平日 19:30）會跳過「今天已有日 K」的標的
 
 這支排程逐檔對池內標的呼叫 `BackfillHistory(days)`，在 FinMind 的 5 req/min 下
 135 檔約需 **27 分鐘**。它取到池成員之後、送請求之前會做**兩道過濾**，順序固定：
@@ -467,7 +477,7 @@ symbol 是首欄；只約束 `timeframe` 與 `ts` 的話 PostgreSQL 16 沒有 sk
 
 **為什麼跳過是安全的**：跳過的前提是「已存在的當日日 K 是定案值」。池內標的
 **不進盤中掃描**（見上方職能表），所以它們的當日日 K 只有兩個來源——
-`daily_close`（15:00，只涵蓋與 watchlist 重疊的那幾檔）與這支排程自己（16:00），
+`daily_close`（15:00，只涵蓋與 watchlist 重疊的那幾檔）與這支排程自己（平日 19:30），
 兩者都在收盤後。不存在「跳過了一根還會變動的盤中值」。
 
 > ⚠️ **這個論證依賴「池不進盤中」這條分工。** 若日後把池接進盤中掃描，或任何會在盤中
@@ -1086,7 +1096,7 @@ limiter 是共用的——調高會同時放大籌碼同步的請求速率，而
 
 ### SR 分析的兩個時段共用一個執行所有權
 
-`sr_analysis`（17:00）與 `sr_analysis_chip`（23:00）是兩支獨立的 cron，
+`sr_analysis`（19:00）與 `sr_analysis_chip`（23:00）是兩支獨立的 cron，
 但**執行層只有一個所有權**：任一輪在跑時，另一輪不論由 cron 或手動端點觸發都不會執行。
 
 ⚠️ **資料層的時段冪等與執行層的併發是兩件事，混在一起就會改錯。**
@@ -1094,12 +1104,12 @@ limiter 是共用的——調高會同時放大籌碼同步的請求速率，而
 | | 資料層（`srAnalysisSkipReason`） | 執行層（所有權） |
 |---|---|---|
 | 問的問題 | 這一輪對這檔還有沒有事情要做 | 現在能不能開始跑 |
-| 兩輪的規則 | **刻意不同**（17:00 看今日 K 棒分析過沒；23:00 看當日籌碼入庫沒） | **共用一個** |
+| 兩輪的規則 | **刻意不同**（19:00 看今日 K 棒分析過沒；23:00 看當日籌碼入庫沒） | **共用一個** |
 | 粒度 | 逐檔 | 整輪 |
 
 **為什麼執行層必須共用**：這台 host 只有 2GiB，逐檔的峰值等同使用者手動點一次分析。
 舊版是兩個 `atomic.Bool`、註解寫「兩輪之間互不影響」，與序列執行的前提直接衝突；
-cron 相隔五小時撞不到，但**手動端點可以讓兩輪真的並行**。
+cron 相隔四小時撞不到，但**手動端點可以讓兩輪真的並行**。
 
 **所有權的實作**：一個 mutex 保護一個字串（`srAnalysisRunningJob`），
 「是否執行中」與「誰在跑」是同一個變數。⛔ **不要改回「`atomic.Bool` ＋ 另一個變數存持有者」**
@@ -1114,10 +1124,10 @@ cron 相隔五小時撞不到，但**手動端點可以讓兩輪真的並行**�
 | `runSRAnalysisOwned(ctx, withChip)` | 上面兩者 | **不取得** | **不釋放** |
 
 **被擋時要看得見**，因為丟掉的那一輪**不會在隔天自動補回來**
-（隔天 17:00 分析的是下一根日 K，不會補建前一天缺少的 chip-round 分析）：
+（隔天 19:00 分析的是下一根日 K，不會補建前一天缺少的 chip-round 分析）：
 
 * **cron 被擋** → 寫一筆 `failed` 的 `job_runs`，`error` 欄位帶持有者名稱。
-  兩支 cron 相隔五小時，撞上代表前一輪超時五小時以上，那是事故，該是紅的。
+  兩支 cron 相隔四小時，撞上代表前一輪超時四小時以上，那是事故，該是紅的。
 * **手動被擋** → HTTP **409** ＋ `running_job`，**不寫 `job_runs`**。
   那是使用者連點兩次，不是排程事故，寫進去只會污染排程頁。
 
@@ -1351,7 +1361,7 @@ Go 讀 candles，純 Go 比對每個 zone 是否被突破
 而是更早的分析裡那些 `PENDING` 的 zone 永遠停在 `PENDING`，再也不會被驗到**。
 換成天數之後，覆蓋窗口與 watchlist 大小、與每日輪數都脫鉤。
 
-**用 `created_at` 而不是 `analyzed_at`**：後者是日期粒度（同一交易日 17:00 與 23:00
+**用 `created_at` 而不是 `analyzed_at`**：後者是日期粒度（同一交易日 19:00 與 23:00
 兩輪都寫成當日 00:00，它是「今天這根 K 棒分析過沒」的判定依據），取不出「最近 N 天
 實際跑過的分析」。查詢由 `idx_stock_sr_zone_analyses_created_at` 支撐（migration 073）
 ——既有的 `(symbol, created_at DESC)` leading column 是 symbol，這條不帶 symbol 的

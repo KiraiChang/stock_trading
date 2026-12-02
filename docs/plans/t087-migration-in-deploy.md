@@ -514,7 +514,25 @@ dev compose 的 postgres（16.15）裡另建專用的帳號與 database，照 li
   指令的缺陷是⛔ 沒有先確認替換成功就執行。換檔之後改成⛔ 不用變數、替換剛好 1 行才執行，從新的 `deploy.sh` 產生反證檔重做：`replaced=1`，停在「找不到在跑的 DB container DB_CONTAINER=no-such-pg」、rc 1，反證檔已刪。
 * 步驟 8：`--confirm-migrator-stopped swapcheck` 通過、rc 0（留下空的 `.deploy.lock`，是部署鎖）。
 * 步驟 9：舊檔備份成 `deploy.sh.bak-202612021612`（`abcf1c019b25`），換上 `deploy.sh`（`8baf84f041c7`，權限相同）；換上後 `--preflight` 通過、rc 0；範本與兩支輔助腳本已刪。
-* **還沒做**：換檔後的第一次部署（合併後的程式 `1e90000`），排在 12-03 I-140 的 E、F 確認通過之後、15:12～15:50；部署前手動打 `pre-t087` 當備援（那時還沒有回滾清單）。
+
+**換檔後的第一次部署（2026-12-02 16:24～16:29，live 由專人操作；`65eeee7`→`1e90000`）**
+
+* ⚠️ **跟原安排不同（使用者裁決）**：原定 12-03 I-140 的 E、F 確認之後在 15:12～15:50 部署；使用者評估影響後裁決「先上，後續有問題再處理」，在部署規範的時段**之外**部署（16:2x，要在 17:00 `sr_analysis` 之前結束）。
+  評估的依據：`65eeee7..1e90000` 會影響執行的只有 backend 啟動（自動套用 migration → 唯讀檢查）與設定契約的一條規則，訊號、排程、store、python、前端都⛔ 沒有改，I-140 的 E、F 判讀不受影響。
+* ⚠️ **有排程在跑時就開始部署**：P1（16:24）、P3（16:25）都看到 `evaluation_universe_sync`（16:00 開始）還是 `running`，指令的條件是「6 行都是 0 才部署」，仍然執行了 P4。
+  事後查證**⛔ 沒有打斷**：它在 16:25:49 `success`（135 檔、25:49，跟前幾天的 25～26 分鐘相同），接著的 `candle_gap_detection` 16:25:53 結束；
+  `deploy.sh` 16:25:32 拿到部署鎖後先 pull、build，`down` 約在 16:28，新 backend 啟動時⛔ 沒有回收任何殘留的排程紀錄（0）。這是剛好來得及，⛔ 不是程序擋下的。
+* 部署前：工作表除了上面那一筆都是 0；git `65eeee7`、migration 81、`deploy.sh` `8baf84f041c7`、scripts 目錄只有 `.deploy.lock`；`--preflight` 通過；
+  三個服務 `running 0`（backend `12f660d9c76a`、python-server `7322222a8f76`、python-worker `5be718ceaa12`，I-140 的版本）；`Config.Env` 50 行、`a4eccbc0aa79`。手動備援標籤 `pre-t087` 三個，ID 相同。
+* 部署（`run_id` `20261202T082532Z-62ccb4`）：第一份回滾清單指回上面三個 image；`git pull` `65eeee7..1e90000`；5b 的 `-migrate=status`：required 81、applied 81、`pending -`、`extra -`、
+  fingerprint `1cf3f8241f79…`，migrator 與腳本連到同一個 DB；`⛔ 沒有待套用的 migration`（⛔ 沒有試跑、備份、套用）；第二次回測檢查 0／0；
+  `down`、`up` 之後 backend 第 1 次確認就 ready、python-server ready，最終檢查通過；`deploy rc=0`。
+* 部署後（16:29）：git `1e90000`；三個服務 `running 0`（backend `542dcb56ec58`、python-server `29f06d1b1c3c`、python-worker `f9c2ba2143cf`），backend 16:28:37 啟動；
+  `Config.Env` 50 行、`a4eccbc0aa79`（⛔ 沒有變）；執行檔 `bccd7d35964e`；log 的 `redis connected`＋`scheduler started` 2、設定錯誤 0、panic 0、`migrations applied` 0、
+  `schema check passed (read only)` 的 `"required":81`；前端入口不變；migration 81；工作表都是 0；scripts 目錄有 `.deploy-dbcheck`、`.deploy-rollback`、`.deploy.lock`
+  （⛔ 沒有 `.deploy-incomplete`）；回滾清單 5 行正確；python `/health` ok。python 兩個 image 換了 ID，內容核對跟 `pre-t087` 相同。
+* 順帶查證：當天 `candle_gap_detection` 是 `verification_unavailable: 2 筆驗不了`（前兩天是 1 筆），log 兩行都是 `2867`（11 月與 12 月各一次，回看範圍跨月），⛔ 不是新的標的（`issue.md` I-113）。
+* **還沒做**：用 live 實際的排程觀察新版（12-03 的盤前、盤中、收盤，跟 I-140 的 E、F 一起看）；`./deploy.sh --rollback` 在 live 還沒用過（實機演練涵蓋）。
 
 ## 八、完成後要歸檔的位置
 
@@ -625,3 +643,4 @@ dev compose 的 postgres（16.15）裡另建專用的帳號與 database，照 li
 | v1.7 | 2026-11-26 | 第七節加 live `deploy.sh` 換檔程序的草稿：順序（合併 → 換檔 → 第一次部署）、要改的是 6 行（⛔ 不是 7 行）、事先算好的三個 SHA-256、兩支輔助腳本（產生新檔、核對 DB）與 dev 實測、9 個步驟與預期、第一次部署的預期、換回舊檔 |
 | v1.9 | 2026-12-02 | `t084`＋`t087`＋`t092` 合併進 `init`（`74f68f0`）；第七節換檔的 SHA-256 重算（範本 `c95744cd…`、新檔 `8baf84f0…`、產生腳本 `7b17d86f…`），材料改放 `~/t092_swap/`，dev 重測通過 |
 | v1.10 | 2026-12-02 | 第七節記 live 換檔紀錄（`deploy.sh` `abcf1c01…`→`8baf84f0…`，備份 `deploy.sh.bak-202612021612`）；步驟 7 第一次⛔ 沒有做到、改成先確認替換成功後重做通過 |
+| v1.11 | 2026-12-02 | 第七節記換檔後的第一次部署（`65eeee7`→`1e90000`，使用者裁決在時段外部署；有排程在跑時就開始部署，事後查證⛔ 沒有打斷） |

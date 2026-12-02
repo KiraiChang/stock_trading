@@ -54,7 +54,7 @@
 
 | 欄位 | 內容 |
 |---|---|
-| 狀態 | 規劃中：計畫書 [`docs/plans/t092-deploy-rollback.md`](./plans/t092-deploy-rollback.md) v1.3（2026-12-02 併入三輪 review：回滾清單、未完成標記、共用最終檢查、與 T-087 的整合與復原順序；2026-12-02 確認，已實作，2026-12-02 實作 review 通過（五輪）；2026-12-02 I-140 上版後與 `t084`、`t087` 一起合併進 `init`（`74f68f0`），同日 live 換檔；待換檔後第一次部署） |
+| 狀態 | 規劃中：計畫書 [`docs/plans/t092-deploy-rollback.md`](./plans/t092-deploy-rollback.md) v1.3（2026-12-02 併入三輪 review：回滾清單、未完成標記、共用最終檢查、與 T-087 的整合與復原順序；2026-12-02 確認，已實作，2026-12-02 實作 review 通過（五輪）；2026-12-02 I-140 上版後與 `t084`、`t087` 一起合併進 `init`（`74f68f0`），同日 live 換檔並完成第一次部署，第一份回滾清單已建立；`--rollback` 在 live 還沒用過，待 review 收斂） |
 
 ### T-091：盤中逐檔存證保存每輪評估實際讀到的最後一根 1 分 K（I-140 的精確重播要用）
 
@@ -181,7 +181,7 @@
 
 | 欄位 | 內容 |
 |---|---|
-| 狀態 | 已實作；2026-12-02 與 T-084、T-092 一起合併進 `init`（`74f68f0`），同日 live 換上新的 `deploy.sh`（`8baf84f0…`，計畫書第七節的換檔紀錄），待換檔後第一次部署：計畫書 [`docs/plans/t087-migration-in-deploy.md`](./plans/t087-migration-in-deploy.md) v1.9；dev 演練與 live 唯讀盤點已做（第六、七節） |
+| 狀態 | 已實作；2026-12-02 與 T-084、T-092 一起合併進 `init`（`74f68f0`），同日 live 換上新的 `deploy.sh`（`8baf84f0…`）並完成換檔後的第一次部署（`1e90000`，紀錄在計畫書第七節），待 live 觀察與 review 收斂：計畫書 [`docs/plans/t087-migration-in-deploy.md`](./plans/t087-migration-in-deploy.md) v1.9；dev 演練與 live 唯讀盤點已做（第六、七節） |
 | 優先度 | 中（主要價值：migration 失敗提早到換版之前發現） |
 | 分類 | 部署／資料庫 |
 | 建立日期 | 2026-11-20 |
@@ -254,7 +254,7 @@
 
 | 欄位 | 內容 |
 |---|---|
-| 狀態 | 已實作、2026-11-25 實作複審通過；2026-12-02 與 T-087、T-092 一起合併進 `init`（`74f68f0`），同日 live 換檔；待換檔後第一次部署、確認後收斂：計畫書 [`docs/plans/t084-deploy-backtest-check.md`](./plans/t084-deploy-backtest-check.md) v1.1 與第九節實作備註 |
+| 狀態 | 已實作、2026-11-25 實作複審通過；2026-12-02 與 T-087、T-092 一起合併進 `init`（`74f68f0`），同日 live 換檔並完成第一次部署（`deploy.sh` 部署前的回測檢查通過）；待 review 收斂：計畫書 [`docs/plans/t084-deploy-backtest-check.md`](./plans/t084-deploy-backtest-check.md) v1.1 與第九節實作備註 |
 | 優先度 | 低（目前由部署規範的人工檢查涵蓋） |
 | 分類 | 部署 |
 | 建立日期 | 2026-11-18 |

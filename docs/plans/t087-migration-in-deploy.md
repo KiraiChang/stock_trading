@@ -502,6 +502,20 @@ dev compose 的 postgres（16.15）裡另建專用的帳號與 database，照 li
 
 **換回舊檔**：用步驟 9 印出的備份檔名複製回 `deploy.sh`，SHA-256 要是 `abcf1c01…`。⚠️ 舊檔⛔ 沒有 migration 的步驟：合併之後只能在⛔ 沒有待套用的 migration 時拿它部署。
 
+**換檔紀錄（2026-12-02 16:03～16:1x，live 由專人操作；T-084＋T-087＋T-092 一次換）**
+
+* 步驟 1：舊檔 `abcf1c019b25`；三個暫存檔與兩支輔助腳本都不存在；scripts 目錄⛔ 沒有 `.deploy*`；backend 的環境變數⛔ 沒有 `DATABASE_AUTO_MIGRATE`；`/opt/stacks/deploy` 是 `app` 的 700，`db-backups` 還不存在。
+* 步驟 2：`git fetch` 之後 `FETCH_HEAD` 是 `1e90000`，範本 `c95744cdc8a9`；build 目錄⛔ 沒有修改、仍在 `65eeee7`（只 fetch）。
+* 步驟 3：`/opt/stacks/deploy/db-backups` 建成 `700 app`。
+* 步驟 4：交付區塊加了「SHA-256 相符才執行」；產生 `deploy.sh.t087`（`8baf84f041c7…`，權限跟舊檔相同），8 個值都正確，rc 0。
+* 步驟 5：三個服務 DSN 的 host 都是 `postgres`、database `trading`；python-server 用自己的 DSN 與 `DB_CONTAINER` 查到的實例識別相同（`7706808603158773793|trading|16389|20261111071329309156`），rc 0。
+* 步驟 6：`--preflight` 通過：回測 0／0；DB 的版本指紋 `1cf3f8241f79…`（live 是 1～81）；回滾目標 backend `12f660d9c76a`、python-server `7322222a8f76`、python-worker `5be718ceaa12`（I-140 的版本）；還沒有回滾清單。
+* 步驟 7：⚠️ **第一次⛔ 沒有做到**：`sed` 執行時 `$O` 是空的（原因不明，可能是貼上時那一行沒進去），`sed` 失敗、`deploy.sh.neg` 變成空檔，執行空檔回傳 0 之後被刪掉——⛔ 沒有任何影響，但反證沒有驗到。
+  指令的缺陷是⛔ 沒有先確認替換成功就執行。換檔之後改成⛔ 不用變數、替換剛好 1 行才執行，從新的 `deploy.sh` 產生反證檔重做：`replaced=1`，停在「找不到在跑的 DB container DB_CONTAINER=no-such-pg」、rc 1，反證檔已刪。
+* 步驟 8：`--confirm-migrator-stopped swapcheck` 通過、rc 0（留下空的 `.deploy.lock`，是部署鎖）。
+* 步驟 9：舊檔備份成 `deploy.sh.bak-202612021612`（`abcf1c019b25`），換上 `deploy.sh`（`8baf84f041c7`，權限相同）；換上後 `--preflight` 通過、rc 0；範本與兩支輔助腳本已刪。
+* **還沒做**：換檔後的第一次部署（合併後的程式 `1e90000`），排在 12-03 I-140 的 E、F 確認通過之後、15:12～15:50；部署前手動打 `pre-t087` 當備援（那時還沒有回滾清單）。
+
 ## 八、完成後要歸檔的位置
 
 * `docs/development-workflow.md`：「部署腳本：失敗即停」的新流程（試跑、備份、正式套用、復原分支）、`-migrate` 模式的用法、dev 的 `DATABASE_AUTO_MIGRATE`。
@@ -610,3 +624,4 @@ dev compose 的 postgres（16.15）裡另建專用的帳號與 database，照 li
 | v1.8 | 2026-11-27 | 使用者裁決 i140（含 migration 081）比 T-087 先上：i140 要在 t087 合併之前部署完，081 照舊由 backend 啟動時套用；換檔前的盤點要確認 live 是 1～81（fingerprint `1cf3f824…`）；第一次部署的預期改成 1～81、required 81 |
 | v1.7 | 2026-11-26 | 第七節加 live `deploy.sh` 換檔程序的草稿：順序（合併 → 換檔 → 第一次部署）、要改的是 6 行（⛔ 不是 7 行）、事先算好的三個 SHA-256、兩支輔助腳本（產生新檔、核對 DB）與 dev 實測、9 個步驟與預期、第一次部署的預期、換回舊檔 |
 | v1.9 | 2026-12-02 | `t084`＋`t087`＋`t092` 合併進 `init`（`74f68f0`）；第七節換檔的 SHA-256 重算（範本 `c95744cd…`、新檔 `8baf84f0…`、產生腳本 `7b17d86f…`），材料改放 `~/t092_swap/`，dev 重測通過 |
+| v1.10 | 2026-12-02 | 第七節記 live 換檔紀錄（`deploy.sh` `abcf1c01…`→`8baf84f0…`，備份 `deploy.sh.bak-202612021612`）；步驟 7 第一次⛔ 沒有做到、改成先確認替換成功後重做通過 |

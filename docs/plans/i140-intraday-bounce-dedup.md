@@ -401,6 +401,27 @@
 * **只在採用 B 時**：盤中 `SUPPORT_BOUNCE` 同一檔相鄰兩筆 `created_at` 未滿 15 分鐘的對數為 0、每日筆數與重播 B 的估計同一量級。
 * **維持 A 時**：去重沿用現行規則，盤中 `SUPPORT_BOUNCE` 的筆數與換版前同一量級（⛔ 不檢查零重複）。
 
+**上版紀錄（2026-12-02，live 由專人操作；用舊的 `deploy.sh` 加手動回滾標籤）**
+
+* 12-01 沒有上；12-02 錯過主時段，改用**備用時段 15:12～15:50**。C2 自動核對當天的 `daily_close`、`sr_zone_verify` 都 `success` 而且有結束時間（`dz=2`），15:18 開始部署。
+  因此 12-02 的 `daily_close` 跑的是舊版，新版第一批訊號是 12-03 的 `pre_market`。
+* **部署前（15:17）**：
+  * 6 個工作表都是 0；當天盤中 55 輪 `success`；`daily_close`（11 檔）、`sr_zone_verify`（477）都 `success`。
+  * git 是 `f64ace8`、migration 80、⛔ 沒有 `timeframe` 欄位；`deploy.sh` 的 sha 是 `abcf1c019b25`、`--preflight` 通過（MemAvailable 2408MiB）。
+  * 三個服務 `running 0`，image 跟 I-141 的紀錄相同；`Config.Env` 50 行、雜湊 `a4eccbc0aa79`；執行檔 `f411f10a2fb1`；前端入口 `index-0Wfo9j7j.js`。
+  * I-141（11-30 15:10 之後）：⛔ 沒有 `failed`。不是 `success` 的 3 筆都是既有的狀況：`candle_gap_detection` 的 `partial`（11-30、12-01，`verification_unavailable: 1 筆驗不了`，即 I-113 的 `2867`）、
+    `corporate_action_sync` 12-01 的 `partial`（`dividends_failed:1 (00793B:internal_error)`，12-02 恢復 `success`）。舊容器的 log：`redis connected` 1、`watchlist fetch failed` 0、交易日曆兩項 0。
+  * 換版前的訊號基準（11-25～12-02，盤中／其他）：盤中 `SUPPORT_BOUNCE` 每天 111～134 筆；BREAKDOWN 5～13、BREAKOUT 0～5、VOLUME_SPIKE 25～36。
+* **回滾標籤**：三個服務各打 `pre-i140`，ID 跟部署前的 image 相同。
+* **部署**：`git pull` 是 `f64ace8..65eeee7`，設定檢查 `config ok (production=true)`，`deploy rc=0`。
+* **部署後（15:21）**：
+  * git 是 `65eeee7`；三個服務 `running 0`；backend 的 image 換成 `12f660d9c76a`，StartedAt 15:21:31。
+  * `Config.Env` 50 行、雜湊 `a4eccbc0aa79`（⛔ 沒有變）；執行檔 `681ef8648d04`；前端入口不變。
+  * log：`redis connected`＋`scheduler started` 2、設定錯誤 0、panic 0、`"version":81`。
+  * migration 81；`timeframe` 是 `character varying(8)`、可為 NULL；`signals` 13440 列、`timeframe` 全部是 NULL。工作表都是 0；python 的 `/health` 回 ok。
+  * python 兩個 image 的 ID 換了，內容核對跟 `pre-i140` 相同（`libgomp1` 14.2.0-19、程式檔雜湊 `fff301889a12`、`pip freeze` `cd18f89342f1`）。
+* **還沒做**：12-03 早上看 12-02 晚間的排程與新容器的 log；12-03 15:05 之後看新版第一個完整交易日（`timeframe`、`created_at`、各類訊號的量級）。
+
 ## 十、實作備註（2026-11-24，`i140` 分支、未 commit）
 
 **做了哪些**（計畫 3.1～3.5、7.2）
@@ -587,3 +608,4 @@
 | v1.2 | 2026-11-24 | v1.1 review（D2 錨點與 D4 上版驗收分流已收斂）：D1 送出時間截到整秒、三條路徑共用 `expiresAt` 與同一個 `now`，Redis 改用值裡的到期時刻判斷（⛔ 不靠 Redis 時鐘），補真 Redis 延遲與 MySQL 秒界測試；D3 重播用 `data_at − last_bar_ts > 10 分鐘` 獨立還原 `Withhold`、A／B 共用，定義起始歷史、歷史一致／分歧與 15 分鐘後自動重新對齊、三群分類與覆蓋率門檻（合計 ≥ 90%、每天 ≥ 80%），先做覆蓋率預檢（最後一根多半未收完），暖身改 120 根；`created_at` 由程式寫入列為 A、B 共通變更 |
 | v1.3 | 2026-11-24 | v1.2 複審（`Withhold` 還原、120 根暖身、覆蓋率門檻、`created_at` 共通變更已收斂）：D1 `now` 改在 B 的 DB 判重前取樣、三條路徑共用，補 DB 查詢橫跨到期秒的測試；Redis 保留操作認得自己的 token（同一 token 重試回已取得、沿用原到期時刻，只有其他 token 才算競爭失敗），A 的 `SETNX` 同一風險記為已知限制；D3 DB 對帳改成核對查詢實際取到的最近 20 筆與判重欄位（含支撐與壓力），保留鎖驗不了時標「歷史未確認」，分歧或未確認滿 15 分鐘觸發重新核對、通過後才計入覆蓋率，分群改成四群 |
 | v1.3（複審通過） | 2026-11-24 | 複審通過，可進入 7.1；D3 補判定：同一檔在 `data_at` 到 `eval_at` 之間另有寫入、或第 20 筆邊界同 `ts`（無法確定當時取到哪些列）時標「歷史未確認」、從可對帳樣本排除 |
+| v1.3（上版） | 2026-12-02 | live 上版（`f64ace8`→`65eeee7`，維持 A、migration 081），備用時段 15:18 開始；部署前後的確認都通過，紀錄在第九節「上版紀錄」；12-03 的確認還沒做 |

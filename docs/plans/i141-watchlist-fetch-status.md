@@ -99,8 +99,12 @@
     `Config.Env` 50 行、雜湊 `a4eccbc0aa79`（⛔ 沒有變）；backend 執行檔 `f411f10a2fb1`；log 的 `redis connected`＋`scheduler started` 2 行、設定契約錯誤 0、panic 0、`"version":80`；
     前端入口 `index-0Wfo9j7j.js`（⛔ 沒有變）；migration 80；所有工作表都是 0；python `/health` 回 ok。
   * **python 的 image 又換了 ID**（重新 build、`python/` ⛔ 沒有改）：新舊 image 核對都是 `libgomp1` `14.2.0-19`、`/app` 檔案雜湊 `fff301889a12`、`pip freeze` 雜湊 `cd18f89342f1`，內容⛔ 沒有變。
-  * **還沒做的**：12-01 15:05 之後確認 11-30 15:10 以後的排程——當晚 16:00、17:00、22:00 `chip_daily_sync`（`symbols_total` 大於 0）、22:30、23:00，
-    12-01 的 `pre_market`、盤中 55 輪、15:00 `daily_close`（`symbols_total` 大於 0）與緊接的 `sr_zone_verify`；log 的 `watchlist fetch failed` 與兩種 unavailable 都是 0 次、`redis connected` 1 次。
+  * ✅ **上版後的確認（2026-12-02 做；原定 12-01 15:05 之後）**：併在 I-140 上版的部署前檢查（12-02 15:17，舊容器重建之前）與 15:34 的補查。
+    * 11-30 15:10 之後的排程：⛔ 沒有 `failed`。16:00 `evaluation_universe_sync`、17:00 `sr_analysis`、23:00 `sr_analysis_chip` 兩晚都 `success`；
+      22:00 `chip_daily_sync` 11-30、12-01 都 `success`、`symbols_total` 11。22:30 `sr_evaluation` ⛔ 沒有紀錄：live 停用（`architecture.md` 的排程時間一節），⛔ 不是漏跑。
+    * 12-01：`pre_market` `success`；盤中 55 輪都 `success`、`intraday_rounds` 55；15:00 `daily_close` `success`（11 檔），緊接的 `sr_zone_verify` `success`（455）。
+    * 不是 `success` 的 3 筆都是既有的狀況、跟 I-141 無關：`candle_gap_detection` 的 `partial`（11-30、12-01，`2867` 驗不了，I-113）、`corporate_action_sync` 12-01 的 `partial`（`00793B` 的除息資料抓取失敗，12-02 恢復）。
+    * 舊容器（11-30 15:12 到 12-02 15:21）的 log：`redis connected` 1、`watchlist fetch failed` 0、`trading calendar unavailable` 0、`trading day override unavailable` 0。
 
 ## 九、實作備註（2026-11-24）
 

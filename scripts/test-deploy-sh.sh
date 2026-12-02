@@ -48,27 +48,252 @@ cat > "$FAKEBIN/docker" <<'EOF'
 # 模擬回應緩慢或卡住：被 timeout 砍掉時連同 sleep 一起結束，⛔ 不留下孤兒程序
 fake_delay() {
   [ "$1" = 0 ] && return 0
+  if [ "$(trap -p TERM)" = "trap -- '' SIGTERM" ]; then
+    # 忽略 TERM（模擬卡死的 daemon 呼叫）：sleep 也繼承忽略，只有 timeout -k 的 KILL 才停得下來
+    /bin/sleep "$1" &
+    wait $!
+    return 0
+  fi
   /bin/sleep "$1" &
   local p=$!
   trap 'kill "$p" 2>/dev/null; exit 143' TERM INT
   wait "$p"
   trap - TERM INT
 }
+# 回測檢查（T-084）的第 n 次呼叫：FAKE_BT<n>_X 優先，其次 FAKE_BT_X，再其次預設值
+bt() {
+  local v="FAKE_BT${BT_N}_$1" d="FAKE_BT_$1"
+  if [ -n "${!v+x}" ]; then printf '%s' "${!v}"; elif [ -n "${!d+x}" ]; then printf '%s' "${!d}"; else printf '%s' "$2"; fi
+}
+bt_count() {
+  BT_N=$(($(cat "$WORK_STATE/$1" 2>/dev/null || echo 0) + 1))
+  echo "$BT_N" > "$WORK_STATE/$1"
+}
 if [ "${1:-}" = "inspect" ]; then
   echo "docker $*" >> "$CALL_LOG"
-  echo "${FAKE_RESTARTS:-0}"
+  if [ "${2:-}" = "-f" ] && [ "${3:-}" = '{{.State.Running}}' ]; then
+    bt_count bt_inspect
+    [ "$(bt IGNORE_TERM 0)" = 1 ] && trap '' TERM
+    fake_delay "$(bt INSPECT_DELAY 0)"
+    echo "FAKE-DOCKER-STDERR-7c1e" >&2
+    [ "$(bt MISSING 0)" = 1 ] && exit 1
+    bt RUNNING true
+    echo
+    exit 0
+  fi
+  # T-092：容器的狀態（compose 服務的容器 ID 是 cid_<服務>，狀態放在 $WORK_STATE/svc_<服務>：「狀態 RestartCount image ID」）
+  svc="${4#cid_}"
+  case "${3:-}" in
+    '{{.State.Status}} {{.RestartCount}} {{.Image}}')
+      [ -e "$WORK_STATE/upped" ] || fake_delay "${FAKE_SVC_INSPECT_DELAY:-0}"
+      [ -e "$WORK_STATE/svc_$svc" ] || exit 1
+      cat "$WORK_STATE/svc_$svc"; echo; exit 0 ;;
+    '{{.RestartCount}}')
+      [ -e "$WORK_STATE/svc_$svc" ] || exit 1
+      read -r _ r _ < "$WORK_STATE/svc_$svc"; echo "$r"; exit 0 ;;
+  esac
+  echo "fake docker: 沒預期的 inspect：$*" >&2
+  exit 97
+fi
+# ── T-087：試跑、備份、正式 migrator、停止確認（狀態放在 $WORK_STATE）──
+# T-092：已套用的版本清單（APPLIED_SQL 的輸出）在套用前是 1,2,80、套用後是 1,2,80,81；fingerprint 是清單的 SHA-256（跟 backend 相同）
+FP_BEFORE="$(printf '%s' 1,2,80 | sha256sum | cut -c1-64)"
+DEFAULT_STATUS="migrate: pending -\nmigrate: fingerprint $FP_BEFORE\nmigrate: instance 7712040185090818081|trading|16384|20261125093441474452\n"
+DEFAULT_INST='7712040185090818081|trading|16384|20261125093441474452'
+st_get() { if [ -e "$WORK_STATE/$1" ]; then cat "$WORK_STATE/$1"; else printf '%s' "${2:-}"; fi; }
+st_set() { printf '%s' "$2" > "$WORK_STATE/$1"; }
+img_key() { printf 'img_%s' "$(printf '%s' "$1" | tr '/:' '__')"; }
+# FAKE_*_KILL_AT：模擬 deploy.sh 被中斷——祖先鏈裡 argv 剛好是「bash <這個案例的 scripts/deploy.sh> …」的程序
+# （主程式與 $(…) 的子 shell）都 KILL（⛔ 不給它跑 trap）。只殺最近的一個不夠：在 $(…) 裡呼叫 docker 時，最近的是子 shell。
+# ⚠️ 一定要精確比對 argv：只比對「命令列含 deploy.sh」會殺到無關的祖先（例如命令列剛好提到 deploy.sh 的 shell）
+kill_deploy() {
+  local p=$PPID pids=() want="${WORK_STATE%/state}/scripts/deploy.sh" a0 a1
+  while [ "${p:-1}" -gt 1 ]; do
+    { IFS= read -r -d '' a0 && IFS= read -r -d '' a1; } < "/proc/$p/cmdline" 2>/dev/null || { a0=""; a1=""; }
+    if [ "$a0" = bash ] && [ "$a1" = "$want" ]; then pids+=("$p"); fi
+    p="$(awk '{print $4}' "/proc/$p/stat" 2>/dev/null)"
+  done
+  [ "${#pids[@]}" -eq 0 ] || kill -KILL "${pids[@]}"
+}
+case "${1:-}" in
+  image)  # image inspect -f {{.Id}} 參照或 ID；image ls -q --no-trunc 參照（不存在時輸出空的）
+    echo "docker $*" >> "$CALL_LOG"
+    if [ "${2:-}" = ls ]; then
+      [ "${FAKE_IMAGE_LS_RC:-0}" = 0 ] || exit "$FAKE_IMAGE_LS_RC"
+      ref="${*: -1}"
+      [ -e "$WORK_STATE/$(img_key "$ref")" ] && cat "$WORK_STATE/$(img_key "$ref")" && echo
+      exit 0
+    fi
+    ref="$5"
+    case "$ref" in
+      sha256:*) grep -qxF -- "$ref" "$WORK_STATE"/img_* 2>/dev/null || exit 1; echo "$ref"; exit 0 ;;
+    esac
+    [ -e "$WORK_STATE/$(img_key "$ref")" ] || exit 1
+    cat "$WORK_STATE/$(img_key "$ref")"; echo; exit 0 ;;
+  tag)  # tag 來源 目的；第 n 次：FAKE_TAG_FAIL_AT 失敗、FAKE_TAG_KILL_AT 中斷 deploy.sh
+    echo "docker $*" >> "$CALL_LOG"
+    n=$(($(st_get tag_n 0) + 1)); st_set tag_n "$n"
+    if [ "$n" = "${FAKE_TAG_KILL_AT:-}" ]; then kill_deploy; exit 1; fi
+    [ "$n" = "${FAKE_TAG_FAIL_AT:-}" ] && exit 1
+    # FAKE_TAG_CLOBBER_AT：第 n 次打標籤時，第 1 次打的那個標籤被改成別的 image（發布清單前的整組重新核對要擋下）
+    [ "$n" = 1 ] && st_set tag_first "$3"
+    if [ "$n" = "${FAKE_TAG_CLOBBER_AT:-}" ]; then st_set "$(img_key "$(st_get tag_first)")" "sha256:$(printf '%064d' 0 | tr 0 e)"; fi
+    # FAKE_TAG_WRONG_AT：打標籤「成功」但指到別的 image（核對要擋下）
+    if [ "$n" = "${FAKE_TAG_WRONG_AT:-}" ]; then st_set "$(img_key "$3")" "sha256:$(printf '%064d' 0 | tr 0 e)"; exit 0; fi
+    case "$2" in
+      sha256:*) grep -qxF -- "$2" "$WORK_STATE"/img_* 2>/dev/null || exit 1; id="$2" ;;
+      *) [ -e "$WORK_STATE/$(img_key "$2")" ] || exit 1; id="$(cat "$WORK_STATE/$(img_key "$2")")" ;;
+    esac
+    st_set "$(img_key "$3")" "$id"
+    exit 0 ;;
+  ps)  # ps -a --filter name=^/名稱$ --format {{.State}}
+    echo "docker $*" >> "$CALL_LOG"
+    [ "${FAKE_PS_RC:-0}" = 0 ] || exit "$FAKE_PS_RC"
+    name="${4#name=^/}"; name="${name%\$}"
+    case "$name" in
+      stock_trading-migrator-*) [ "${FAKE_PS_MIGRATOR_RC:-0}" = 0 ] || exit "$FAKE_PS_MIGRATOR_RC"; st_get migrator_state ""; echo ;;
+      *) if [ -e "$WORK_STATE/c_$name" ]; then echo running; else echo; fi ;;
+    esac
+    exit 0 ;;
+  rm)  # rm -fv 名稱…
+    echo "docker $*" >> "$CALL_LOG"; shift 2
+    if [ "${FAKE_TRIAL_LEAK:-0}" != 1 ]; then for c in "$@"; do rm -f "$WORK_STATE/c_$c"; done; fi
+    exit 0 ;;
+  network)
+    echo "docker $*" >> "$CALL_LOG"
+    case "$2" in
+      create) [ "${FAKE_NET_CREATE_RC:-0}" = 0 ] || exit "$FAKE_NET_CREATE_RC"; : > "$WORK_STATE/n_$4" ;;
+      rm) [ "${FAKE_TRIAL_LEAK:-0}" = 1 ] || rm -f "$WORK_STATE/n_$3" ;;
+      ls) n="${5#name=^}"; n="${n%\$}"; if [ -e "$WORK_STATE/n_$n" ]; then echo netid123; fi ;;
+    esac
+    exit 0 ;;
+  stop) echo "docker $*" >> "$CALL_LOG"; if [ "${FAKE_STOP_WORKS:-1}" = 1 ]; then st_set migrator_state exited; fi; exit 0 ;;
+  kill) echo "docker $*" >> "$CALL_LOG"; if [ "${FAKE_KILL_WORKS:-1}" = 1 ]; then st_set migrator_state exited; fi; exit 0 ;;
+  run)
+    echo "docker $*" >> "$CALL_LOG"
+    case " $* " in
+      *" run -d --name "*)
+        # 臨時密碼只經環境變數（-e POSTGRES_PASSWORD 不帶值）
+        case " $* " in *" -e POSTGRES_PASSWORD "*) ;; *) echo "PW_NOT_FROM_ENV" >> "$CALL_LOG" ;; esac
+        [ "${#POSTGRES_PASSWORD}" -ge 16 ] || echo "PW_MISSING" >> "$CALL_LOG"
+        st_set pw "${POSTGRES_PASSWORD:-}"
+        : > "$WORK_STATE/c_$4"
+        [ "${FAKE_TRIALPG_RC:-0}" = 0 ] || exit "$FAKE_TRIALPG_RC"
+        echo cid; exit 0 ;;
+      *" -e PGPASSWORD "*)
+        [ "${PGPASSWORD:-}" = "$(st_get pw)" ] || echo "MARKER_PW_DIFF" >> "$CALL_LOG"
+        case " $* " in *"postgres://"*) echo "MARKER_DSN_IN_ARGV" >> "$CALL_LOG" ;; esac
+        st_set dsn "postgres://${PGUSER:-}:${PGPASSWORD:-}@${PGHOST:-}:${PGPORT:-}/${PGDATABASE:-}?sslmode=${PGSSLMODE:-}"
+        echo "${FAKE_MARKER-t}"; exit 0 ;;
+      *" -migrate=status "*|*" -migrate=up "*)
+        case " $* " in *" -e DATABASE_DSN "*) ;; *) echo "DSN_NOT_FROM_ENV" >> "$CALL_LOG" ;; esac
+        [ "${DATABASE_DSN:-}" = "$(st_get dsn)" ] || echo "DSN_DIFF" >> "$CALL_LOG"
+        case " $* " in
+          *" -migrate=status "*) printf '%b' "${FAKE_TS_OUT-${FAKE_MS1_OUT-$DEFAULT_STATUS}}"; exit "${FAKE_TS_RC:-0}" ;;
+        esac
+        printf 'migrate: step version=81 end=x duration=1s result=ok\nmigrate: after pending %s\n' "${FAKE_TU_AFTER:--}"; exit "${FAKE_TU_RC:-0}" ;;
+    esac
+    echo "fake docker: 沒預期的 run：$*" >&2; exit 97 ;;
+  exec)
+    case " $* " in
+      *" pg_isready "*) echo "docker $*" >> "$CALL_LOG"; exit "${FAKE_PGREADY_RC:-0}" ;;
+      *" --schema-only "*) echo "docker $*" >> "$CALL_LOG"; echo "-- fake schema"; exit "${FAKE_DUMP_SCHEMA_RC:-0}" ;;
+      *" --data-only "*) echo "docker $*" >> "$CALL_LOG"; echo "-- fake data"; exit "${FAKE_DUMP_DATA_RC:-0}" ;;
+      *" -Fc "*)
+        echo "docker $*" >> "$CALL_LOG"
+        [ "${FAKE_BACKUP_RC:-0}" = 0 ] || exit "$FAKE_BACKUP_RC"
+        # FAKE_BACKUP_PLANT_OLD：寫備份的同時，正式檔名出現同名的東西（開頭的「已經存在」檢查之後才出現）：
+        #   1＝一般檔（內容 OLD）、dir＝目錄、symlink＝指向另一個目錄的符號連結
+        if [ "${FAKE_BACKUP_PLANT_OLD:-0}" != 0 ]; then
+          t="$(readlink /proc/$$/fd/1)"
+          case "$t" in
+            *.partial)
+              case "$FAKE_BACKUP_PLANT_OLD" in
+                1) printf 'OLD' > "${t%.partial}" ;;
+                dir) mkdir "${t%.partial}" ;;
+                symlink) mkdir -p "$WORK_STATE/elsewhere" && /usr/bin/ln -s "$WORK_STATE/elsewhere" "${t%.partial}" ;;
+              esac ;;
+          esac
+        fi
+        printf 'PGDMP-fake'; exit 0 ;;
+      *" pg_restore -l "*) echo "docker $*" >> "$CALL_LOG"; cat >/dev/null; exit "${FAKE_RESTORE_L_RC:-0}" ;;
+      *"CREATE TABLE t087_trial_target"*) echo "docker $*" >> "$CALL_LOG"; exit "${FAKE_MARKER_CREATE_RC:-0}" ;;
+      *" -U trial -d trial "*) echo "docker $*" >> "$CALL_LOG"; cat >/dev/null; exit "${FAKE_RESTORE_RC:-0}" ;;
+      *"pg_control_system"*)
+        # 腳本用 DB_CONTAINER／DB_NAME 查的實例識別（第 n 次：FAKE_INST<n>）
+        echo "docker $*" >> "$CALL_LOG"
+        BT_N=$(($(st_get inst_n 0) + 1)); st_set inst_n "$BT_N"
+        # FAKE_INST_KILL_AT：第 n 次查實例時中斷 deploy.sh（模擬 down 之後、確認實例之前被中斷）
+        if [ "$BT_N" = "${FAKE_INST_KILL_AT:-}" ]; then kill_deploy; exit 1; fi
+        v="FAKE_INST${BT_N}"
+        printf '%s\n' "${!v-${FAKE_INST-$DEFAULT_INST}}"; exit 0 ;;
+      *"goose_db_version"*)
+        # T-092：已套用的版本清單（第 n 次：FAKE_APPLIED<n>；FAKE_APPLIED_NOW 一律用它；否則看正式 migrator 有沒有套用過）
+        echo "docker $*" >> "$CALL_LOG"
+        [ "${FAKE_APPLIED_RC:-0}" = 0 ] || exit "$FAKE_APPLIED_RC"
+        n=$(($(st_get applied_n 0) + 1)); st_set applied_n "$n"
+        v="FAKE_APPLIED${n}"
+        if [ -n "${!v+x}" ]; then echo "${!v}"
+        elif [ -n "${FAKE_APPLIED_NOW+x}" ]; then echo "$FAKE_APPLIED_NOW"
+        elif [ "$(st_get migrated 0)" = 1 ]; then echo 1,2,80,81
+        else echo 1,2,80; fi
+        exit 0 ;;
+      *"pg_stat_activity"*)
+        echo "docker $*" >> "$CALL_LOG"
+        case " $* " in
+          *pg_cancel_backend*) if [ "${FAKE_CANCEL_WORKS:-1}" = 1 ]; then st_set sessions 0; fi; echo 1; exit 0 ;;
+          *pg_terminate_backend*) if [ "${FAKE_TERMINATE_WORKS:-1}" = 1 ]; then st_set sessions 0; fi; echo 1; exit 0 ;;
+        esac
+        [ "${FAKE_SESSIONS_RC:-0}" = 0 ] || exit "$FAKE_SESSIONS_RC"
+        st_get sessions "${FAKE_SESSIONS:-0}"; echo; exit 0 ;;
+    esac ;;
+esac
+if [ "${1:-}" = "exec" ]; then
+  # 只認 deploy.sh 的形式：exec -e PGOPTIONS=… 容器 psql -U 帳號 -d 資料庫 -X -v ON_ERROR_STOP=1 -qtAc SQL（⛔ 不帶 -i）
+  echo "docker $*" >> "$CALL_LOG"
+  [ "$(readlink /proc/$$/fd/0)" = /dev/null ] || echo "STDIN_NOT_DEVNULL exec" >> "$CALL_LOG"
+  if [ "$#" -ne 14 ] || [ "$2" != "-e" ] || [ "${3%%=*}" != PGOPTIONS ] || [ "$5" != psql ] || [ "$6" != -U ] || [ "$8" != -d ] \
+     || [ "${10}" != -X ] || [ "${11}" != -v ] || [ "${12}" != ON_ERROR_STOP=1 ] || [ "${13}" != -qtAc ] || [ -z "${14}" ]; then
+    echo "fake docker: 沒預期的 exec：$*" >&2; exit 97
+  fi
+  printf '%s\n' "${14}" > "$WORK_STATE/bt_sql"
+  bt_count bt_exec
+  [ "$(bt IGNORE_TERM 0)" = 1 ] && trap '' TERM
+  fake_delay "$(bt EXEC_DELAY 0)"
+  echo "FAKE-PSQL-STDERR-7c1e" >&2
+  rc="$(bt RC 0)"
+  [ "$rc" = 0 ] || exit "$rc"
+  printf '%b' "$(bt OUT '0|0\n')"
   exit 0
 fi
 [ "${1:-}" = "compose" ] || { echo "fake docker: 沒預期的呼叫：$*" >&2; exit 97; }
 shift
-# 全域選項：-f FILE --project-directory DIR
+# 全域選項：-f FILE --project-directory DIR。T-092 第五輪：第二個 -f 是 deploy.sh 的 override（換掉 backend 的 image）
+OV_IMAGE=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    -f|--project-directory) shift 2 ;;
+    -f)
+      case "$2" in
+        */.deploy-dbcheck-*.yml)
+          OV_IMAGE="$(sed -n 's/^    image: //p' "$2")"
+          echo "compose-override image=$OV_IMAGE pull_policy=$(sed -n 's/^    pull_policy: //p' "$2")" >> "$CALL_LOG" ;;
+      esac
+      shift 2 ;;
+    --project-directory) shift 2 ;;
     *) break ;;
   esac
 done
 echo "compose $*" >> "$CALL_LOG"
+# run 用的 backend image ID：有 override 就是它（⛔ 不存在時跟 pull_policy never 一樣失敗），否則是 latest
+run_image_id() {
+  if [ -n "$OV_IMAGE" ]; then st_get "$(img_key "$OV_IMAGE")"; else st_get "$(img_key stock_trading-backend:latest)"; fi
+}
+# FAKE_NOMIG_IMG=字母：ID 是那個字母的 image 不認得 -migrate（例如部署前的舊 image a）
+run_image_lacks_migrate() {
+  local id; id="$(run_image_id)"
+  [ -z "$id" ] && return 0
+  [ -n "${FAKE_NOMIG_IMG:-}" ] && [[ "$id" == sha256:${FAKE_NOMIG_IMG}* ]]
+}
 # run／exec 預設會讀 stdin：deploy.sh 必須把 stdin 換成 /dev/null（在終端機執行時，timeout 底下的 docker
 # 是背景程序群組，讀終端機會被 SIGTTIN 停住）。FAKE_READ_STDIN=1 時真的讀一次，模擬 compose 的行為。
 case "$1" in
@@ -79,6 +304,11 @@ esac
 case "$1" in
   config)
     [ "${FAKE_CONFIG_RC:-0}" = 0 ] || exit "$FAKE_CONFIG_RC"
+    if [ "${2:-}" = "--images" ]; then
+      [ "${FAKE_IMAGES_RC:-0}" = 0 ] || exit "$FAKE_IMAGES_RC"
+      echo "stock_trading-${3:-backend}"
+      exit 0
+    fi
     if [ "${2:-}" = "--services" ]; then
       printf 'backend\npython-server\npython-worker\n'
       exit 0
@@ -95,6 +325,10 @@ case "$1" in
     ;;
   build)
     [ "${2:-}" = "${FAKE_BUILD_FAIL:-}" ] && exit 1
+    # T-092：每次 build 產生新的 image ID（第 n 次用 bcdef 的第 n 個字母）
+    n=$(($(st_get "bn_$2" 0) + 1)); st_set "bn_$2" "$n"
+    case "$2" in backend) i=1 ;; python-server) i=2 ;; *) i=3 ;; esac
+    st_set "img_stock_trading-$2_latest" "sha256:$(printf '%063d' 0 | tr 0 "$(echo bcdef | cut -c"$n")")$i"
     exit 0 ;;
   run)
     case " $* " in
@@ -103,22 +337,99 @@ case "$1" in
         fake_delay "${FAKE_PROBE_DELAY:-0}"
         [ "${FAKE_NO_FLAG:-0}" = 1 ] && exit 1
         exit "${FAKE_PROBE_RC:-0}" ;;
+      # T-087：確認新 image 認得 -migrate（grep 執行檔）
+      *" --entrypoint grep backend -qF migrate-statement-timeout ./trading-backend "*)
+        [ "${FAKE_NO_MIGRATE_FLAG:-0}" = 1 ] && exit 1
+        run_image_lacks_migrate && exit 1
+        exit 0 ;;
+      # T-087：正式套用（具名容器）。外層 timeout 砍掉 CLI 時（TERM），容器的狀態留在 running（模擬 CLI 退出、容器還在跑）
+      *" --name stock_trading-migrator-"*" backend ./trading-backend -migrate=up "*)
+        st_set migrator_state running
+        printf 'migrate: step version=81 end=x duration=1s result=ok\n'
+        fake_delay "${FAKE_MUP_DELAY:-0}"
+        [ "${FAKE_MUP_LEAVE_RUNNING:-0}" = 1 ] || st_set migrator_state ""
+        # 結束碼 5（基準不符）⛔ 沒有套用；其他（成功、套到一半）都改了 DB 的版本紀錄
+        [ "${FAKE_MUP_RC:-0}" = 5 ] || st_set migrated 1
+        exit "${FAKE_MUP_RC:-0}" ;;
+      # T-087：-migrate=status（第 n 次：FAKE_MS<n>_OUT／RC）
+      # 沒有指定輸出時跟著假 DB 的狀態走（T-092 複審第四輪）：版本清單＝FAKE_MIG_APPLIED、FAKE_APPLIED_NOW、或看正式 migrator 有沒有套用過；
+      # 實例＝FAKE_MIG_INST（模擬 compose 的 DSN 指到別的 DB），否則是預設的實例
+      *" backend ./trading-backend -migrate=status "*)
+        [ -n "$OV_IMAGE" ] && [ -z "$(run_image_id)" ] && exit 1
+        BT_N=$(($(st_get ms_n 0) + 1)); st_set ms_n "$BT_N"
+        v="FAKE_MS${BT_N}_OUT"; r="FAKE_MS${BT_N}_RC"
+        if [ -n "${!v+x}" ]; then printf '%b' "${!v}"
+        elif [ -n "${FAKE_MS_OUT+x}" ]; then printf '%b' "$FAKE_MS_OUT"
+        else
+          a="${FAKE_MIG_APPLIED-${FAKE_APPLIED_NOW-}}"
+          if [ -z "$a" ]; then if [ "$(st_get migrated 0)" = 1 ]; then a=1,2,80,81; else a=1,2,80; fi; fi
+          printf 'migrate: pending -\nmigrate: fingerprint %s\nmigrate: instance %s\n' \
+            "$(printf '%s' "$a" | sha256sum | cut -c1-64)" "${FAKE_MIG_INST-$DEFAULT_INST}"
+        fi
+        exit "${!r:-0}" ;;
       # 一定要寫出執行檔：只帶旗標的話，真的 container 會把旗標當成程式去執行
       *" backend ./trading-backend -check-config "*)
         fake_delay "${FAKE_CHECK_DELAY:-0}"
         exit "${FAKE_CHECK_RC:-0}" ;;
       *) echo "RUN_WITHOUT_EXECUTABLE" >> "$CALL_LOG"; exit 98 ;;
     esac ;;
-  down) exit "${FAKE_DOWN_RC:-0}" ;;
+  down)
+    # FAKE_DOWN_PARTIAL：只停掉列出的服務、回傳失敗
+    if [ -n "${FAKE_DOWN_PARTIAL:-}" ]; then
+      for s in $FAKE_DOWN_PARTIAL; do rm -f "$WORK_STATE/svc_$s"; done
+      exit 1
+    fi
+    [ "${FAKE_DOWN_RC:-0}" = 0 ] || exit "$FAKE_DOWN_RC"
+    rm -f "$WORK_STATE"/svc_*
+    exit 0 ;;
   up)
     case " $* " in *" --build "*) echo "UP_WITH_BUILD" >> "$CALL_LOG" ;; esac
-    exit "${FAKE_UP_RC:-0}" ;;
-  ps)
-    fake_delay "${FAKE_PS_DELAY:-0}"
-    echo "cid123" ;;
+    [ "${FAKE_UP_RC:-0}" = 0 ] || exit "$FAKE_UP_RC"
+    # FAKE_UP_NOOP：up 回報成功、容器卻沒有換（最終檢查的 image 核對要擋下）
+    if [ "${FAKE_UP_NOOP:-0}" = 1 ]; then : > "$WORK_STATE/upped"; exit 0; fi
+    # 跟真的 compose 一樣：沒有 --force-recreate 時，還在跑的容器⛔ 不會因為標籤改了就重建
+    force=0; case " $* " in *" --force-recreate "*) force=1 ;; esac
+    for s in backend python-server python-worker; do
+      cur="$(st_get "svc_$s" "")"
+      if [ "$force" = 1 ] || [ "${cur%% *}" != running ]; then
+        case "$s" in backend) r="${FAKE_RESTARTS:-0}" ;; python-worker) r="${FAKE_PYW_RESTARTS:-0}" ;; *) r=0 ;; esac
+        st_set "svc_$s" "running $r $(st_get "img_stock_trading-${s}_latest")"
+      fi
+    done
+    : > "$WORK_STATE/upped"
+    date +%s.%N > "$WORK_STATE/up_at"
+    exit 0 ;;
+  ps)  # ps [-a] -q 服務
+    if [ -e "$WORK_STATE/upped" ]; then fake_delay "${FAKE_PS_DELAY:-0}"; else fake_delay "${FAKE_SVC_PS_DELAY:-0}"; fi
+    all=0; [ "${2:-}" = -a ] && all=1
+    s="${*: -1}"
+    cur="$(st_get "svc_$s" "")"
+    if [ -n "$cur" ] && { [ "$all" = 1 ] || [ "${cur%% *}" = running ]; }; then echo "cid_$s"; fi
+    exit 0 ;;
   exec)
     # wget 要帶單次逾時（-T）
     case " $* " in *" wget -q -T "*) ;; *) echo "WGET_WITHOUT_TIMEOUT" >> "$CALL_LOG" ;; esac
+    be="$(st_get svc_backend "")"
+    [ "${be%% *}" = running ] || exit 1
+    # T-092：從 backend 容器打 python-server 的 /health。FAKE_PY_HEALTH：fail（一律失敗）、fail_after_up（up 之後才失敗）、
+    # fail_new（python-server 跑的不是部署前的 image——ID 開頭不是 a——就失敗）
+    case " $* " in
+      *"http://python-server:8001/health"*)
+        p="$(st_get svc_python-server "")"
+        [ "${p%% *}" = running ] || exit 1
+        case "${FAKE_PY_HEALTH:-ok}" in
+          fail) exit 1 ;;
+          fail_after_up) [ -e "$WORK_STATE/upped" ] && exit 1 ;;
+          fail_new) case "${p##* }" in sha256:a*) ;; *) exit 1 ;; esac ;;
+        esac
+        exit 0 ;;
+    esac
+    # backend 的 /health：up 之前（留回滾目標、--preflight 的檢查）由 FAKE_GATE_BE 控制；up 之後照 readiness 的設定
+    if [ ! -e "$WORK_STATE/upped" ]; then
+      [ "${FAKE_GATE_BE:-ok}" = fail ] && exit 1
+      exit 0
+    fi
+    echo "BE_HEALTH_AFTER_UP" >> "$CALL_LOG"
     fake_delay "${FAKE_HEALTH_DELAY:-0}"
     n=$(($(cat "$WORK_STATE/health" 2>/dev/null || echo 0) + 1))
     echo "$n" > "$WORK_STATE/health"
@@ -126,6 +437,37 @@ case "$1" in
     exit 1 ;;
   *) echo "fake docker: 沒預期的 compose 子指令：$*" >&2; exit 97 ;;
 esac
+EOF
+
+cat > "$FAKEBIN/timeout" <<'EOF'
+#!/bin/bash
+# 假 timeout：記下回測檢查的 docker inspect／exec 是怎麼包的，再交給真的 timeout（行為不變）；
+# 每一次的完整參數另外記在 $WORK_STATE/argv（驗臨時密碼與 DSN ⛔ 不在程序參數裡）
+printf '%s\n' "timeout $*" >> "$WORK_STATE/argv"
+case " $* " in
+  *" docker inspect -f {{.State.Running}} "*|*" docker exec "*) echo "TIMEOUT $*" >> "$CALL_LOG" ;;
+esac
+exec /usr/bin/timeout "$@"
+EOF
+
+cat > "$FAKEBIN/ln" <<'EOF'
+#!/bin/bash
+# 假 ln：FAKE_LN_FAIL=1 時連結失敗、⛔ 不動檔案（T-087 review 的備份反例）；其他照真的 ln
+echo "ln $*" >> "$CALL_LOG"
+[ "${FAKE_LN_FAIL:-0}" = 1 ] && exit 1
+exec /usr/bin/ln "$@"
+EOF
+
+cat > "$FAKEBIN/mv" <<'EOF'
+#!/bin/bash
+# 假 mv：換上未完成標記（目的地是 .deploy-incomplete）的第 n 次，FAKE_MV_FAIL_AT=n 時失敗、⛔ 不動檔案；其他照真的 mv
+for last; do :; done
+case "$last" in
+  */.deploy-incomplete)
+    n=$(($(cat "$WORK_STATE/mv_n" 2>/dev/null || echo 0) + 1)); echo "$n" > "$WORK_STATE/mv_n"
+    [ "$n" = "${FAKE_MV_FAIL_AT:-}" ] && exit 1 ;;
+esac
+exec /usr/bin/mv "$@"
 EOF
 
 cat > "$FAKEBIN/sleep" <<'EOF'
@@ -137,6 +479,9 @@ EOF
 chmod +x "$FAKEBIN"/*
 
 # ── 每個案例的目錄 ────────────────────────────────────────────
+# T-092：假的 image ID（字母重複 63 次＋服務序號）；a＝部署前、b 起＝每次 build
+SVCS=(backend python-server python-worker)
+fid() { printf 'sha256:%s%s' "$(printf '%063d' 0 | tr 0 "$1")" "$2"; }
 # $CASE/scripts/{deploy.sh,compose.yml,.env}、$CASE/redis/.env、$CASE/meminfo、$CASE/calls
 setup_case() {
   CASE="$WORK/case.$1"
@@ -149,8 +494,24 @@ setup_case() {
       -e "s#^READY_INTERVAL_SEC=2\$#READY_INTERVAL_SEC=1#" \
       -e "s#^READY_REQUEST_TIMEOUT_SEC=5\$#READY_REQUEST_TIMEOUT_SEC=${READY_REQ:-2}#" \
       -e "s#^CHECK_CONFIG_TIMEOUT_SEC=120\$#CHECK_CONFIG_TIMEOUT_SEC=2#" \
+      -e "s#^DB_CONTAINER=\"your-postgres-container\"#DB_CONTAINER=\"${DB_C-fake-pg}\"#" \
+      -e "s#^DB_USER=\"your-db-user\"#DB_USER=\"${DB_U-fake_user}\"#" \
+      -e "s#^BACKTEST_CHECK_TIMEOUT_SEC=15\$#BACKTEST_CHECK_TIMEOUT_SEC=1#" \
+      -e "s#^BACKUP_DIR=\"/path/to/db-backups\"#BACKUP_DIR=\"${BK_DIR-$CASE/backup}\"#" \
+      -e "s#^STOP_WAIT_SEC=60\$#STOP_WAIT_SEC=2#" -e "s#^CANCEL_WAIT_SEC=30\$#CANCEL_WAIT_SEC=2#" -e "s#^STOP_POLL_SEC=5\$#STOP_POLL_SEC=1#" \
+      -e "s#^MIGRATE_OUTER_TIMEOUT_SEC=960\$#MIGRATE_OUTER_TIMEOUT_SEC=${OUTER_T:-960}#" \
+      -e "s#^DOCKER_CALL_TIMEOUT_SEC=15\$#DOCKER_CALL_TIMEOUT_SEC=2#" -e "s#^PY_READY_TIMEOUT_SEC=60\$#PY_READY_TIMEOUT_SEC=${PY_T:-3}#" \
       "$REPO/deploy.sh" > "$CASE/scripts/deploy.sh"
-  for k in READY_TIMEOUT_SEC READY_INTERVAL_SEC READY_REQUEST_TIMEOUT_SEC CHECK_CONFIG_TIMEOUT_SEC; do
+  mkdir -m 700 "$CASE/backup"
+  # T-092：部署前三個服務都在跑部署前的 image（ID 開頭是 a），latest 也指向它
+  local i s
+  for i in 0 1 2; do
+    s="${SVCS[$i]}"
+    printf 'running 0 %s' "$(fid a $((i + 1)))" > "$CASE/state/svc_$s"
+    printf '%s' "$(fid a $((i + 1)))" > "$CASE/state/img_stock_trading-${s}_latest"
+  done
+  for k in READY_TIMEOUT_SEC READY_INTERVAL_SEC READY_REQUEST_TIMEOUT_SEC CHECK_CONFIG_TIMEOUT_SEC BACKTEST_CHECK_TIMEOUT_SEC \
+           STOP_WAIT_SEC CANCEL_WAIT_SEC STOP_POLL_SEC MIGRATE_OUTER_TIMEOUT_SEC DOCKER_CALL_TIMEOUT_SEC PY_READY_TIMEOUT_SEC; do
     grep -q "^$k=[0-9]*\$" "$CASE/scripts/deploy.sh" || { echo "  FAIL （測試本身）deploy.sh 找不到 $k"; exit 1; }
   done
   chmod +x "$CASE/scripts/deploy.sh"
@@ -164,31 +525,43 @@ setup_case() {
   : > "$CASE/calls"
 }
 
-# run_deploy：在乾淨的環境變數下執行（FAKE_* 由呼叫端用 env 帶入）
+# run_deploy：在乾淨的環境變數下執行（FAKE_* 由呼叫端用 env 帶入）。
+# 外層上限 30 秒（RUN_LIMIT）：deploy.sh 的某個逾時失效時（例如拿掉 timeout -k 的反證），案例判失敗、⛔ 不讓整支測試卡住
+# 每次執行前清掉「這一次」的狀態（up 過沒有、各種呼叫的計數）；容器、image、標籤、回滾清單與標記留著，同一個案例可以接著跑
+reset_run() { rm -f "$CASE/state/up_at" "$CASE/state/applied_n" "$CASE/state/mv_n" "$CASE/state/upped" "$CASE/state/tag_n" "$CASE/state/health" "$CASE/state/bt_inspect" "$CASE/state/bt_exec" "$CASE/state/inst_n" "$CASE/state/ms_n"; }
 run_deploy() {
   local t0=$SECONDS
-  env -i PATH="$FAKEBIN:/usr/bin:/bin" HOME="$WORK" CALL_LOG="$CASE/calls" WORK_STATE="$CASE/state" \
-    FAKE_JWT_MARKER="$FAKE_JWT_MARKER" DEPLOY_MEMINFO_FILE="$CASE/meminfo" "$@" \
-    bash "$CASE/scripts/deploy.sh" ${DEPLOY_ARGS:+"$DEPLOY_ARGS"} < "$WORK/stdin" > "$CASE/out" 2>&1
+  reset_run
+  /usr/bin/timeout -k 2 "${RUN_LIMIT:-30}" env -i PATH="$FAKEBIN:/usr/bin:/bin" HOME="$WORK" CALL_LOG="$CASE/calls" WORK_STATE="$CASE/state" \
+    FAKE_JWT_MARKER="$FAKE_JWT_MARKER" DEPLOY_MEMINFO_FILE="$CASE/meminfo" DEPLOY_RUN_ID=t087test "$@" \
+    bash "$CASE/scripts/deploy.sh" ${DEPLOY_ARGS:+$DEPLOY_ARGS} "${DEPLOY_ARGV[@]}" < "$WORK/stdin" > "$CASE/out" 2>&1
   RC=$?
   ELAPSED=$((SECONDS - t0))
+  # readiness 的上限從 up 開始算（T-092 起 up 之前的步驟變多，整段的秒數⛔ 不代表 readiness 花的時間）
+  READY_ELAPSED=-1
+  if [ -s "$CASE/state/up_at" ]; then
+    READY_ELAPSED="$(awk -v a="$(cat "$CASE/state/up_at")" -v b="$(date +%s.%N)" 'BEGIN { d = b - a; i = int(d); if (d > i) i++; print i }')"
+  fi
 }
+# DEPLOY_ARGV：要原樣傳的參數（含空字串；DEPLOY_ARGS 會被斷詞、帶不了空字串）
+DEPLOY_ARGV=()
 # stdin 給一個一般檔案（⛔ 不是 /dev/null）：測試本身從 /dev/null 執行時，才驗得出 deploy.sh 有沒有換掉 stdin
 printf 'x\n' > "$WORK/stdin"
 
 # run_deploy_tty：在偽終端機裡執行（script(1)），重現 live 的情況：操作者在終端機直接執行 ./deploy.sh
 run_deploy_tty() {
   local t0=$SECONDS cmd
+  reset_run
   cmd="$(printf '%q ' env -i PATH="$FAKEBIN:/usr/bin:/bin" HOME="$WORK" CALL_LOG="$CASE/calls" \
     WORK_STATE="$CASE/state" FAKE_JWT_MARKER="$FAKE_JWT_MARKER" DEPLOY_MEMINFO_FILE="$CASE/meminfo" "$@" \
-    bash "$CASE/scripts/deploy.sh")"
+    bash "$CASE/scripts/deploy.sh" ${DEPLOY_ARGS:+$DEPLOY_ARGS})"
   script -qec "$cmd" /dev/null > "$CASE/out" 2>&1
   RC=$?
   ELAPSED=$((SECONDS - t0))
 }
 
 called() { grep -q -- "$1" "$CASE/calls"; }
-no_secret() { ! grep -q "$FAKE_JWT_MARKER" "$CASE/out"; }
+no_secret() { ! grep -q "$FAKE_JWT_MARKER" "$CASE/out" && ! grep -q "STDERR-7c1e" "$CASE/out"; }
 
 # 應該在 down 之前停下的失敗：回傳非 0、⛔ 沒有 down／up、輸出⛔ 沒有假 JWT
 expect_stop_before_down() {
@@ -206,13 +579,13 @@ echo "== 一、deploy.sh 的流程（假 git／docker）"
 
 setup_case normal
 run_deploy
-order="$(grep -oE '^(git -C [^ ]+ (rev-parse --is-inside-work-tree|status|pull)|compose (config$|config --services|build [a-z-]+|run|down|up|exec))' "$CASE/calls" \
-  | sed -E 's#^git -C [^ ]+ #git #' | uniq | tr '\n' '|')"
-want="git rev-parse --is-inside-work-tree|git status|compose config|git pull|compose config --services|compose build backend|compose build python-server|compose build python-worker|compose run|compose down|compose up|compose exec|"
+order="$(grep -oE '^(git -C [^ ]+ (rev-parse --is-inside-work-tree|status|pull)|compose (config$|config --services|build [a-z-]+|run|down|up|exec)|docker (inspect -f [{][{][.]State[.]Running[}][}]|exec))' "$CASE/calls" \
+  | sed -E 's#^git -C [^ ]+ #git #; s#^docker inspect.*#docker inspect-db#' | uniq | tr '\n' '|')"
+want="git rev-parse --is-inside-work-tree|git status|docker inspect-db|docker exec|compose config|compose exec|docker exec|git pull|compose config --services|compose build backend|compose build python-server|compose build python-worker|compose run|docker exec|docker inspect-db|docker exec|compose down|compose up|compose exec|"
 if [ "$RC" -eq 0 ] && [ "$order" = "$want" ] && ! called UP_WITH_BUILD && ! called WGET_WITHOUT_TIMEOUT && called "^compose up -d --no-build$" \
    && called "^compose run --rm --no-deps -T --entrypoint grep backend -qF check-config ./trading-backend$" \
    && called "^compose run --rm --no-deps -T backend ./trading-backend -check-config$" && no_secret; then
-  ok "正常：呼叫順序 preflight → config（JWT）→ pull --ff-only → build ×3 → 確認旗標 → check-config → down → up -d --no-build → readiness"
+  ok "正常：呼叫順序 preflight（回測檢查）→ config（JWT）→ pull --ff-only → build ×3 → 確認旗標 → check-config → 回測檢查 → down → up -d --no-build → readiness"
 else
   ng "正常：rc $RC，順序 $order"
 fi
@@ -283,20 +656,20 @@ if [ "$ELAPSED" -le 4 ] && grep -q "確認 -check-config 的步驟逾時" "$CASE
 setup_case down; run_deploy FAKE_DOWN_RC=1
 if [ "$RC" -ne 0 ] && called "^compose down" && ! called "^compose up"; then ok "down 失敗 → ⛔ 不 up"; else ng "down 失敗：rc $RC"; fi
 setup_case up; run_deploy FAKE_UP_RC=1
-if [ "$RC" -ne 0 ] && called "^compose up" && ! called "^compose exec"; then ok "up 失敗 → 回傳非 0"; else ng "up 失敗：rc $RC"; fi
+if [ "$RC" -ne 0 ] && called "^compose up" && ! called BE_HEALTH_AFTER_UP; then ok "up 失敗 → 回傳非 0"; else ng "up 失敗：rc $RC"; fi
 setup_case readylate; run_deploy FAKE_HEALTH_AFTER=3
-if [ "$RC" -eq 0 ] && [ "$(grep -c '^compose exec' "$CASE/calls")" -eq 3 ]; then ok "readiness：第 3 次才 ready → 通過"; else ng "readiness 第 3 次：rc $RC"; fi
+if [ "$RC" -eq 0 ] && [ "$(grep -c '^BE_HEALTH_AFTER_UP' "$CASE/calls")" -eq 3 ]; then ok "readiness：第 3 次才 ready → 通過"; else ng "readiness 第 3 次：rc $RC"; fi
 # readiness 的上限是總截止時間（review 2026-11-16）：總上限 4 秒、單次 2 秒，所有情況都要在約 5 秒內結束
-expect_ready_fail_bounded() {
+expect_ready_fail_bounded() {   # 秒數從 up 開始算（READY_ELAPSED）
   local name="$1" limit="$2"
-  if [ "$RC" -ne 0 ] && [ "$ELAPSED" -le "$limit" ] && grep -q "還沒 ready" "$CASE/out"; then
-    ok "$name → 回傳非 0，${ELAPSED} 秒結束（上限 ${limit}）"
+  if [ "$RC" -ne 0 ] && [ "$READY_ELAPSED" -ge 0 ] && [ "$READY_ELAPSED" -le "$limit" ] && grep -q "還沒 ready" "$CASE/out"; then
+    ok "$name → 回傳非 0，up 之後 ${READY_ELAPSED} 秒結束（上限 ${limit}）"
   else
-    ng "$name：rc $RC、${ELAPSED} 秒（上限 ${limit}）"
+    ng "$name：rc $RC、up 之後 ${READY_ELAPSED} 秒（上限 ${limit}；整段 ${ELAPSED} 秒）：$(tail -2 "$CASE/out" | tr "\n" " ")"
   fi
 }
 setup_case readynever; run_deploy FAKE_HEALTH_NEVER=1
-n_exec="$(grep -c '^compose exec' "$CASE/calls")"
+n_exec="$(grep -c '^BE_HEALTH_AFTER_UP' "$CASE/calls")"
 if [ "$n_exec" -ge 2 ]; then expect_ready_fail_bounded "readiness 一直失敗（確認 $n_exec 次）" 5; else ng "readiness 一直失敗：只確認了 $n_exec 次"; fi
 setup_case readyslow; run_deploy FAKE_HEALTH_DELAY=3
 expect_ready_fail_bounded "readiness 每次回應要 3 秒（單次上限 2 秒）" 5
@@ -310,7 +683,327 @@ expect_ready_fail_bounded "總上限 1 秒、請求要 3 秒（review 的重現�
 setup_case readyslowok; run_deploy FAKE_HEALTH_DELAY=1
 if [ "$RC" -eq 0 ] && [ "$ELAPSED" -le 3 ]; then ok "readiness 回應要 1 秒（在上限內）→ 通過"; else ng "readiness 回應 1 秒：rc $RC、${ELAPSED} 秒"; fi
 setup_case restarted; run_deploy FAKE_RESTARTS=1
-if [ "$RC" -ne 0 ] && ! called "^compose exec"; then ok "RestartCount 不是 0 → 回傳非 0"; else ng "RestartCount 1：rc $RC"; fi
+if [ "$RC" -ne 0 ] && ! called BE_HEALTH_AFTER_UP; then ok "RestartCount 不是 0 → 回傳非 0"; else ng "RestartCount 1：rc $RC"; fi
+
+# ── 回測的 pending／running（T-084）────────────────────────
+# 假 docker 的回應：FAKE_BT<n>_OUT／RC／RUNNING／MISSING／INSPECT_DELAY／EXEC_DELAY／IGNORE_TERM（n＝第幾次檢查；沒有 n 的套用到每一次）
+DB_DELAY=1017   # 卡住的延遲：用少見的秒數，事後才找得出有沒有殘留的 sleep
+no_leftover() { /bin/sleep 0.3; ! pgrep -f "^/bin/sleep $DB_DELAY\$" >/dev/null; }
+grep_out() { grep -qF -- "$1" "$CASE/out"; }
+n_calls() { grep -c -- "$1" "$CASE/calls"; }
+
+setup_case btnormal; run_deploy
+sql_deploy="$(sed -n 's/^BACKTEST_CHECK_SQL="\(.*\)"$/\1/p' "$CASE/scripts/deploy.sh")"
+if [ "$RC" -eq 0 ] && [ "$(n_calls '^docker exec .*backtest_jobs')" -eq 2 ] && [ "$(n_calls '^docker inspect -f {{.State.Running}} fake-pg$')" -eq 2 ] \
+   && [ "$(grep -c 'pending 0、running 0' "$CASE/out")" -eq 2 ] && no_secret; then
+  ok "回測：兩次都 0|0 → 部署完成，inspect 與 exec 各兩次、訊息印出兩次"
+else
+  ng "回測：兩次都 0|0：rc $RC、exec $(n_calls '^docker exec .*backtest_jobs') 次"
+fi
+if [ "$(grep '^docker exec .*backtest_jobs' "$CASE/calls" | grep -c -- '-e PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=5000 fake-pg psql -U fake_user -d trading ')" -eq 2 ]; then
+  ok "回測：兩次的 PGOPTIONS 都是唯讀加 statement_timeout，帳號與 database 照開頭的設定"
+else
+  ng "回測：exec 的參數不對"
+fi
+if [ "$(n_calls '^TIMEOUT -k 5 1 docker inspect -f {{.State.Running}} fake-pg$')" -eq 2 ] && [ "$(n_calls '^TIMEOUT -k 5 1 docker exec .*backtest_jobs')" -eq 2 ] \
+   && [ "$(n_calls '^TIMEOUT ')" -eq "$(n_calls '^docker exec \|^docker inspect -f {{.State.Running}}')" ]; then
+  ok "回測：每一個 docker inspect／exec 都包 timeout -k 5"
+else
+  ng "回測：有 docker inspect／exec 沒有包 timeout -k（TIMEOUT $(n_calls '^TIMEOUT ') 筆）"
+fi
+if [ -n "$sql_deploy" ] && [ "$(cat "$CASE/state/bt_sql")" = "$sql_deploy" ]; then
+  ok "回測：送出的 SQL 就是 deploy.sh 的 BACKTEST_CHECK_SQL"
+else
+  ng "回測：送出的 SQL 跟 BACKTEST_CHECK_SQL 不同"
+fi
+
+# 超出 Bash 整數範圍的筆數（review 2026-11-25 的反例）：⛔ 不能因為整數比較出錯而放行
+for v in '1|0' '0|2' '9223372036854775808|0' '0|99999999999999999999'; do
+  setup_case btfirst; run_deploy FAKE_BT1_OUT="$v\n"
+  expect_stop_before_down "回測第一次 $v → 停在 pull 之前" "pull" "^compose build"
+  p="${v%|*}"; r="${v#*|}"
+  if ! { grep_out "pending $p、running $r" && grep_out "還沒 pull"; }; then ng "回測第一次 $v：訊息要有兩個筆數與「還沒 pull」"; fi
+done
+setup_case btsecondblank; run_deploy 'FAKE_BT2_OUT=0|0\n\n'
+if [ "$RC" -ne 0 ] && grep_out "輸出格式不對" && grep_out "新 image 已經 build 好" && ! called "^compose down"; then
+  ok "回測第二次 0|0 後面多一個空行 → 停下、⛔ 沒有 down"
+else
+  ng "回測第二次 0|0 後面多一個空行：rc $RC"
+fi
+setup_case btsecond; run_deploy FAKE_BT2_OUT='0|1\n'
+if [ "$RC" -ne 0 ] && called "^compose build python-worker" && called "backend ./trading-backend -check-config" \
+   && ! called "^compose down" && ! called "^compose up" && grep_out "pending 0、running 1" && grep_out "新 image 已經 build 好" && no_secret; then
+  ok "回測第二次 0|1 → 有 build 與設定檢查、⛔ 沒有 down／up，訊息說新 image 已經 build 好"
+else
+  ng "回測第二次 0|1：rc $RC"
+fi
+
+stop_case() {   # stop_case 名稱 訊息片段 FAKE_…：第一次就查不到 → 停在 pull 之前、訊息分類對
+  local name="$1" msg="$2"; shift 2
+  setup_case btfail; run_deploy "$@"
+  expect_stop_before_down "回測查不到：$name" "pull" "^compose build"
+  grep_out "$msg" || ng "回測查不到：$name 的訊息要有「$msg」"
+}
+stop_case "container ⛔ 沒有在跑" "找不到在跑的 DB container DB_CONTAINER=fake-pg" FAKE_BT_RUNNING=false
+stop_case "container 不存在" "找不到在跑的 DB container DB_CONTAINER=fake-pg" FAKE_BT_MISSING=1
+stop_case "exec 結束碼 2" "查回測狀態失敗（結束碼 2" FAKE_BT_RC=2
+stop_case "輸出是空的" "輸出格式不對" FAKE_BT_OUT=
+stop_case "輸出兩行" "輸出格式不對" 'FAKE_BT_OUT=0|0\n1|0\n'
+stop_case "輸出是文字" "輸出格式不對" 'FAKE_BT_OUT=abc\n'
+stop_case "輸出 1|x" "輸出格式不對" 'FAKE_BT_OUT=1|x\n'
+# review 2026-11-25 的反例：0|0 後面多一個空行（$(…) 會吃掉結尾的換行）；另外 0|0 沒有換行也⛔ 不是 psql 的正常輸出
+stop_case "0|0 後面多一個空行" "輸出格式不對" 'FAKE_BT_OUT=0|0\n\n'
+stop_case "0|0 沒有換行" "輸出格式不對" 'FAKE_BT_OUT=0|0'
+stop_case "inspect 逾時" "查回測狀態逾時（inspect" FAKE_BT_INSPECT_DELAY=$DB_DELAY
+if ! { [ "$ELAPSED" -le 3 ] && no_leftover; }; then ng "inspect 逾時：${ELAPSED} 秒、或留下 sleep"; fi
+stop_case "exec 逾時" "查回測狀態逾時（exec" FAKE_BT_EXEC_DELAY=$DB_DELAY
+if ! { [ "$ELAPSED" -le 3 ] && no_leftover; }; then ng "exec 逾時：${ELAPSED} 秒、或留下 sleep"; fi
+
+for which in INSPECT EXEC; do
+  setup_case btsecondhang; run_deploy "FAKE_BT2_${which}_DELAY=$DB_DELAY"
+  if [ "$RC" -ne 0 ] && called "^compose build python-worker" && ! called "^compose down" && ! called "^compose up" \
+     && grep_out "查回測狀態逾時（${which,,}" && [ "$ELAPSED" -le 4 ] && no_leftover; then
+    ok "回測第二次的 ${which,,} 卡住 → ${ELAPSED} 秒逾時、⛔ 沒有 down／up、⛔ 沒有殘留的 sleep"
+  else
+    ng "回測第二次的 ${which,,} 卡住：rc $RC、${ELAPSED} 秒"
+  fi
+done
+# 卡死的 daemon 呼叫連 TERM 都不理：timeout -k 5 的 KILL 要讓它在「逾時＋5 秒」內結束
+setup_case btkill; run_deploy FAKE_BT_IGNORE_TERM=1 FAKE_BT_EXEC_DELAY=$DB_DELAY
+if [ "$RC" -ne 0 ] && grep_out "查回測狀態逾時（exec" && [ "$ELAPSED" -le 8 ] && ! called "pull" && no_leftover; then
+  ok "回測的 exec 忽略 TERM → KILL 後 ${ELAPSED} 秒結束、判成逾時、⛔ 沒有殘留"
+else
+  ng "回測的 exec 忽略 TERM：rc $RC、${ELAPSED} 秒"
+fi
+
+# 開頭的 DB 設定：佔位值沒換、空的、有不允許的字元 → 停下，⛔ 沒有任何 git／docker 呼叫
+for c in "DB_C=your-postgres-container" "DB_U=your-db-user" "DB_C=" "DB_C=a;b" "DB_U=x y"; do
+  ck="${c%%=*}"; v="${c#*=}"
+  if [ "$ck" = DB_C ]; then DB_C="$v" setup_case btcfg; else DB_U="$v" setup_case btcfg; fi
+  run_deploy
+  if [ "$RC" -ne 0 ] && [ ! -s "$CASE/calls" ] && { grep_out "先填" || grep_out "只能用英數"; }; then
+    ok "DB 設定 $c → 停下、⛔ 沒有呼叫 git／docker"
+  else
+    ng "DB 設定 $c：rc $RC、呼叫 $(wc -l < "$CASE/calls") 筆"
+  fi
+done
+
+# ── migration（T-087）────────────────────────────────────────
+FPA="$(printf '%s' 1,2,80 | sha256sum | cut -c1-64)"
+FPB="$(printf '%s' 1,2,80,81 | sha256sum | cut -c1-64)"
+INST="7712040185090818081|trading|16384|20261125093441474452"
+PEND="FAKE_MS1_OUT=migrate: pending 81\nmigrate: fingerprint $FPA\nmigrate: instance $INST\n"
+AFTER="FAKE_MS2_OUT=migrate: pending -\nmigrate: fingerprint $FPB\nmigrate: instance $INST\n"
+line_of() { grep -n -m1 -- "$1" "$CASE/calls" | cut -d: -f1; }
+before() { local a b; a="$(line_of "$1")"; b="$(line_of "$2")"; [ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ]; }
+trial_clean() { ! ls "$CASE/state"/c_* "$CASE/state"/n_* >/dev/null 2>&1 && called "^docker network rm stock_trading-trial-t087test"; }
+# 臨時密碼⛔ 不能出現在呼叫紀錄（指令列）與輸出；DSN 都經環境變數、試跑的 migrator 跟標記表確認用同一個 DSN
+no_trial_secret() {
+  local pw; pw="$(cat "$CASE/state/pw" 2>/dev/null)"
+  [ -n "$pw" ] && ! grep -qF -- "$pw" "$CASE/calls" && ! grep -qF -- "$pw" "$CASE/out" \
+    && ! grep -qF -- "$pw" "$CASE/state/argv" && ! grep -q "postgres://trial:" "$CASE/state/argv" "$CASE/calls" \
+    && ! called "PW_NOT_FROM_ENV\|PW_MISSING\|MARKER_PW_DIFF\|MARKER_DSN_IN_ARGV\|DSN_NOT_FROM_ENV\|DSN_DIFF"
+}
+
+setup_case mignone; run_deploy
+if [ "$RC" -eq 0 ] && called "migrate-statement-timeout ./trading-backend" && called "backend ./trading-backend -migrate=status" \
+   && ! called "^docker network" && ! called "pg_dump" && ! called "migrate=up" && before "migrate=status" "^compose down" && grep_out "沒有待套用的 migration"; then
+  ok "migration：pending 空 → 確認旗標、讀狀態（down 之前）；⛔ 沒有試跑、備份、-migrate=up"
+else
+  ng "migration：pending 空：rc $RC"
+fi
+
+setup_case migok; run_deploy "$PEND" "$AFTER"
+if [ "$RC" -eq 0 ] && before "^docker network create --internal stock_trading-trial-t087test" "^compose down" \
+   && before "^docker run --rm --name stock_trading-trialmig-t087test --network stock_trading-trial-t087test .* -migrate=up -run-id=trial-t087test -expect-fingerprint=$FPA" "^compose down" \
+   && before "^compose down" " -Fc" && before " -Fc" "pg_restore -l" && before "pg_restore -l" "--name stock_trading-migrator-t087test backend ./trading-backend -migrate=up -run-id=t087test -expect-fingerprint=$FPA" \
+   && before "-migrate=up -run-id=t087test" "^docker ps -a --filter name=^/stock_trading-migrator-t087test" && before "^docker ps -a --filter name=^/stock_trading-migrator-t087test" "^compose up" \
+   && [ "$(grep -c '^compose run .*backend ./trading-backend -migrate=status' "$CASE/calls")" -eq 2 ] && trial_clean \
+   && ! called "^compose run .*trialmig" && [ -s "$CASE/backup/trading_t087test_${FPA:0:12}.dump" ] && [ "$(stat -c %a "$CASE/backup/trading_t087test_${FPA:0:12}.dump")" = 600 ] \
+   && called "^docker rm -fv stock_trading-trialmig-t087test stock_trading-trialpg-t087test" && no_trial_secret \
+   && called "-migrate=up -run-id=t087test -expect-fingerprint=$FPA -expect-instance=7712040185090818081|trading|16384|20261125093441474452 " \
+   && grep_out "migrator 與腳本連到同一個 DB"; then
+  ok "migration：pending 81、試跑通過 → 試跑在 down 之前（docker run --network 試跑網路），備份與正式套用（-expect-fingerprint）在 down 之後、up 之前，停止確認後才 up；試跑資源都刪了"
+else
+  ng "migration：pending 81 試跑通過：rc $RC：$(tail -2 "$CASE/out" | tr '\n' ' ')"
+fi
+if grep -q "trial_cleanup\|沒有刪乾淨" "$CASE/out"; then ng "migration：成功路徑不該有清理失敗的訊息"; fi
+
+stop_mig() {   # stop_mig 名稱 訊息片段 FAKE_…：停在 down 之前，試跑的資源刪乾淨
+  local name="$1" msg="$2"; shift 2
+  setup_case migstop; run_deploy "$PEND" "$@"
+  if [ "$RC" -ne 0 ] && ! called "^compose down" && ! called "^compose up" && grep_out "$msg" && grep_out "還沒 down" && no_secret; then
+    if called "^docker network create"; then
+      if trial_clean; then ok "migration：$name → 停在 down 之前、試跑資源刪乾淨"; else ng "migration：$name：試跑資源沒刪乾淨"; fi
+    else
+      ok "migration：$name → 停在 down 之前"
+    fi
+  else
+    ng "migration：$name：rc $RC：$(tail -1 "$CASE/out")"
+  fi
+}
+stop_mig "新 image 不認得 -migrate" "不認得 -migrate" FAKE_NO_MIGRATE_FLAG=1
+stop_mig "status 結束碼 2" "沒有 goose_db_version" FAKE_MS1_RC=2
+stop_mig "status 輸出格式不對" "輸出格式不對" 'FAKE_MS1_OUT=migrate: pending 81\n'
+# T-087 review：版本相同、DB 不同（migrator 與腳本指向不同的實例或 database）→ 停在 down 之前、⛔ 沒有試跑
+stop_mig "版本相同、DB 不同（database 不同）" "指向不同的 DB" "FAKE_INST=7712040185090818081|trading_other|16999|20261125093441474452"
+called "^docker network create" && ng "migration：DB 不同時⛔ 不能開始試跑"
+stop_mig "版本相同、DB 不同（實例不同）" "指向不同的 DB" "FAKE_INST=1111111111111111111|trading|16384|20261101000000000000"
+stop_mig "migrator 沒印實例識別" "讀不到 migrator 連到的 DB 的實例識別" 'FAKE_MS1_OUT=migrate: pending 81\nmigrate: fingerprint aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n'
+stop_mig "腳本查不到實例識別" "查不到實例識別" "FAKE_INST=garbage"
+# T-087 review：試跑的名稱已經存在（⛔ 不是這一次建立的）→ 停下、⛔ 不清理它
+setup_case migexists; : > "$CASE/state/n_stock_trading-trial-t087test"; run_deploy "$PEND"
+if [ "$RC" -ne 0 ] && ! called "^compose down" && grep_out "已經存在" && ! called "^docker network rm" && ! called "^docker rm" && [ -e "$CASE/state/n_stock_trading-trial-t087test" ]; then
+  ok "migration：試跑網路的名稱已經存在 → 停在 down 之前、⛔ 不清理別人的資源"
+else
+  ng "migration：試跑網路的名稱已經存在：rc $RC"
+fi
+stop_mig "試跑網路建不起來" "建立試跑網路失敗" FAKE_NET_CREATE_RC=1
+called "^docker rm" && ng "migration：試跑容器還沒建立時⛔ 不能 docker rm"
+stop_mig "試跑 PostgreSQL 起不來" "啟動試跑用 PostgreSQL 失敗" FAKE_TRIALPG_RC=125
+stop_mig "匯出 schema 失敗" "匯出或還原 live 的 schema 失敗" FAKE_DUMP_SCHEMA_RC=1
+stop_mig "還原失敗" "匯出或還原 live 的 schema 失敗" FAKE_RESTORE_RC=3
+stop_mig "匯出版本紀錄失敗" "goose_db_version 的紀錄失敗" FAKE_DUMP_DATA_RC=1
+stop_mig "目標標記表不存在" "找不到目標標記表" FAKE_MARKER=f
+stop_mig "臨時庫的指紋跟 live 不同" "版本紀錄跟 live 不同" "FAKE_TS_OUT=migrate: pending 81\nmigrate: fingerprint bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"
+stop_mig "試跑 -migrate=up 失敗" "-migrate=up 沒有通過" FAKE_TU_RC=3
+stop_mig "試跑之後 pending 不是空的" "-migrate=up 沒有通過" FAKE_TU_AFTER=81
+setup_case migleak; run_deploy "$PEND" FAKE_TRIAL_LEAK=1
+if [ "$RC" -ne 0 ] && ! called "^compose down" && grep_out "沒有刪乾淨"; then ok "migration：試跑資源刪不掉 → 停在 down 之前、印出沒刪乾淨的名稱"; else ng "migration：試跑資源刪不掉：rc $RC"; fi
+
+stop_after_down() {   # stop_after_down 名稱 訊息片段 FAKE_…：down 之後停下、⛔ 沒有 up
+  local name="$1" msg="$2"; shift 2
+  setup_case migdown; run_deploy "$PEND" "$AFTER" "$@"
+  if [ "$RC" -ne 0 ] && called "^compose down" && ! called "^compose up" && ! called "goose down" && grep_out "$msg" && grep_out "服務目前是停的" && no_secret; then
+    ok "migration：$name → ⛔ 沒有 up、印出下一步"
+  else
+    ng "migration：$name：rc $RC：$(tail -1 "$CASE/out")"
+  fi
+}
+stop_after_down "備份失敗" "備份失敗，⛔ 不套用" FAKE_BACKUP_RC=1
+if called "migrate=up -run-id=t087test"; then ng "migration：備份失敗時⛔ 不能正式套用"; fi
+stop_after_down "備份讀不出來" "備份失敗，⛔ 不套用" FAKE_RESTORE_L_RC=1
+# T-087 review：新備份改名失敗、同名的舊檔還在 → ⛔ 不能把舊檔當成這次的備份、⛔ 不呼叫正式 migrator
+stop_after_down "備份連結失敗" "備份失敗，⛔ 不套用" FAKE_LN_FAIL=1
+if called "migrate=up -run-id=t087test"; then ng "migration：備份連結失敗時⛔ 不能正式套用"; fi
+setup_case migoldbk; printf 'OLD' > "$CASE/backup/trading_t087test_${FPA:0:12}.dump"; run_deploy "$PEND" "$AFTER"
+if [ "$RC" -ne 0 ] && ! called "migrate=up -run-id=t087test" && ! called "^compose up" && grep_out "已經存在" && [ "$(cat "$CASE/backup/trading_t087test_${FPA:0:12}.dump")" = OLD ]; then
+  ok "migration：同名的舊備份已經存在 → 備份失敗、⛔ 不覆蓋、⛔ 不正式套用"
+else
+  ng "migration：同名的舊備份：rc $RC"
+fi
+setup_case migoldbk2; printf 'OLD' > "$CASE/backup/trading_t087test_${FPA:0:12}.dump"; run_deploy "$PEND" "$AFTER" FAKE_LN_FAIL=1
+if [ "$RC" -ne 0 ] && ! called "migrate=up -run-id=t087test" && [ "$(cat "$CASE/backup/trading_t087test_${FPA:0:12}.dump")" = OLD ]; then
+  ok "migration：舊備份在、新備份連結又失敗 → ⛔ 不正式套用"
+else
+  ng "migration：舊備份在、改名失敗：rc $RC"
+fi
+# review 的重現：同名檔在 pg_dump 期間才出現（開頭的檢查之後）→ ⛔ 不能覆寫它、⛔ 不能把它當成這次的備份、⛔ 不正式套用
+setup_case migplant; run_deploy "$PEND" "$AFTER" FAKE_BACKUP_PLANT_OLD=1
+if [ "$RC" -ne 0 ] && ! called "migrate=up -run-id=t087test" && ! called "^compose up" && grep_out "已經存在（pg_dump 期間出現？）" \
+   && [ "$(cat "$CASE/backup/trading_t087test_${FPA:0:12}.dump")" = OLD ] && [ ! -e "$CASE/backup/trading_t087test_${FPA:0:12}.dump.partial" ]; then
+  ok "migration：pg_dump 期間出現同名檔 → ⛔ 不覆寫（原檔保留）、備份失敗、⛔ 不正式套用"
+else
+  ng "migration：pg_dump 期間出現同名檔：rc $RC"
+fi
+# review：晚出現的同名路徑是目錄、或指向目錄的符號連結 → ln -T 直接拒絕（⛔ 不把連結建到那個目錄裡），.partial 清掉、⛔ 不正式套用
+for kind in dir symlink; do
+  setup_case "migplant$kind"; run_deploy "$PEND" "$AFTER" FAKE_BACKUP_PLANT_OLD=$kind
+  B="$CASE/backup/trading_t087test_${FPA:0:12}.dump"
+  inside="$(find -L "$B" "$CASE/state/elsewhere" -mindepth 1 2>/dev/null | wc -l)"
+  if [ "$RC" -ne 0 ] && ! called "migrate=up -run-id=t087test" && ! called "^compose up" && grep_out "已經存在（pg_dump 期間出現？）" \
+     && [ "$inside" = 0 ] && [ ! -e "$B.partial" ] && [ "$(find "$CASE/backup" -name '*.partial' | wc -l)" = 0 ]; then
+    ok "migration：pg_dump 期間出現同名的 $kind → ln -T 拒絕、⛔ 沒有多出連結、.partial 清掉、⛔ 不正式套用"
+  else
+    ng "migration：pg_dump 期間出現同名的 $kind：rc $RC、裡面 $inside 個"
+  fi
+done
+setup_case migpartial; printf 'OTHER' > "$CASE/backup/trading_t087test_${FPA:0:12}.dump.partial"; run_deploy "$PEND" "$AFTER"
+if [ "$RC" -ne 0 ] && ! called "migrate=up -run-id=t087test" && ! called " -Fc" && [ "$(cat "$CASE/backup/trading_t087test_${FPA:0:12}.dump.partial")" = OTHER ]; then
+  ok "migration：.partial 已經存在 → ⛔ 不覆寫、⛔ 不 pg_dump、⛔ 不正式套用"
+else
+  ng "migration：.partial 已經存在：rc $RC"
+fi
+# down 之後 DB 的實例變了（重啟、切換）→ ⛔ 不備份、⛔ 不套用
+stop_after_down "down 之後實例變了" "實例識別變了" "FAKE_INST3=7712040185090818081|trading|16384|20261125120000000000"
+if called " -Fc" || called "migrate=up -run-id=t087test"; then ng "migration：實例變了⛔ 不能備份或套用"; fi
+stop_after_down "正式套用結束碼 3" "有一支失敗" FAKE_MUP_RC=3
+grep_out "還原到乾淨的 DB" || ng "migration：結束碼 3 的訊息要有還原的下一步"
+called "^docker ps -a --filter name=^/stock_trading-migrator-t087test" || ng "migration：結束碼 3 也要做停止確認"
+stop_after_down "正式套用結束碼 4" "正式套用逾時" FAKE_MUP_RC=4
+stop_after_down "正式套用結束碼 5" "沒有套用任何一支" FAKE_MUP_RC=5
+grep_out "deploy.sh --rollback" || ng "migration：結束碼 5 的訊息要說用 ./deploy.sh --rollback 換回上一版"
+stop_after_down "套用之後 pending 不是空的" "套用之後 pending 不是空的" "FAKE_MS2_OUT=migrate: pending 81\nmigrate: fingerprint bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"
+
+# 外層 timeout 砍掉 docker CLI、容器與 DB 連線都還在 → 停止確認：stop 容器、cancel 連線、歸零之後才印復原訊息
+OUTER_T=2 setup_case migouter; run_deploy "$PEND" "$AFTER" FAKE_MUP_DELAY=$DB_DELAY FAKE_SESSIONS=2
+if [ "$RC" -ne 0 ] && grep_out "外層 timeout 到期" && called "^docker stop -t 30 stock_trading-migrator-t087test" \
+   && before "^docker stop -t 30" "pg_cancel_backend" && ! called "pg_terminate_backend" && grep_out "停止確認通過" && ! called "^compose up" && no_leftover; then
+  ok "migration：外層 timeout 到期（容器還在跑、DB 有 2 個連線）→ stop 容器、cancel 連線、歸零之後才印復原訊息；⛔ 沒有 up"
+else
+  ng "migration：外層 timeout：rc $RC：$(tail -2 "$CASE/out" | tr '\n' ' ')"
+fi
+if called "pg_cancel_backend" && ! grep "pg_cancel_backend" "$CASE/calls" | grep -q "application_name = 'trading-migrator-t087test' AND datname = 'trading'"; then
+  ng "migration：cancel 只能對本次的 application_name 與部署目標的 database"
+fi
+OUTER_T=2 setup_case migkill; run_deploy "$PEND" "$AFTER" FAKE_MUP_DELAY=$DB_DELAY FAKE_STOP_WORKS=0
+if [ "$RC" -ne 0 ] && before "^docker stop" "^docker kill" && grep_out "停止確認通過" && ! called "^compose up" && no_leftover; then
+  ok "migration：docker stop 停不下來 → docker kill，確認退出後才印復原訊息"
+else
+  ng "migration：stop 停不下來：rc $RC"
+fi
+OUTER_T=2 setup_case migstuck; run_deploy "$PEND" "$AFTER" FAKE_MUP_DELAY=$DB_DELAY FAKE_SESSIONS=1 FAKE_CANCEL_WORKS=0 FAKE_TERMINATE_WORKS=0
+if [ "$RC" -ne 0 ] && before "pg_cancel_backend" "pg_terminate_backend" && grep_out "需要人工確認 migrator 已停止" && ! grep_out "外層 timeout 到期" \
+   && ! called "^compose up" && no_leftover; then
+  ok "migration：cancel、terminate 之後連線還在 → 停下、印「需要人工確認」，⛔ 沒有任何復原訊息與 up"
+else
+  ng "migration：連線停不掉：rc $RC：$(tail -1 "$CASE/out")"
+fi
+OUTER_T=2 setup_case migdockerdown; run_deploy "$PEND" "$AFTER" FAKE_MUP_DELAY=$DB_DELAY FAKE_PS_MIGRATOR_RC=1
+if [ "$RC" -ne 0 ] && grep_out "需要人工確認 migrator 已停止" && ! grep_out "外層 timeout 到期" && ! called "^compose up" && no_leftover; then
+  ok "migration：查不到容器狀態 → 停下、印「需要人工確認」"
+else
+  ng "migration：查不到容器狀態：rc $RC"
+fi
+
+# T-087 review：部署互斥——同一個 scripts 目錄同時只能有一個 deploy.sh 過了 pull 之前的鎖
+# 第一個：readiness 第 5 次才 ready（up 之後還要約 4 秒，期間鎖還在）
+READY_T=10 setup_case lock
+( run_deploy FAKE_HEALTH_AFTER=5 ) &
+lock_pid=$!
+for _ in $(seq 1 100); do grep -q "^compose up" "$CASE/calls" 2>/dev/null && break; /bin/sleep 0.1; done
+/usr/bin/timeout -k 2 30 env -i PATH="$FAKEBIN:/usr/bin:/bin" HOME="$WORK" CALL_LOG="$CASE/calls2" WORK_STATE="$CASE/state2" \
+  FAKE_JWT_MARKER="$FAKE_JWT_MARKER" DEPLOY_MEMINFO_FILE="$CASE/meminfo" DEPLOY_RUN_ID=t087second \
+  bash "$CASE/scripts/deploy.sh" < "$WORK/stdin" > "$CASE/out2" 2>&1
+rc2=$?
+mkdir -p "$CASE/state2"
+wait "$lock_pid"
+if [ "$rc2" -ne 0 ] && grep -q "另一個 deploy.sh 正在部署或回滾同一個目標" "$CASE/out2" && ! grep -q "pull\|^compose build" "$CASE/calls2" && grep -q "部署完成" "$CASE/out"; then
+  ok "部署互斥：第一個還在 build 之後的步驟時，第二個停在 pull 之前；第一個照常完成"
+else
+  ng "部署互斥：rc2 $rc2：$(tail -1 "$CASE/out2")"
+fi
+setup_case lock2; run_deploy
+if [ "$RC" -eq 0 ] && grep_out "部署鎖："; then ok "部署互斥：前一個結束之後鎖就放掉，下一次照常部署"; else ng "部署互斥：鎖沒放掉：rc $RC"; fi
+
+# 手動的停止確認
+DEPLOY_ARGS="--confirm-migrator-stopped t087test"
+setup_case migconfirm; run_deploy FAKE_SESSIONS=1
+if [ "$RC" -eq 0 ] && grep_out "停止確認通過" && called "pg_cancel_backend" && ! called "^git" && ! called "^compose"; then
+  ok "--confirm-migrator-stopped：只做停止確認（⛔ 沒有 git／compose）"
+else
+  ng "--confirm-migrator-stopped：rc $RC"
+fi
+DEPLOY_ARGS="--confirm-migrator-stopped a;b"
+setup_case migconfirmbad; run_deploy
+if [ "$RC" -ne 0 ] && ! called "^docker"; then ok "--confirm-migrator-stopped 的 RUN_ID 格式不對 → 停下"; else ng "--confirm-migrator-stopped 格式不對：rc $RC"; fi
+DEPLOY_ARGS=
+
+# BACKUP_DIR：佔位值沒換、權限不是 700 → preflight 就停下（⛔ 沒有任何 git／docker 呼叫）
+BK_DIR=/path/to/db-backups setup_case bkph; run_deploy
+if [ "$RC" -ne 0 ] && [ ! -s "$CASE/calls" ] && grep_out "先填 BACKUP_DIR"; then ok "BACKUP_DIR 佔位值 → 停下、⛔ 沒有呼叫"; else ng "BACKUP_DIR 佔位值：rc $RC"; fi
+setup_case bkperm; chmod 755 "$CASE/backup"; run_deploy
+if [ "$RC" -ne 0 ] && [ ! -s "$CASE/calls" ] && grep_out "BACKUP_DIR 的權限必須是 700"; then ok "BACKUP_DIR 權限 755 → 停下"; else ng "BACKUP_DIR 權限：rc $RC"; fi
 
 # --preflight：只跑 preflight 與 JWT 檢查，⛔ 不 pull、不 build、不 run、不 down／up
 DEPLOY_ARGS=--preflight
@@ -321,12 +1014,670 @@ if [ "$RC" -eq 0 ] && grep -q "preflight 通過" "$CASE/out" && called "^compose
 else
   ng "--preflight：rc $RC"
 fi
+if [ "$(grep -c '^docker exec .*backtest_jobs' "$CASE/calls")" -eq 1 ] && grep -qF "pending 0、running 0" "$CASE/out"; then
+  ok "--preflight：回測只查一次、印出 pending 0、running 0"
+else
+  ng "--preflight：回測查了 $(grep -c '^docker exec .*backtest_jobs' "$CASE/calls") 次"
+fi
+setup_case prebt; run_deploy 'FAKE_BT_OUT=1|0\n'; expect_stop_before_down "--preflight：回測 1|0 → 停下" "pull"
 setup_case preperm; chmod 644 "$CASE/scripts/.env"; run_deploy; expect_stop_before_down "--preflight：.env 權限不是 600" "pull"
 setup_case prejwt; run_deploy FAKE_JWT_LINE='      AUTH_JWT_SECRET: change-me'; expect_stop_before_down "--preflight：JWT 是公開範例值" "pull"
 DEPLOY_ARGS=--bogus
 setup_case badarg; run_deploy
 if [ "$RC" -ne 0 ] && [ ! -s "$CASE/calls" ]; then ok "不認得的參數 → 回傳非 0、⛔ 沒有呼叫 git／docker"; else ng "不認得的參數：rc $RC"; fi
 DEPLOY_ARGS=
+
+# ── 回滾（T-092）────────────────────────────────────────────
+# 假 docker 的狀態：$CASE/state/svc_<服務>（「狀態 RestartCount image ID」）、img_<參照>（標籤指到的 ID）。
+# 部署前的 image 是 a、第 n 次 build 的是 b、c…（fid）；回滾清單與未完成標記在 $CASE/scripts
+img_of() { cat "$CASE/state/img_$(printf '%s' "$1" | tr '/:' '__')" 2>/dev/null; }
+tags_are() {   # tags_are 標籤 字母：三個服務的 <image>:標籤 都指到那個字母的 ID
+  local i
+  for i in 0 1 2; do [ "$(img_of "stock_trading-${SVCS[$i]}:$1")" = "$(fid "$2" $((i + 1)))" ] || return 1; done
+}
+running_are() {   # running_are 字母：三個容器都 running、RestartCount 0、image 是那個字母
+  local i
+  for i in 0 1 2; do [ "$(cat "$CASE/state/svc_${SVCS[$i]}" 2>/dev/null)" = "running 0 $(fid "$1" $((i + 1)))" ] || return 1; done
+}
+manifest_is() {   # manifest_is RUN_ID 字母 [DB 版本指紋，預設套用前的 FPA]
+  local want
+  want="$(printf 'run_id %s\nbackend stock_trading-backend %s\npython-server stock_trading-python-server %s\npython-worker stock_trading-python-worker %s\ndb %s %s' \
+    "$1" "$(fid "$2" 1)" "$(fid "$2" 2)" "$(fid "$2" 3)" "$INST" "${3:-$FPA}")"
+  [ "$(cat "$CASE/scripts/.deploy-rollback" 2>/dev/null)" = "$want" ]
+}
+marker_is() { [ -f "$CASE/scripts/.deploy-incomplete" ] && [ "$(cat "$CASE/scripts/.deploy-incomplete")" = "$1" ]; }
+no_marker() { [ ! -e "$CASE/scripts/.deploy-incomplete" ]; }
+# 標籤、容器、清單、標記的快照（比對「⛔ 沒有改任何東西」）
+snap() { (cd "$CASE/state" && grep -H . img_* svc_* 2>/dev/null); cat "$CASE/scripts/.deploy-rollback" "$CASE/scripts/.deploy-incomplete" 2>/dev/null; }
+fresh_calls() { : > "$CASE/calls"; }
+rb() { DEPLOY_ARGS="--rollback${1:+ $1}"; shift || true; fresh_calls; run_deploy "$@"; DEPLOY_ARGS=; }
+redeploy() { fresh_calls; run_deploy "$@"; }
+# 一次成功的部署（RUN_ID r1）：之後三個容器跑 b、回滾清單 r1＝a
+deployed_case() {
+  setup_case "$1"; run_deploy DEPLOY_RUN_ID=r1
+  if ! { [ "$RC" -eq 0 ] && running_are b && manifest_is r1 a && no_marker; }; then ng "（前置）$1 的第一次部署沒有成功：rc $RC：$(tail -1 "$CASE/out")"; return 1; fi
+}
+
+setup_case rbnormal; run_deploy
+if [ "$RC" -eq 0 ] && manifest_is t087test a && tags_are rb-t087test a && tags_are previous a && tags_are latest b && running_are b && no_marker \
+   && before "^docker tag" "pull --ff-only" && grep_out "回滾清單 run_id t087test" && grep_out "./deploy.sh --rollback" \
+   && ! ls "$CASE/scripts"/.deploy-rollback.*.tmp >/dev/null 2>&1; then
+  ok "回滾：正常部署 → pull 之前標好 rb-<RUN_ID>／清單／previous（都是部署前的 a），成功後⛔ 沒有標記"
+else
+  ng "回滾：正常部署：rc $RC"
+fi
+if before "python-server:8001/health" "pull --ff-only" && grep_out "最終檢查通過"; then
+  ok "回滾：打標籤前查 python-server /health；部署成功要過最終檢查"
+else
+  ng "回滾：健康門檻或最終檢查沒有跑到"
+fi
+
+# 留回滾目標的停止點：都在 pull 之前、⛔ 沒有任何 tag、清單⛔ 沒有建立
+gate_stop() {   # gate_stop 名稱 訊息片段 準備的函式 FAKE_…
+  local name="$1" msg="$2" prep="$3"; shift 3
+  setup_case rbgate; "$prep"; run_deploy "$@"
+  if [ "$RC" -ne 0 ] && ! called "pull --ff-only" && ! called "^docker tag" && [ ! -e "$CASE/scripts/.deploy-rollback" ] && no_marker && grep_out "$msg"; then
+    ok "回滾目標：$name → 停在 pull 之前、⛔ 沒有打標籤"
+  else
+    ng "回滾目標：$name：rc $RC：$(tail -1 "$CASE/out")"
+  fi
+}
+no_prep() { :; }
+gate_no_backend() { rm "$CASE/state/svc_backend"; }
+gate_worker_exited() { printf 'exited 0 %s' "$(fid a 3)" > "$CASE/state/svc_python-worker"; }
+gate_pyserver_restarted() { printf 'running 2 %s' "$(fid a 2)" > "$CASE/state/svc_python-server"; }
+gate_stop "backend 容器不存在" "backend 的容器不存在" gate_no_backend
+gate_stop "python-worker 不是 running" "python-worker 的容器是 exited" gate_worker_exited
+gate_stop "python-server 的 RestartCount 不是 0" "python-server 的 RestartCount 是 2" gate_pyserver_restarted
+gate_stop "backend /health 失敗" "backend 的 /health 沒有正常回應" no_prep FAKE_GATE_BE=fail
+gate_stop "python-server /health 失敗" "python-server 的 /health 沒有正常回應" no_prep FAKE_PY_HEALTH=fail
+gate_stop "推不出 image 名稱" "推不出三個服務的 image 名稱" no_prep FAKE_IMAGES_RC=1
+setup_case rbgatehang; run_deploy FAKE_SVC_PS_DELAY=$DB_DELAY
+if [ "$RC" -ne 0 ] && [ "$ELAPSED" -le 5 ] && ! called "^docker tag" && ! called "pull --ff-only" && no_leftover; then
+  ok "回滾目標：docker 呼叫卡住 → ${ELAPSED} 秒停下（上限 2 秒）、⛔ 沒有打標籤"
+else
+  ng "回滾目標：docker 呼叫卡住：rc $RC、${ELAPSED} 秒"
+fi
+setup_case rbtagwrong; run_deploy FAKE_TAG_WRONG_AT=2
+if [ "$RC" -ne 0 ] && ! called "pull --ff-only" && [ ! -e "$CASE/scripts/.deploy-rollback" ] && grep_out "回滾清單⛔ 沒有改"; then
+  ok "回滾目標：標籤核對不符 → 停下、⛔ 沒有建立清單"
+else
+  ng "回滾目標：標籤核對不符：rc $RC"
+fi
+
+# 混版（review v1.0 P1-1）：第二次部署打標籤途中失敗或中斷 → 原本整組回滾目標仍可用
+deployed_case rbtagfail && {
+  before_snap="$(snap)"
+  redeploy DEPLOY_RUN_ID=r2 FAKE_TAG_FAIL_AT=2
+  if [ "$RC" -ne 0 ] && ! called "pull --ff-only" && manifest_is r1 a && tags_are rb-r1 a && tags_are previous a && no_marker; then
+    ok "混版：第二個 rb- 標籤失敗 → 停在 pull 之前，清單仍是 r1、previous 仍是 a"
+  else
+    ng "混版：第二個 rb- 標籤失敗：rc $RC"
+  fi
+  rb
+  if [ "$RC" -eq 0 ] && running_are a && tags_are latest a && no_marker; then ok "混版：之後 --rollback 回到原本的整組（a）"; else ng "混版：之後 --rollback：rc $RC：$(tail -1 "$CASE/out")"; fi
+}
+deployed_case rbkillpre && {
+  redeploy DEPLOY_RUN_ID=r2 FAKE_TAG_KILL_AT=3
+  printf 'garbage' > "$CASE/scripts/.deploy-rollback.r9.tmp"
+  if [ "$RC" -ne 0 ] && ! called "pull --ff-only" && manifest_is r1 a && no_marker; then
+    ok "混版：rb- 標籤打到第三個時中斷（清單換上之前）→ 清單仍是 r1 的整組"
+  else
+    ng "混版：清單換上之前中斷：rc $RC"
+  fi
+  rb
+  if [ "$RC" -eq 0 ] && running_are a && no_marker; then ok "混版：中斷之後 --rollback 回到 r1 的整組（殘留的暫存檔⛔ 不影響）"; else ng "混版：中斷之後 --rollback：rc $RC：$(tail -1 "$CASE/out")"; fi
+}
+deployed_case rbkillpost && {
+  redeploy DEPLOY_RUN_ID=r2 FAKE_TAG_KILL_AT=5
+  if [ "$RC" -ne 0 ] && ! called "pull --ff-only" && manifest_is r2 b && tags_are rb-r2 b \
+     && [ "$(img_of stock_trading-backend:previous)" = "$(fid b 1)" ] && [ "$(img_of stock_trading-python-server:previous)" = "$(fid a 2)" ]; then
+    ok "混版：清單換上之後、previous 改到一半中斷 → 清單是 r2 的整組（b），previous 混版"
+  else
+    ng "混版：清單換上之後中斷：rc $RC"
+  fi
+  DEPLOY_ARGS=--preflight; fresh_calls; run_deploy; DEPLOY_ARGS=
+  if [ "$RC" -eq 0 ] && grep_out "previous 跟回滾清單不一致"; then ok "混版：--preflight 提示 previous 跟清單不一致"; else ng "混版：--preflight 沒有提示：rc $RC"; fi
+  rb
+  if [ "$RC" -eq 0 ] && running_are b && tags_are latest b && ! called "^compose up" && no_marker; then
+    ok "混版：--rollback 照清單（b、快速路徑），⛔ 不受 previous 影響"
+  else
+    ng "混版：清單換上之後的 --rollback：rc $RC：$(tail -1 "$CASE/out")"
+  fi
+}
+
+# 重跑覆蓋（review v1.0 P1-2）：backend 正常、python-server 的 HTTP 失敗 → 重跑部署⛔ 不能覆寫回滾清單
+setup_case rbrerun; run_deploy FAKE_PY_HEALTH=fail_new
+if [ "$RC" -ne 0 ] && grep_out "python-server 的 /health 還沒正常" && grep_out "./deploy.sh --rollback" && marker_is "deploy starting t087test" && manifest_is t087test a; then
+  ok "重跑覆蓋：up 之後 python-server 失敗 → 部署失敗、標記 deploy starting 保留"
+else
+  ng "重跑覆蓋：第一次部署：rc $RC：$(tail -1 "$CASE/out")"
+fi
+before_snap="$(snap)"
+redeploy DEPLOY_RUN_ID=r2 FAKE_PY_HEALTH=fail_new
+if [ "$RC" -ne 0 ] && grep_out "沒有完成" && ! called "^docker tag" && ! called "pull --ff-only" && [ "$(snap)" = "$before_snap" ]; then
+  ok "重跑覆蓋：重跑部署停在標記檢查，清單、標籤、容器都⛔ 沒有變"
+else
+  ng "重跑覆蓋：重跑部署：rc $RC：$(tail -1 "$CASE/out")"
+fi
+rm "$CASE/scripts/.deploy-incomplete"; before_snap="$(snap)"
+redeploy DEPLOY_RUN_ID=r3 FAKE_PY_HEALTH=fail_new
+if [ "$RC" -ne 0 ] && grep_out "python-server 的 /health 沒有正常回應" && ! called "^docker tag" && [ "$(snap)" = "$before_snap" ]; then
+  ok "重跑覆蓋：標記被拿掉時，健康門檻（python-server /health）擋下，清單⛔ 沒有變"
+else
+  ng "重跑覆蓋：拿掉標記之後重跑：rc $RC：$(tail -1 "$CASE/out")"
+fi
+rb "" FAKE_PY_HEALTH=fail_new
+if [ "$RC" -eq 0 ] && running_are a && tags_are latest a && called "^compose up -d --no-build --force-recreate$" && no_marker && grep_out "revert"; then
+  ok "重跑覆蓋：--rollback 救回 a（完整路徑、force-recreate、提示 revert）"
+else
+  ng "重跑覆蓋：--rollback：rc $RC：$(tail -1 "$CASE/out")"
+fi
+
+# 快速路徑也要過最終檢查（review v1.0 P2-3）：部署停在 down 之前，容器還在跑清單的 image
+setup_case rbfast; run_deploy DEPLOY_RUN_ID=r1 FAKE_BUILD_FAIL=python-server
+rb "" FAKE_PY_HEALTH=fail
+if [ "$RC" -ne 0 ] && ! called "^compose up" && marker_is "rollback r1" && grep_out "python-server 的 /health 還沒正常"; then
+  ok "快速路徑：image 都正確但 python-server /health 失敗 → 回傳非 0、⛔ 沒有 up、標記 rollback r1 保留"
+else
+  ng "快速路徑：python 失敗：rc $RC：$(tail -1 "$CASE/out")"
+fi
+rb
+if [ "$RC" -eq 0 ] && ! called "^compose up" && grep_out "只改 latest" && running_are a && no_marker; then
+  ok "快速路徑：再跑一次 --rollback → 只改 latest、最終檢查通過、解除標記"
+else
+  ng "快速路徑：再跑一次：rc $RC：$(tail -1 "$CASE/out")"
+fi
+
+# down 只停掉部分服務
+setup_case rbdownpart; run_deploy FAKE_DOWN_PARTIAL=python-server
+if [ "$RC" -ne 0 ] && grep_out "部分服務可能已經停了" && grep_out "./deploy.sh --rollback" && ! called "^compose up" && marker_is "deploy stopped t087test"; then
+  ok "down 只停掉部分服務 → 提示查實際狀態與 --rollback、標記 deploy stopped"
+else
+  ng "down 只停掉部分服務：rc $RC：$(tail -1 "$CASE/out")"
+fi
+redeploy DEPLOY_RUN_ID=r2
+if [ "$RC" -ne 0 ] && grep_out "沒有完成" && ! called "^docker tag"; then ok "down 只停掉部分服務：重跑部署被標記擋下"; else ng "down 部分：重跑部署：rc $RC"; fi
+rb
+if [ "$RC" -eq 0 ] && called "^compose up -d --no-build --force-recreate$" && running_are a && no_marker; then
+  ok "down 只停掉部分服務：--rollback 走完整路徑（force-recreate），三個都回到 a"
+else
+  ng "down 只停掉部分服務：--rollback：rc $RC：$(tail -1 "$CASE/out")"
+fi
+
+# 回滾途中失敗（review v1.1 P1-1）：部署成功、標記解除之後才回滾，途中失敗 → 標記保留、重跑部署被擋、清單⛔ 沒有變
+rb_midfail() {   # rb_midfail 名稱 FAKE_…
+  local name="$1"; shift
+  deployed_case rbmid || return
+  rb "" "$@"
+  if ! { [ "$RC" -ne 0 ] && marker_is "rollback r1" && manifest_is r1 a && tags_are rb-r1 a && tags_are previous a && grep_out "回滾沒有完成"; }; then
+    ng "回滾途中失敗（$name）：rc $RC：$(tail -1 "$CASE/out")"; return
+  fi
+  before_snap="$(snap)"
+  redeploy DEPLOY_RUN_ID=r2
+  if ! { [ "$RC" -ne 0 ] && grep_out "rollback r1 沒有完成" && ! called "^docker tag" && ! called "pull --ff-only" && [ "$(snap)" = "$before_snap" ]; }; then
+    ng "回滾途中失敗（$name）：重跑部署沒有被擋下：rc $RC：$(tail -1 "$CASE/out")"; return
+  fi
+  rb
+  if [ "$RC" -eq 0 ] && running_are a && no_marker && { [ "$name" != "最終檢查失敗（python-worker 重啟）" ] || called "--force-recreate"; }; then
+    ok "回滾途中失敗（$name）→ 標記 rollback r1 保留、重跑部署被擋、清單⛔ 沒有變；再跑 --rollback 完成"
+  else
+    ng "回滾途中失敗（$name）：再跑 --rollback：rc $RC：$(tail -1 "$CASE/out")"
+  fi
+}
+rb_midfail "改第二個 latest 失敗" FAKE_TAG_FAIL_AT=2
+rb_midfail "up 失敗" FAKE_UP_RC=1
+rb_midfail "最終檢查失敗（python-worker 重啟）" FAKE_PYW_RESTARTS=1
+rb_midfail "up 之後容器沒有換" FAKE_UP_NOOP=1
+rb_midfail "readiness 卡住" FAKE_HEALTH_DELAY=$DB_DELAY
+
+# 標記讀不懂、種類或階段未知、RUN_ID 跟清單不符（review v1.2 P2-3）→ --rollback 保留原標記、⛔ 沒有 tag、⛔ 沒有 up
+bad_marker() {   # bad_marker 名稱 內容（\n 會換成換行）
+  deployed_case rbbadmk || return
+  printf '%b' "$2" > "$CASE/scripts/.deploy-incomplete"
+  local raw; raw="$(od -An -tx1 "$CASE/scripts/.deploy-incomplete")"
+  before_snap="$(snap)"
+  rb
+  if [ "$RC" -ne 0 ] && ! called "^docker tag" && ! called "^compose up" && [ "$(od -An -tx1 "$CASE/scripts/.deploy-incomplete")" = "$raw" ] && [ "$(snap)" = "$before_snap" ]; then
+    ok "標記（$1）→ --rollback 停下、原標記逐字⛔ 沒有變、⛔ 沒有 tag／up"
+  else
+    ng "標記（$1）：--rollback：rc $RC：$(tail -1 "$CASE/out")"
+  fi
+  redeploy DEPLOY_RUN_ID=r2
+  if [ "$RC" -ne 0 ] && ! called "^docker tag" && ! called "pull --ff-only"; then ok "標記（$1）→ 一般部署停下"; else ng "標記（$1）：一般部署沒有停下：rc $RC"; fi
+}
+bad_marker "讀不懂" 'garbage\n'
+bad_marker "未知的階段" 'deploy unknown r1\n'
+bad_marker "未知的種類" 'restore r1\n'
+bad_marker "多一行" 'deploy stopped r1\nextra\n'
+bad_marker "沒有換行" 'deploy stopped r1'
+bad_marker "RUN_ID 跟清單不符" 'deploy stopped other\n'
+bad_marker "rollback 的 RUN_ID 跟清單不符" 'rollback other\n'
+for c in "garbage" "deploy unknown r1" "restore r1"; do
+  deployed_case rbclearbad || continue
+  printf '%s\n' "$c" > "$CASE/scripts/.deploy-incomplete"
+  DEPLOY_ARGS="--clear-incomplete r1"; fresh_calls; run_deploy; DEPLOY_ARGS=
+  if [ "$RC" -ne 0 ] && marker_is "$c"; then ok "--clear-incomplete：標記「$c」讀不懂 → 拒絕、標記保留"; else ng "--clear-incomplete：標記「$c」：rc $RC"; fi
+done
+deployed_case rbmkok && {
+  printf 'deploy stopped r1\n' > "$CASE/scripts/.deploy-incomplete"
+  rb
+  if [ "$RC" -eq 0 ] && running_are a && no_marker; then ok "標記 deploy stopped r1（RUN_ID 等於清單）→ --rollback 照常進行"; else ng "標記 deploy stopped r1：rc $RC：$(tail -1 "$CASE/out")"; fi
+}
+
+# 回滾清單的驗證：不存在、格式錯、少一個服務、rb- 標籤不存在、ID 不符 → --rollback 停下、⛔ 沒有 tag／up、⛔ 沒有寫標記
+bad_manifest() {   # bad_manifest 名稱 準備的函式
+  deployed_case rbbadmf || return
+  "$2"
+  before_snap="$(snap)"
+  rb
+  if [ "$RC" -ne 0 ] && ! called "^docker tag" && ! called "^compose up" && no_marker && [ "$(snap)" = "$before_snap" ]; then
+    ok "回滾清單（$1）→ --rollback 停下、⛔ 沒有改任何東西"
+  else
+    ng "回滾清單（$1）：rc $RC：$(tail -1 "$CASE/out")"
+  fi
+}
+mf_rm() { rm "$CASE/scripts/.deploy-rollback"; }
+mf_format() { sed -i 's/^run_id /runid /' "$CASE/scripts/.deploy-rollback"; }
+mf_noworker() { sed -i '/^python-worker /d' "$CASE/scripts/.deploy-rollback"; }
+mf_order() { sed -i '2{h;d};3{G}' "$CASE/scripts/.deploy-rollback"; }
+mf_rbgone() { rm "$CASE/state/img_stock_trading-python-worker_rb-r1"; }
+mf_rbwrong() { printf '%s' "$(fid b 3)" > "$CASE/state/img_stock_trading-python-worker_rb-r1"; }
+bad_manifest "不存在" mf_rm
+bad_manifest "格式錯" mf_format
+bad_manifest "少一個服務" mf_noworker
+bad_manifest "服務順序不對" mf_order
+bad_manifest "rb- 標籤不存在" mf_rbgone
+bad_manifest "rb- 標籤的 ID 不符" mf_rbwrong
+
+# RUN_ID 重用（T-092 複審 P1）：在打任何標籤之前停下，上一組的 rb- 標籤⛔ 不會被覆寫
+deployed_case rbreuse && {
+  redeploy DEPLOY_RUN_ID=r1 FAKE_TAG_FAIL_AT=2
+  if [ "$RC" -ne 0 ] && grep_out "RUN_ID r1 已經用過" && ! called "^docker tag" && ! called "pull --ff-only" && tags_are rb-r1 a && manifest_is r1 a; then
+    ok "RUN_ID 重用（複審的重現：沿用 r1、第二個標籤失敗）→ 打標籤之前就停下，rb-r1 仍是 a"
+  else
+    ng "RUN_ID 重用：rc $RC：$(tail -1 "$CASE/out")"
+  fi
+  rb
+  if [ "$RC" -eq 0 ] && running_are a && no_marker; then ok "RUN_ID 重用：之後 --rollback 照常回到 r1 的整組"; else ng "RUN_ID 重用之後 --rollback：rc $RC：$(tail -1 "$CASE/out")"; fi
+}
+deployed_case rbreuse2 && {
+  rm "$CASE/state"/img_*_rb-r1
+  redeploy DEPLOY_RUN_ID=r1
+  if [ "$RC" -ne 0 ] && grep_out "目前的回滾清單就是它" && ! called "^docker tag"; then ok "RUN_ID 重用：rb- 標籤不在、但清單就是這個 RUN_ID → 停下"; else ng "RUN_ID 重用（清單）：rc $RC"; fi
+}
+setup_case rblsfail; run_deploy FAKE_IMAGE_LS_RC=1
+if [ "$RC" -ne 0 ] && grep_out "docker 沒有回應" && ! called "^docker tag" && [ ! -e "$CASE/scripts/.deploy-rollback" ]; then ok "查不到 rb- 標籤存不存在 → 停下、⛔ 沒有打標籤"; else ng "image ls 失敗：rc $RC"; fi
+deployed_case rbclobber && {
+  redeploy DEPLOY_RUN_ID=r2 FAKE_TAG_CLOBBER_AT=3
+  if [ "$RC" -ne 0 ] && grep_out "重新核對 rb-r2" && manifest_is r1 a && ! called "pull --ff-only"; then
+    ok "發布清單前重新核對整組 rb- 標籤：前面的被改掉 → 停下、清單仍是 r1"
+  else
+    ng "整組重新核對：rc $RC：$(tail -1 "$CASE/out")"
+  fi
+}
+
+# 空的或格式不對的 RUN_ID（T-092 複審 P1）：參數解析就停下、⛔ 沒有任何 git／docker 呼叫（以前 --confirm-migrator-stopped "" 會走成一般部署）
+argv_stop() {   # argv_stop 參數…
+  setup_case rbargv; DEPLOY_ARGV=("$@"); run_deploy; DEPLOY_ARGV=()
+  if [ "$RC" -ne 0 ] && [ ! -s "$CASE/calls" ]; then ok "參數 $(printf '[%s]' "$@") → 回傳非 0、⛔ 沒有呼叫"; else ng "參數 $(printf '[%s]' "$@")：rc $RC、呼叫 $(wc -l < "$CASE/calls") 筆"; fi
+}
+argv_stop --confirm-migrator-stopped ""
+argv_stop --confirm-migrator-stopped " "
+argv_stop --clear-incomplete ""
+argv_stop --rollback --schema-checked ""
+argv_stop --rollback ""
+argv_stop ""
+argv_stop --preflight ""
+
+# 部署鎖：鎖被拿著時 --rollback、--clear-incomplete、一般部署都停下；回滾進行中時部署也停下
+deployed_case rblock && {
+  printf 'deploy stopped r1\n' > "$CASE/scripts/.deploy-incomplete"
+  before_snap="$(snap)"
+  for a in "--rollback" "--clear-incomplete r1" ""; do
+    DEPLOY_ARGS="$a"; fresh_calls
+    ( exec 9>>"$CASE/scripts/.deploy.lock"; flock 9; run_deploy DEPLOY_RUN_ID=r2; echo "$RC" > "$CASE/lockrc" )
+    DEPLOY_ARGS=
+    if [ "$(cat "$CASE/lockrc")" != 0 ] && grep_out "正在部署或回滾同一個目標" && [ "$(snap)" = "$before_snap" ]; then
+      ok "部署鎖：鎖被拿著時「${a:-部署}」停下、⛔ 沒有改任何東西"
+    else
+      ng "部署鎖：「${a:-部署}」沒有被擋下：$(tail -1 "$CASE/out")"
+    fi
+  done
+}
+READY_T=10 deployed_case rblock2 && {
+  ( DEPLOY_ARGS=--rollback; run_deploy FAKE_HEALTH_AFTER=5 ) &
+  lock_pid=$!
+  for _ in $(seq 1 100); do grep -q "^compose up" "$CASE/calls" 2>/dev/null && break; /bin/sleep 0.1; done
+  /usr/bin/timeout -k 2 30 env -i PATH="$FAKEBIN:/usr/bin:/bin" HOME="$WORK" CALL_LOG="$CASE/calls2" WORK_STATE="$CASE/state" \
+    FAKE_JWT_MARKER="$FAKE_JWT_MARKER" DEPLOY_MEMINFO_FILE="$CASE/meminfo" DEPLOY_RUN_ID=r3 \
+    bash "$CASE/scripts/deploy.sh" < "$WORK/stdin" > "$CASE/out2" 2>&1
+  rc2=$?
+  wait "$lock_pid"
+  if [ "$rc2" -ne 0 ] && grep -q "正在部署或回滾同一個目標" "$CASE/out2" && ! grep -q "^docker tag\|pull" "$CASE/calls2" && grep -q "回滾完成" "$CASE/out"; then
+    ok "部署鎖：回滾進行中時部署停在打標籤之前；回滾照常完成"
+  else
+    ng "部署鎖：回滾進行中的部署：rc2 $rc2：$(tail -1 "$CASE/out2")"
+  fi
+}
+
+# --clear-incomplete：RUN_ID 對不上就拒絕；對上就解除、⛔ 沒有任何 docker 的寫入呼叫
+setup_case rbclear; run_deploy FAKE_UP_RC=1
+if [ "$RC" -ne 0 ] && marker_is "deploy starting t087test" && grep_out "./deploy.sh --rollback"; then ok "up 失敗 → 標記 deploy starting、訊息有 --rollback"; else ng "up 失敗的標記：rc $RC"; fi
+DEPLOY_ARGS="--clear-incomplete wrong"; fresh_calls; run_deploy; DEPLOY_ARGS=
+if [ "$RC" -ne 0 ] && marker_is "deploy starting t087test"; then ok "--clear-incomplete：RUN_ID 對不上 → 拒絕、標記保留"; else ng "--clear-incomplete RUN_ID 不符：rc $RC"; fi
+DEPLOY_ARGS="--clear-incomplete t087test"; fresh_calls; run_deploy; DEPLOY_ARGS=
+if [ "$RC" -eq 0 ] && no_marker && ! called "^docker tag" && ! called "^compose \(up\|down\|run\|build\)" && grep_out "三個服務目前的狀態"; then
+  ok "--clear-incomplete：RUN_ID 對上 → 印出唯讀狀態、解除標記、⛔ 沒有寫入呼叫"
+else
+  ng "--clear-incomplete：rc $RC：$(tail -1 "$CASE/out")"
+fi
+DEPLOY_ARGS="--clear-incomplete t087test"; fresh_calls; run_deploy; DEPLOY_ARGS=
+if [ "$RC" -ne 0 ] && grep_out "沒有未完成標記"; then ok "--clear-incomplete：沒有標記 → 回傳非 0"; else ng "--clear-incomplete 沒有標記：rc $RC"; fi
+
+# migration 套到一半（第七節；review v1.1 P1-2、v1.2 P1-1）：migrating 時 --rollback、--clear-incomplete 都拒絕；
+# 只有 --rollback --schema-checked RUN_ID（鎖內再做一次停止確認）能離開
+setup_case rbmig; run_deploy "$PEND" "$AFTER" FAKE_MUP_RC=3
+if [ "$RC" -ne 0 ] && marker_is "deploy migrating t087test" && grep_out "--confirm-migrator-stopped t087test" && grep_out "--rollback --schema-checked t087test" \
+   && [ "$(grep -n -m1 -oF -- '--confirm-migrator-stopped' "$CASE/out" | cut -d: -f1)" = "$(grep -n -m1 -oF -- '-migrate=status' "$CASE/out" | cut -d: -f1)" ]; then
+  ok "migrating：套用失敗 → 標記 deploy migrating、訊息照順序（先停 migrator、再查 schema、最後 --schema-checked）"
+else
+  ng "migrating：套用失敗：rc $RC：$(tail -1 "$CASE/out")"
+fi
+before_snap="$(snap)"
+mig_refuse() {   # mig_refuse 名稱 參數
+  DEPLOY_ARGS="$2"; fresh_calls; run_deploy "${@:3}"; DEPLOY_ARGS=
+  if [ "$RC" -ne 0 ] && ! called "^docker tag" && ! called "^compose up" && marker_is "deploy migrating t087test" && [ "$(snap)" = "$before_snap" ]; then
+    ok "migrating：$1 → 拒絕、標記⛔ 沒有變、⛔ 沒有 tag／up"
+  else
+    ng "migrating：$1：rc $RC：$(tail -1 "$CASE/out")"
+  fi
+}
+mig_refuse "一般 --rollback" "--rollback"
+mig_refuse "--clear-incomplete" "--clear-incomplete t087test"
+mig_refuse "先 clear 再一般 --rollback（clear 被拒，rollback 仍停下）" "--rollback"
+mig_refuse "--schema-checked 的 RUN_ID 不符" "--rollback --schema-checked other"
+mig_refuse "--schema-checked 但停止確認不通過（docker 沒有回應）" "--rollback --schema-checked t087test" FAKE_PS_MIGRATOR_RC=1
+mig_refuse "一般部署" ""
+printf 'running' > "$CASE/state/migrator_state"
+DEPLOY_ARGS="--confirm-migrator-stopped t087test"; fresh_calls; run_deploy; DEPLOY_ARGS=
+if [ "$RC" -eq 0 ] && called "^docker stop" && marker_is "deploy migrating t087test"; then
+  ok "migrating：--confirm-migrator-stopped 停掉還在跑的 migrator，標記⛔ 沒有變"
+else
+  ng "migrating：--confirm-migrator-stopped：rc $RC：$(tail -1 "$CASE/out")"
+fi
+DEPLOY_ARGS="--rollback --schema-checked t087test"; fresh_calls; run_deploy; DEPLOY_ARGS=
+if [ "$RC" -eq 0 ] && before "pg_stat_activity" "^docker tag" && grep_out "停止確認通過" && running_are a && no_marker; then
+  ok "migrating：--rollback --schema-checked → 鎖內再做一次停止確認，之後換回 a、解除標記"
+else
+  ng "migrating：--schema-checked：rc $RC：$(tail -1 "$CASE/out")"
+fi
+DEPLOY_ARGS="--rollback --schema-checked t087test"; fresh_calls; run_deploy; DEPLOY_ARGS=
+if [ "$RC" -eq 0 ] && grep_out "停止確認通過" && ! called "goose_db_version"; then
+  ok "--schema-checked：沒有標記、RUN_ID 等於清單 → 鎖內停止確認後照常回滾（⛔ 不核對 DB）"
+else
+  ng "--schema-checked 沒有標記：rc $RC：$(tail -1 "$CASE/out")"
+fi
+DEPLOY_ARGS="--rollback --schema-checked other"; fresh_calls; run_deploy; DEPLOY_ARGS=
+if [ "$RC" -ne 0 ] && ! called "^docker tag" && grep_out "跟回滾清單的 run_id t087test 不同"; then ok "--schema-checked 的 RUN_ID 跟清單不同 → 拒絕"; else ng "--schema-checked RUN_ID 不同：rc $RC"; fi
+# 結束碼 5（⛔ 沒有套用，但 DB 已經跟基準不同）與 down 之後實例變了：保留復原門檻（T-092 複審 P2）
+gate_kept() {   # gate_kept 名稱 FAKE_…
+  local name="$1"; shift
+  setup_case rbmiggate; run_deploy "$PEND" "$AFTER" "$@"
+  if ! { [ "$RC" -ne 0 ] && marker_is "deploy migrating t087test" && grep_out "--confirm-migrator-stopped t087test" && grep_out "--rollback --schema-checked t087test"; }; then
+    ng "$name：rc $RC：$(tail -1 "$CASE/out")"; return
+  fi
+  rb
+  if ! { [ "$RC" -ne 0 ] && ! called "^docker tag" && ! called "^compose up" && marker_is "deploy migrating t087test"; }; then ng "$name：一般 --rollback 沒有被擋下：rc $RC"; return; fi
+  DEPLOY_ARGS="--rollback --schema-checked t087test"; fresh_calls; run_deploy; DEPLOY_ARGS=
+  if [ "$RC" -eq 0 ] && running_are a && no_marker; then
+    ok "$name → 標記 deploy migrating、一般 --rollback 被擋，核對之後 --schema-checked 才換回 a"
+  else
+    ng "$name：--schema-checked：rc $RC：$(tail -1 "$CASE/out")"
+  fi
+}
+gate_kept "migration 結束碼 5（⛔ 沒有套用、DB 跟基準不同）" FAKE_MUP_RC=5
+gate_kept "down 之後 DB 的實例變了" "FAKE_INST3=7712040185090818081|trading|16384|20261125120000000000"
+# 標記每一次改寫失敗、或在確認 DB 實例之前被中斷（實作複審第二輪）：一般 --rollback 只能在「確定⛔ 沒有碰 schema」時放行
+mv_fail() {   # mv_fail 名稱 第幾次 預期的標記（none＝沒有標記、也還沒 down） 一般回滾（allow／block） 部署的參數…
+  local name="$1" at="$2" want="$3" rbwant="$4" okm=0; shift 4
+  setup_case rbmvfail; run_deploy "$@" FAKE_MV_FAIL_AT="$at"
+  if [ "$want" = none ]; then no_marker && ! called "^compose down" && okm=1; else marker_is "$want" && okm=1; fi
+  if ! { [ "$RC" -ne 0 ] && [ "$okm" = 1 ] && ! called "^compose up"; }; then
+    ng "標記寫入失敗（$name）：rc $RC、標記 $(cat "$CASE/scripts/.deploy-incomplete" 2>/dev/null || echo 無)：$(tail -1 "$CASE/out")"; return
+  fi
+  rb
+  case "$rbwant" in
+    allow) if [ "$RC" -eq 0 ] && running_are a && no_marker; then ok "標記寫入失敗（$name）→ 標記 $want，一般 --rollback 放行並回到 a"; else ng "標記寫入失敗（$name）：--rollback 應放行：rc $RC：$(tail -1 "$CASE/out")"; fi ;;
+    block) if [ "$RC" -ne 0 ] && ! called "^docker tag" && ! called "^compose up" && marker_is "$want"; then ok "標記寫入失敗（$name）→ 標記停在 $want，一般 --rollback 被擋"; else ng "標記寫入失敗（$name）：--rollback 應被擋：rc $RC"; fi ;;
+  esac
+}
+mv_fail "有 migration：down 之前寫 migrating" 1 none allow "$PEND" "$AFTER"
+mv_fail "有 migration：實例相同、改成 stopped" 2 "deploy migrating t087test" block "$PEND" "$AFTER"
+mv_fail "有 migration：正式套用前改成 migrating" 3 "deploy stopped t087test" allow "$PEND" "$AFTER"
+mv_fail "有 migration：套用完成、改成 starting" 4 "deploy migrating t087test" block "$PEND" "$AFTER"
+mv_fail "沒有 migration：down 之前寫 stopped" 1 none allow
+mv_fail "沒有 migration：up 之前改成 starting" 2 "deploy stopped t087test" allow
+# 複審的重現：實例變了，同時改寫標記失敗 → 以前 || true 吞掉、標記還是 stopped、一般 --rollback 會 up；
+# 現在 down 之前就是 migrating，這條路徑⛔ 不再寫標記
+setup_case rbinstmv; run_deploy "$PEND" "$AFTER" "FAKE_INST3=7712040185090818081|trading|16384|20261125120000000000" FAKE_MV_FAIL_AT=2
+if [ "$RC" -ne 0 ] && marker_is "deploy migrating t087test" && ! called " -Fc"; then
+  rb
+  if [ "$RC" -ne 0 ] && ! called "^compose up" && marker_is "deploy migrating t087test"; then
+    ok "實例變了＋改寫標記失敗 → 標記仍是 migrating、一般 --rollback 被擋（⛔ 沒有 up）"
+  else
+    ng "實例變了＋改寫失敗：--rollback：rc $RC"
+  fi
+else
+  ng "實例變了＋改寫失敗：rc $RC、標記 $(cat "$CASE/scripts/.deploy-incomplete" 2>/dev/null)"
+fi
+# down 之後、確認實例之前被中斷 → 標記是 migrating
+setup_case rbinstkill; run_deploy "$PEND" "$AFTER" FAKE_INST_KILL_AT=3
+if [ "$RC" -ge 128 ] && called "^compose down" && ! grep_out "實例識別變了" && marker_is "deploy migrating t087test"; then
+  rb
+  if [ "$RC" -ne 0 ] && ! called "^compose up"; then ok "down 之後、確認實例之前中斷 → 標記 migrating、一般 --rollback 被擋"; else ng "確認實例之前中斷：--rollback：rc $RC"; fi
+else
+  ng "確認實例之前中斷：rc $RC、標記 $(cat "$CASE/scripts/.deploy-incomplete" 2>/dev/null || echo 無)"
+fi
+# 一般回滾的 DB 核對（實作複審第三輪）：改標籤之前，目前 DB 的實例識別與版本指紋要等於回滾清單記的（套用成功過就是套用後的）
+# 複審的重現：有 migration、down 之後實例相同但備份失敗（標記 stopped），之後版本紀錄變了 → 一般 --rollback ⛔ 不能 up
+setup_case rbdbfp; run_deploy "$PEND" "$AFTER" FAKE_BACKUP_RC=1
+if [ "$RC" -ne 0 ] && marker_is "deploy stopped t087test" && manifest_is t087test a; then
+  before_snap="$(snap)"
+  rb "" FAKE_APPLIED_NOW=1,2,80,99
+  if [ "$RC" -ne 0 ] && ! called "^docker tag" && ! called "^compose up" && marker_is "deploy stopped t087test" && [ "$(snap)" = "$before_snap" ] \
+     && grep_out "migration 版本指紋" && grep_out "--rollback --schema-checked t087test"; then
+    ok "DB 核對：備份失敗後版本紀錄變了 → 一般 --rollback 停下、⛔ 沒有 tag／up、標記⛔ 沒有變"
+  else
+    ng "DB 核對：版本紀錄變了：rc $RC：$(tail -1 "$CASE/out")"
+  fi
+  rb "" FAKE_APPLIED_RC=1
+  if [ "$RC" -ne 0 ] && ! called "^docker tag" && ! called "^compose up" && grep_out "查不到目前 DB 的 migration 版本指紋"; then ok "DB 核對：查不到版本指紋 → 一般 --rollback 停下"; else ng "DB 核對：查不到指紋：rc $RC"; fi
+  rb "" "FAKE_INST=7712040185090818081|trading|16384|20261125120000000000"
+  if [ "$RC" -ne 0 ] && ! called "^docker tag" && grep_out "實例識別"; then ok "DB 核對：實例識別不同 → 一般 --rollback 停下"; else ng "DB 核對：實例不同：rc $RC"; fi
+  DEPLOY_ARGS="--rollback --schema-checked t087test"; fresh_calls; run_deploy FAKE_APPLIED_NOW=1,2,80,99; DEPLOY_ARGS=
+  if [ "$RC" -eq 0 ] && running_are a && no_marker; then ok "DB 核對：人工核對後 --rollback --schema-checked → 換回 a"; else ng "DB 核對：--schema-checked：rc $RC：$(tail -1 "$CASE/out")"; fi
+else
+  ng "DB 核對（前置）：備份失敗：rc $RC、標記 $(cat "$CASE/scripts/.deploy-incomplete" 2>/dev/null)"
+fi
+setup_case rbdbok; run_deploy "$PEND" "$AFTER" FAKE_BACKUP_RC=1
+rb
+if [ "$RC" -eq 0 ] && running_are a && no_marker && called "goose_db_version" && grep_out "DB 核對：腳本與 compose 的 backend 看到的 DB，實例識別與 migration 版本指紋都跟回滾清單記的相同"; then
+  ok "DB 核對：備份失敗、DB ⛔ 沒有變 → 一般 --rollback 核對通過、換回 a"
+else
+  ng "DB 核對：DB 沒變：rc $RC：$(tail -1 "$CASE/out")"
+fi
+# 套用成功的部署：之後一般回滾核對的是套用後的指紋；之後版本紀錄又變了就擋下
+setup_case rbdbafter; run_deploy "$PEND" "$AFTER" FAKE_PY_HEALTH=fail_new
+if [ "$RC" -ne 0 ] && marker_is "deploy starting t087test" && [ "$(cat "$CASE/scripts/.deploy-db-after" 2>/dev/null)" = "t087test $FPB" ] && manifest_is t087test a; then
+  rb "" FAKE_PY_HEALTH=fail_new FAKE_APPLIED_NOW=1,2,80
+  if [ "$RC" -ne 0 ] && ! called "^docker tag" && grep_out "migration 版本指紋"; then ok "DB 核對：套用成功之後版本紀錄被退回 → 一般 --rollback 停下"; else ng "DB 核對：套用後被退回：rc $RC"; fi
+  rb "" FAKE_PY_HEALTH=fail_new
+  if [ "$RC" -eq 0 ] && running_are a && no_marker; then ok "DB 核對：套用成功、新服務起不來 → 核對套用後的指紋通過、一般 --rollback 換回 a"; else ng "DB 核對：套用後回滾：rc $RC：$(tail -1 "$CASE/out")"; fi
+else
+  ng "DB 核對（前置）：套用成功的部署：rc $RC、標記 $(cat "$CASE/scripts/.deploy-incomplete" 2>/dev/null)、after $(cat "$CASE/scripts/.deploy-db-after" 2>/dev/null)"
+fi
+# 部署本身的 DB 核對：腳本算的指紋跟 migrator 的不同、或 DB 在部署期間變了 → down 之前停下
+setup_case rbdbalgo; run_deploy "FAKE_MS1_OUT=migrate: pending -\nmigrate: fingerprint $FPB\nmigrate: instance $INST\n"
+if [ "$RC" -ne 0 ] && ! called "^compose down" && grep_out "APPLIED_SQL 跟 backend 的規則分岔"; then ok "部署：腳本算的指紋跟 migrator 的不同 → down 之前停下"; else ng "部署：指紋算法不同：rc $RC：$(tail -1 "$CASE/out")"; fi
+setup_case rbdbdrift; run_deploy FAKE_APPLIED1=1,2,79
+if [ "$RC" -ne 0 ] && ! called "^compose down" && grep_out "DB 在部署期間變了"; then ok "部署：DB 在留回滾目標之後變了 → down 之前停下"; else ng "部署：DB 期間變了：rc $RC：$(tail -1 "$CASE/out")"; fi
+setup_case rbdbq; run_deploy FAKE_APPLIED_RC=1
+if [ "$RC" -ne 0 ] && ! called "pull --ff-only" && [ ! -e "$CASE/scripts/.deploy-rollback" ] && grep_out "查不到 migration 版本指紋"; then ok "部署：留回滾目標時查不到版本指紋 → 停在 pull 之前、⛔ 沒有寫清單"; else ng "部署：查不到指紋：rc $RC：$(tail -1 "$CASE/out")"; fi
+
+# 實作複審第四輪：compose 的 backend（compose 的 DSN）連到的 DB 也要核對
+OTHER_INST='7712040185090818081|trading_other|16999|20261125093441474452'
+# 6b：套用之後 migrator 回報的實例不同（版本指紋相同）→ ⛔ 不記套用後的指紋、⛔ 不 up、標記停在 migrating
+setup_case rb6bmig; run_deploy "$PEND" "FAKE_MS2_OUT=migrate: pending -\nmigrate: fingerprint $FPB\nmigrate: instance $OTHER_INST\n"
+if [ "$RC" -ne 0 ] && marker_is "deploy migrating t087test" && [ ! -e "$CASE/scripts/.deploy-db-after" ] && ! called "^compose up" \
+   && grep_out "套用之後 DB 的實例識別跟停機前的基準不同" && grep_out "--confirm-migrator-stopped t087test"; then
+  ok "6b：套用之後 migrator 連到另一個 DB（指紋相同）→ ⛔ 不記指紋、⛔ 沒有 up、標記停在 migrating"
+else
+  ng "6b：migrator 的實例不同：rc $RC、標記 $(cat "$CASE/scripts/.deploy-incomplete" 2>/dev/null)：$(tail -1 "$CASE/out")"
+fi
+# 6b：套用之後腳本查到的實例不同（第 4 次查實例：留回滾目標、5b、down 之後、6b）
+setup_case rb6bscr; run_deploy "$PEND" "$AFTER" "FAKE_INST4=$OTHER_INST"
+if [ "$RC" -ne 0 ] && marker_is "deploy migrating t087test" && [ ! -e "$CASE/scripts/.deploy-db-after" ] && ! called "^compose up" \
+   && grep_out "套用之後 DB 的實例識別跟停機前的基準不同"; then
+  ok "6b：套用之後腳本看到的實例不同 → ⛔ 不記指紋、⛔ 沒有 up、標記停在 migrating"
+else
+  ng "6b：腳本的實例不同：rc $RC、標記 $(cat "$CASE/scripts/.deploy-incomplete" 2>/dev/null)：$(tail -1 "$CASE/out")"
+fi
+# 一般回滾：compose 的 DSN 指到別的 DB（DB_CONTAINER 那邊仍符合清單）→ 改標籤之前停下
+deployed_case rbcmp && {
+  before_snap="$(snap)"
+  rb "" "FAKE_MIG_INST=$OTHER_INST"
+  if [ "$RC" -ne 0 ] && ! called "^docker tag" && ! called "^compose up" && [ "$(snap)" = "$before_snap" ] \
+     && grep_out "compose 的 backend 連到的 DB 實例識別" && grep_out "--rollback --schema-checked r1"; then
+    ok "一般 --rollback：compose 的 DSN 指到別的 DB → 停下、⛔ 沒有 tag／up、狀態⛔ 沒有變"
+  else
+    ng "一般 --rollback：compose 的 DSN 不同：rc $RC：$(tail -1 "$CASE/out")"
+  fi
+  rb "" FAKE_MIG_APPLIED=1,2,80,99
+  if [ "$RC" -ne 0 ] && ! called "^docker tag" && grep_out "compose 的 backend 連到的 DB 的 migration 版本指紋"; then ok "一般 --rollback：compose 那邊的版本指紋不同 → 停下"; else ng "一般 --rollback：compose 那邊指紋不同：rc $RC"; fi
+  rb "" FAKE_NO_MIGRATE_FLAG=1
+  if [ "$RC" -ne 0 ] && ! called "^docker tag" && ! called "backend ./trading-backend -migrate=status" && grep_out "無法確認 compose 的 backend"; then
+    ok "一般 --rollback：查 DB 用的 image 不認得 -migrate → ⛔ 不執行它、停下（走 --schema-checked）"
+  else
+    ng "一般 --rollback：不認得 -migrate：rc $RC"
+  fi
+  rb "" FAKE_MS1_RC=1
+  if [ "$RC" -ne 0 ] && ! called "^docker tag" && grep_out "無法確認 compose 的 backend"; then ok "一般 --rollback：-migrate=status 失敗 → 停下"; else ng "一般 --rollback：status 失敗：rc $RC"; fi
+  DEPLOY_ARGS="--rollback --schema-checked r1"; fresh_calls; run_deploy "FAKE_MIG_INST=$OTHER_INST"; DEPLOY_ARGS=
+  if [ "$RC" -eq 0 ] && running_are a && no_marker && ! called "backend ./trading-backend -migrate=status"; then
+    ok "人工核對後 --rollback --schema-checked → ⛔ 不做 DB 核對、換回 a"
+  else
+    ng "--schema-checked（compose 的 DSN 不同）：rc $RC：$(tail -1 "$CASE/out")"
+  fi
+}
+# 一般回滾：兩邊都符合 → compose 那邊的核對在改標籤之前
+deployed_case rbcmpok && {
+  rb
+  if [ "$RC" -eq 0 ] && running_are a && before "backend ./trading-backend -migrate=status" "^docker tag" \
+     && grep_out "腳本與 compose 的 backend 看到的 DB"; then
+    ok "一般 --rollback：兩邊都符合 → compose 那邊在改標籤之前核對、換回 a"
+  else
+    ng "一般 --rollback 兩邊都符合：rc $RC：$(tail -1 "$CASE/out")"
+  fi
+}
+
+# 實作複審第五輪：查 compose 連到的 DB 用固定的 image（部署時通過 5a 的 backend，標籤 dbcheck-<run_id>），⛔ 不用 latest
+deployed_case rbdbq1 && {
+  if [ "$(cat "$CASE/scripts/.deploy-dbcheck" 2>/dev/null)" = "r1 $(fid b 1)" ] && [ "$(img_of stock_trading-backend:dbcheck-r1)" = "$(fid b 1)" ]; then
+    ok "部署：記下通過 5a 的 backend image（.deploy-dbcheck、標籤 dbcheck-r1）"
+  else
+    ng "部署：dbcheck 的紀錄或標籤不對：$(cat "$CASE/scripts/.deploy-dbcheck" 2>/dev/null)"
+  fi
+  # 複審的重現：第一次回滾 up 失敗（latest 已經改回不認得 -migrate 的舊 image a）→ 第二次一般回滾要能重試
+  rb "" FAKE_UP_RC=1
+  if [ "$RC" -ne 0 ] && marker_is "rollback r1" && tags_are latest a; then
+    rb "" FAKE_NOMIG_IMG=a
+    if [ "$RC" -eq 0 ] && running_are a && no_marker && called "compose-override image=stock_trading-backend:dbcheck-r1 pull_policy=never" \
+       && ! ls "$CASE/scripts"/.deploy-dbcheck-*.yml >/dev/null 2>&1; then
+      ok "回滾 up 失敗、latest 已是不認得 -migrate 的舊 image → 重跑一般 --rollback 用 dbcheck-r1 查 DB、通過（override 檔已刪）"
+    else
+      ng "回滾重試：rc $RC：$(tail -1 "$CASE/out")"
+    fi
+  else
+    ng "（前置）回滾 up 失敗：rc $RC、標記 $(cat "$CASE/scripts/.deploy-incomplete" 2>/dev/null)"
+  fi
+}
+# dbcheck 標籤被改掉 → 無法確認、停下（⛔ 不改用 latest）
+deployed_case rbdbq2 && {
+  st_key="$CASE/state/img_stock_trading-backend_dbcheck-r1"
+  printf '%s' "$(fid c 1)" > "$st_key"
+  rb
+  if [ "$RC" -ne 0 ] && ! called "^docker tag" && ! called "backend ./trading-backend -migrate=status" && grep_out "查 DB 用的 backend image stock_trading-backend:dbcheck-r1"; then
+    ok "一般 --rollback：dbcheck 標籤的 ID 跟紀錄不同 → 停下、⛔ 沒有查、⛔ 沒有 tag"
+  else
+    ng "一般 --rollback：dbcheck 標籤被改：rc $RC：$(tail -1 "$CASE/out")"
+  fi
+  rm -f "$st_key"
+  rb
+  if [ "$RC" -ne 0 ] && ! called "^docker tag" && grep_out "查 DB 用的 backend image"; then ok "一般 --rollback：dbcheck 標籤不見了 → 停下"; else ng "一般 --rollback：dbcheck 標籤不見：rc $RC"; fi
+}
+# 沒有這次 run_id 的 dbcheck 紀錄（部署在 5a 之前就停了）→ 改用清單的 backend（rb-<run_id>，也是固定的 ID）
+deployed_case rbdbq3 && {
+  rm -f "$CASE/scripts/.deploy-dbcheck"
+  rb "" FAKE_NOMIG_IMG=a
+  if [ "$RC" -ne 0 ] && ! called "^docker tag" && called "compose-override image=stock_trading-backend:rb-r1" && grep_out "無法確認 compose 的 backend"; then
+    ok "沒有 dbcheck 紀錄、清單的 backend 不認得 -migrate → 停下"
+  else
+    ng "沒有 dbcheck 紀錄（舊 image）：rc $RC：$(tail -1 "$CASE/out")"
+  fi
+  rb
+  if [ "$RC" -eq 0 ] && running_are a && called "compose-override image=stock_trading-backend:rb-r1"; then ok "沒有 dbcheck 紀錄、清單的 backend 認得 -migrate → 用 rb-r1 查、通過"; else ng "沒有 dbcheck 紀錄：rc $RC：$(tail -1 "$CASE/out")"; fi
+}
+# 部署：打 dbcheck 標籤失敗（第 7 次 tag：rb- 三個、previous 三個之後）→ down 之前停下
+setup_case rbdbq4; run_deploy FAKE_TAG_FAIL_AT=7
+if [ "$RC" -ne 0 ] && ! called "^compose down" && grep_out "dbcheck-t087test" && [ ! -e "$CASE/scripts/.deploy-dbcheck" ]; then
+  ok "部署：打 dbcheck 標籤失敗 → down 之前停下"
+else
+  ng "部署：dbcheck 標籤失敗：rc $RC：$(tail -1 "$CASE/out")"
+fi
+
+setup_case rbmigok; run_deploy "$PEND" "$AFTER"
+if [ "$RC" -eq 0 ] && no_marker && running_are b; then ok "migration 成功的部署 → 最終檢查通過、⛔ 沒有標記"; else ng "migration 成功的部署：rc $RC：$(tail -1 "$CASE/out")"; fi
+
+# --preflight 的唯讀檢查：⛔ 不打標籤、⛔ 不寫檔、⛔ 不拿鎖
+DEPLOY_ARGS=--preflight
+setup_case rbpre; run_deploy
+if [ "$RC" -eq 0 ] && grep_out "回滾目標：部署時會把正在跑的 image" && grep_out "還沒有回滾清單" && ! called "^docker tag" \
+   && [ ! -e "$CASE/scripts/.deploy-rollback" ] && no_marker && [ ! -e "$CASE/scripts/.deploy.lock" ]; then
+  ok "--preflight：印出將會標的 ID、提示還沒有清單；⛔ 沒有 tag、⛔ 沒有寫檔、⛔ 沒有拿鎖"
+else
+  ng "--preflight 的回滾檢查：rc $RC：$(tail -1 "$CASE/out")"
+fi
+setup_case rbpre2; printf 'deploy starting r1\n' > "$CASE/scripts/.deploy-incomplete"; run_deploy
+if [ "$RC" -ne 0 ] && grep_out "沒有完成" && marker_is "deploy starting r1"; then ok "--preflight：有未完成標記 → 失敗"; else ng "--preflight 有標記：rc $RC"; fi
+setup_case rbpre3; run_deploy FAKE_GATE_BE=fail
+if [ "$RC" -ne 0 ] && grep_out "backend 的 /health 沒有正常回應"; then ok "--preflight：backend 不健康 → 失敗"; else ng "--preflight backend 不健康：rc $RC"; fi
+DEPLOY_ARGS=
+deployed_case rbpre4 && {
+  DEPLOY_ARGS=--preflight; fresh_calls; run_deploy; DEPLOY_ARGS=
+  if [ "$RC" -eq 0 ] && grep_out "目前的回滾清單：run_id r1" && ! grep_out "不一致"; then ok "--preflight：部署過之後印出目前的回滾清單"; else ng "--preflight 部署之後：rc $RC"; fi
+  # 實作複審第五輪：preflight ⛔ 不核對 compose 那邊，⛔ 不能說一般 --rollback 可以用
+  DEPLOY_ARGS=--preflight; fresh_calls; run_deploy "FAKE_MIG_INST=7712040185090818081|trading_other|16999|20261125093441474452"; DEPLOY_ARGS=
+  if [ "$RC" -eq 0 ] && grep_out "compose 的 backend 實際連到的 DB 還沒核對" && ! grep_out "可以用" && ! called "^compose run"; then
+    ok "--preflight：只說 DB_CONTAINER 那邊核對通過、註明 compose 那邊還沒核對（⛔ 沒有 compose run）"
+  else
+    ng "--preflight 的 DB 訊息：rc $RC"
+  fi
+}
+
+# 參數
+for a in "--rollback extra" "--rollback --schema-checked" "--rollback --schema-checked a;b" "--clear-incomplete" "--clear-incomplete a;b"; do
+  DEPLOY_ARGS="$a"; setup_case rbarg; run_deploy; DEPLOY_ARGS=
+  if [ "$RC" -ne 0 ] && [ ! -s "$CASE/calls" ]; then ok "參數「$a」→ 回傳非 0、⛔ 沒有呼叫"; else ng "參數「$a」：rc $RC"; fi
+done
+
+# 在終端機執行 --rollback（compose 會讀 stdin）→ ⛔ 不能卡到逾時
+if command -v script >/dev/null 2>&1; then
+  deployed_case rbtty && {
+    DEPLOY_ARGS=--rollback; fresh_calls; run_deploy_tty FAKE_READ_STDIN=1; DEPLOY_ARGS=
+    if [ "$RC" -eq 0 ] && [ "$ELAPSED" -le 3 ] && grep_out "回滾完成" && running_are a; then ok "在終端機執行 --rollback → 通過，${ELAPSED} 秒"; else ng "在終端機執行 --rollback：rc $RC、${ELAPSED} 秒"; fi
+  }
+fi
 
 # 假 docker 本身要擋得住「run 只帶旗標」：把範本的執行檔拿掉，確認會失敗
 setup_case noexe; sed -i 's#backend ./trading-backend -check-config#backend -check-config#' "$CASE/scripts/deploy.sh"; run_deploy
@@ -475,12 +1826,20 @@ if re.search(r"^\s*export\s", deploy, re.M):
 if "up --build" in deploy:
     errs.append("deploy.sh 還有 up --build")
 
+# T-087：deploy.sh 的 INSTANCE_SQL 要跟 backend 的 database.InstanceSQL 逐字相同（兩邊的輸出直接比對）
+conn = open(os.path.join(repo, "backend/internal/database/migrator_conn.go"), encoding="utf-8").read()
+gm = re.search(r"const InstanceSQL = ((?:`[^`]*`\s*\+?\s*)+)", conn)
+go_sql = "".join(re.findall(r"`([^`]*)`", gm.group(1))) if gm else None
+sm = re.search(r'^INSTANCE_SQL="([^"]*)"$', deploy, re.M)
+if not go_sql or not sm or sm.group(1) != go_sql:
+    errs.append("deploy.sh 的 INSTANCE_SQL 跟 database.InstanceSQL 不一致")
+
 if errs:
     for e in errs:
         print("  FAIL " + e)
     sys.exit(1)
 print(f"  ok   範本 contract：environment {len(env_keys)} 個鍵、.env.example {len(ex)} 個鍵，不重複、不漏鍵；"
-      "沒有 REDIS_PASSWORD、${…:?}、export；deploy.sh 的公開範例 JWT 跟 contract.go 一致")
+      "沒有 REDIS_PASSWORD、${…:?}、export；deploy.sh 的公開範例 JWT 跟 contract.go 一致、INSTANCE_SQL 跟 database.InstanceSQL 一致")
 EOF
 
 echo "== 三、dc.sh"
@@ -505,7 +1864,7 @@ run_dc -f other.yml ps
 if [ "$RC" -eq 2 ] && [ ! -s "$D/calls" ]; then ok "dc.sh 的 compose 全域選項 → 擋下"; else ng "dc.sh -f：rc $RC"; fi
 
 echo "== 四、靜態檢查"
-for f in deploy.sh dc.sh scripts/test-deploy-sh.sh; do
+for f in deploy.sh dc.sh scripts/test-deploy-sh.sh scripts/drill-deploy-rollback.sh; do
   if bash -n "$REPO/$f"; then ok "bash -n $f"; else ng "bash -n $f"; fi
 done
 # 主機沒裝 shellcheck 時可以用 container 跑（2026-11-16：deploy.sh、dc.sh 0 則）：

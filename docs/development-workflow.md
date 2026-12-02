@@ -937,17 +937,24 @@ Redis 卻從 11-02 17:39 停用到 11-03 10:58 才在下一次重啟時恢復。
 ### 部署腳本：失敗即停、build 之後才 down（`deploy.sh` 範本）
 
 repo 的 `deploy.sh` 是範本（I-132 的 A3，2026-11-16）：複製到 scripts 目錄，填 `PROJECT_DIR`（build 用的 git checkout）、`DEPLOY_BRANCH`、
-`REDIS_ENV_FILE`。scripts 目錄要有 `compose.yml`（範本 `docker-compose.yml`）與 `.env`（範本 `.env.example`）。⛔ 不再 `export` 任何設定。
+`REDIS_ENV_FILE`，以及查回測狀態用的 `DB_CONTAINER`、`DB_USER`（T-084；`DB_NAME` 預設 `trading`）、migration 用的 `BACKUP_DIR`（權限 700）與 `TRIAL_PG_IMAGE`
+（跟 live 的 PostgreSQL 同一個主版本、主機上已經有的 image；T-087）。scripts 目錄要有 `compose.yml`（範本 `docker-compose.yml`）與 `.env`（範本 `.env.example`）。⛔ 不再 `export` 任何設定。
 同目錄的 `dc.sh` 範本是手動操作 compose 的小幫手（固定帶跟 `deploy.sh` 相同的參數、擋下 `config`、會改變狀態的子指令要加 `--yes`）。
+⚠️ **live 的 scripts 目錄⛔ 沒有裝 `dc.sh`**（2026-11-30 實查）：給 live 的手動 compose 指令要寫成
+`DC=(docker compose -f compose.yml --project-directory "$PD")`、`"${DC[@]}" …`（跟 `deploy.sh` 相同，project 名稱才會是 `stock_trading`）。
 
 流程（任何一步失敗都回傳非 0，而且在 `down` 之前就停下；錯誤訊息⛔ 不帶機密）：
 
 1. **preflight**（都在 `git pull` 之前）：build 目錄是 git checkout、在 `DEPLOY_BRANCH`、追蹤中的檔案沒有本機修改；`compose.yml` 存在；
-   `.env` 可讀、權限 `600`；`compose.yml` 裡 backend 的兩個 `env_file` 路徑跟 `deploy.sh` 的 `APP_ENV_FILE`、`REDIS_ENV_FILE` 相同；Redis 的 `.env` 符合白名單。
+   `.env` 可讀、權限 `600`；`compose.yml` 裡 backend 的兩個 `env_file` 路徑跟 `deploy.sh` 的 `APP_ENV_FILE`、`REDIS_ENV_FILE` 相同；Redis 的 `.env` 符合白名單；
+   最後查一次**回測的 `pending`／`running`**（見下方「部署前的回測雙零檢查」）。一開始先檢查 `DB_CONTAINER`、`DB_USER`、`DB_NAME`：還是佔位值、空的、
+   或有英數與 `_.-` 以外的字元就停下（⛔ 不呼叫 docker）。
 2. **最終設定的 JWT**：跑 `docker compose … config`，在記憶體裡用 awk 取出 backend 最終的 `AUTH_JWT_SECRET`，空值或公開範例值就停下。
    ⛔ 不把 config 寫到檔案或印到畫面，`config` 的錯誤訊息也⛔ 不顯示（可能帶出 `env_file` 的內容）。設定都在 scripts 目錄，跟 build 目錄 pull 到什麼無關，
    所以放在 pull 之前。
-3. `git -C "$PROJECT_DIR" pull --ff-only origin "$DEPLOY_BRANCH"`：只允許 fast-forward。
+3. **部署鎖**（T-087）：`flock -n` 取得 scripts 目錄的 `.deploy.lock`，拿不到（另一個 `deploy.sh` 正在部署或回滾同一個目標）就停下、⛔ 不等；鎖跟著程序，結束就放掉。
+   **留回滾目標**（T-092，都在 pull 之前；規格見下方「回滾」）：未完成標記存在就停下；三個服務都健康才替正在跑的 image 打 `rb-<run_id>`、
+   原子換上回滾清單、再改 `previous`。接著 `git -C "$PROJECT_DIR" pull --ff-only origin "$DEPLOY_BRANCH"`：只允許 fast-forward。
 4. **build（舊的服務還在跑）**：一次 build 一個服務，每次 build 之前 `MemAvailable` 要 ≥ `MIN_MEM_AVAILABLE_MB`（1536），不夠就停下、⛔ 不 build、⛔ 不 down，
    由人選擇改在低負載時段、或改用「先 down 再 build」的舊順序。門檻的依據：2026-11-16 在這台主機（約 8GB，dev 與 live 同機）冷 cache build
    backend 與 python-server，`MemAvailable` 從 5290MB 最低降到 4576MB（降 714MB）；門檻留下 build 之後約 800MB 的餘裕。
@@ -957,8 +964,54 @@ repo 的 `deploy.sh` 是範本（I-132 的 A3，2026-11-16）：複製到 script
    （連 live DB、回收執行中的 `job_runs`、啟動排程器）。所以先用 `run --rm --no-deps -T --entrypoint grep backend -qF check-config ./trading-backend`
    在執行檔裡找旗標名稱（⛔ 不執行它；E 之前的程式與依賴的原始碼都沒有這個字串），找不到就停下——例如 build 目錄的程式比 E 舊、或為了回滾 checkout 了舊版。
    兩個 `run` 的結束碼分開判讀：探測的 1 才是「找不到旗標」，124 是逾時，其他是 `compose run` 本身出錯（訊息帶結束碼，⛔ 不說成找不到旗標）。
-6. `down`（失敗就⛔ 不進 `up`）→ `up -d --no-build`（用第 4 步 build 好的 image，⛔ 不在停機之後才 build）。
-7. **readiness**：從 container 內部打 `/health`（busybox 的 `wget`），要同時「拿到成功回應」而且「backend 的 `RestartCount` 是 0」才算通過。
+   **migration（T-087，停機前）**：
+   * 5a 先 grep 執行檔確認新 image 認得 `-migrate`（找旗標名稱 `migrate-statement-timeout`；比照 `-check-config`，⛔ 不執行）；
+   * 5b 新 image 跑 `-migrate=status` 讀 live 的狀態（唯讀），記下 `fingerprint`（基準）、`pending` 與 `instance`（實例識別：`system_identifier|database|oid|postmaster 啟動時間`）；
+     再用 `DB_CONTAINER`／`DB_NAME` 以同一段 SQL（`INSTANCE_SQL`）查一次，**兩邊不同就停下**——版本指紋只涵蓋已套用的版本，兩個不同的 DB 可能相同，
+     備份、正式套用、停止確認必須是同一個 DB；
+   * 5c `pending` 不是空的 → **停機前試跑**：先確認試跑的三個名稱都⛔ 不存在（存在就停下、⛔ 不清理），建一個 `--internal` 的 docker 網路與拋棄式 PostgreSQL
+     （`TRIAL_PG_IMAGE`、⛔ 不開 port、臨時帳密：這一次產生的亂數密碼只經環境變數傳給 docker——在子 shell 裡 `export` 再呼叫 `timeout`／`docker`，
+     ⛔ 不用 `env KEY=值`（會留在程序參數裡）；容器裡確認標記表的 psql 用 libpq 的 `PG*` 環境變數，⛔ 不把 DSN 當參數），
+     從 live 的 postgres container 唯讀匯出 `pg_dump --schema-only --no-owner --no-acl` 與 `--data-only -t public.goose_db_version`（版本紀錄；只帶 schema 的話
+     goose 會在已經有物件的庫上從第一支重跑），直接接到拋棄式 container 還原（⛔ 不落地）；建標記表 `t087_trial_target`，用試跑的 DSN 確認它存在（DSN 指錯就停下）；
+     臨時庫的 `-migrate=status` 要等於 5b 的基準；再用 `docker run --network 試跑網路`（⛔ 不用 compose run——它會接上 live 的網路）跑 `-migrate=up -expect-fingerprint=基準`，
+     要成功而且之後 pending 是空的。本次建立的容器、試跑的 migrator、網路不論成功失敗都刪（trap），刪完確認都不存在；任何一步失敗都停下（還沒 down）。
+     ⚠️ 試跑只驗 SQL、物件依賴與套用順序：空表⛔ 沒有辦法驗證既有資料符不符合新的約束，也量不出大表改寫的耗時。
+
+   設定檢查通過之後，`down` 之前**再查一次回測**：build 要好幾分鐘，這段期間舊的 worker 還在跑、會接走新送出的回測。這次擋下時新 image 已經 build 好、
+   舊服務照常運作，回測結束後重跑 `./deploy.sh`。
+6. 寫未完成標記（T-092；寫不進去就⛔ 不 down）：⛔ 沒有待套用的 migration 時是 `deploy stopped <run_id>`；有的時候先寫會擋住一般回滾的 `deploy migrating <run_id>`，
+   `down` 之後確認 DB 實例跟基準相同才改成 `stopped`（中斷、實例變了、改寫失敗都停在 `migrating`，實作複審第二輪）→ `down`（失敗就⛔ 不進 `up`；部分服務可能已經停了，訊息提示查實際狀態與 `--rollback`）
+   → **migration（T-087，停機中；pending 空就跳過）** → 標記改成 `deploy starting <run_id>` → `up -d --no-build`（用第 4 步 build 好的 image，⛔ 不在停機之後才 build）。
+   備份之後、正式套用開始前標記再改成 `deploy migrating <run_id>`，要等停止確認通過、6b 的 pending 是空的才離開。`down` 之後 DB 的實例變了、或 `-migrate=up` 結束碼 5
+   （`-expect-fingerprint`／`-expect-instance` 不符）時⛔ 沒有套用任何一支，但 DB 已經跟停機前看到的不同，標記同樣停在 `deploy migrating`，要先核對實際的 DB 與 schema（T-092 複審）。
+   * 6a **備份**：先用 `DB_CONTAINER` 再查一次實例識別（down 之後實例變了就⛔ 不備份、⛔ 不套用）；`pg_dump -Fc` 到 `BACKUP_DIR`（檔名 `trading_<run_id>_<基準指紋前 12 碼>.dump`，
+     本次專屬；**原子地拒絕覆寫**：`.partial` 用 noclobber 建立、正式檔名用 `ln -T`（目的檔已經存在時一定失敗；目的路徑是目錄或指向目錄的符號連結時也直接失敗、⛔ 不把連結建到目錄裡）而⛔ 不用 `mv`（rename 會覆寫 pg_dump 期間才出現的同名檔），
+     連結之後確認是同一個檔才刪 `.partial`；權限 600），`pg_restore -l` 確認讀得出來（能不能還原由演練驗證）；失敗就⛔ 不套用。
+   * **正式套用**：具名的一次性容器 `compose run --rm --no-deps -T --name stock_trading-migrator-<run_id> backend ./trading-backend -migrate=up -run-id=<run_id> -expect-fingerprint=基準 -expect-instance=實例識別 …`
+     （上限：`lock_timeout` 5 秒、單一語句 10 分鐘、整體 15 分鐘），外層 `timeout -k 10 960`。`run_id` 是部署開始時的 UTC 時間戳加 6 位亂數，取得部署鎖時會印出來。
+   * **停止確認**（成功、失敗、逾時都做；外層 timeout 只砍得掉 docker CLI，⛔ 不代表容器與 DB 上的工作已經結束）：容器還在跑就 `docker stop -t 30`、再不停就 `docker kill`，
+     最後要不存在或已退出；部署目標 database 上 `application_name = 'trading-migrator-<run_id>'` 的連線數要歸零——等最多 60 秒 → 對**這些 pid** `pg_cancel_backend` →
+     再等 30 秒 → `pg_terminate_backend`（⛔ 不碰其他 application_name、其他 database）。任何一步確認不了就停下、印「需要人工確認 migrator 已停止」，⛔ 不印復原的下一步。
+     手動執行：`./deploy.sh --confirm-migrator-stopped <run_id>`。
+   * 6b 再跑一次 `-migrate=status`，pending 必須是空的。T-092：再確認 migrator 印的與腳本查的實例識別都等於停機前的基準、兩邊的版本指紋相同，
+     才把套用後的指紋寫進 `.deploy-db-after`；任一項不符就⛔ 不記、⛔ 不 `up`，標記停在 `deploy migrating`（實作複審第四輪：只比指紋的話，另一個版本相同的 DB 也會過）。
+   * 6a、6b 任何失敗：⛔ 不 `up`（build 之後 `latest` 已經指向新 image，自動 up 會啟動新版）、⛔ 不自動 `goose down`；依失敗點印出下一步（下表），結束、非 0。
+
+   | 失敗點 | 處理 |
+   |---|---|
+   | 停機前（5a～5c、第二次回測檢查） | 停下，原服務照常運作；⛔ 沒有碰 live 的 schema |
+   | `down` 之後、套用之前：備份失敗 | ⛔ 沒有碰 schema：`./deploy.sh --rollback`（T-092） |
+   | `down` 之後實例變了、`-expect-fingerprint`／`-expect-instance` 不符（結束碼 5） | ⛔ 沒有套用，但 DB 跟基準不同（標記停在 `deploy migrating`）：照下一列的順序先核對實際的 DB 與 schema，最後 `./deploy.sh --rollback --schema-checked <run_id>` |
+   | 套用到一半（結束碼 3、4、外層 timeout；標記停在 `deploy migrating`） | 照順序（T-092 第七節）：**先** `./deploy.sh --confirm-migrator-stopped <run_id>` 確認 migrator 已停止，再用 `-migrate=status` 查最後成功的版本並對照實際 schema；已提交的都是「先加」、舊 image 確認相容才換回舊 image，否則從備份還原到乾淨的 DB：管理帳號 `postgres` 建庫（`CREATE DATABASE … OWNER trading_user`；live 的 `trading_user` ⛔ 沒有 CREATEDB）→ `trading_user` 連線 `pg_restore --no-owner --no-acl --exit-on-error` → `trading_user` 把 database 與 public schema 的 ACL 對齊原庫（`REVOKE ALL ON DATABASE … FROM PUBLIC`、`ALTER SCHEMA public OWNER TO trading_user`、`REVOKE ALL ON SCHEMA public FROM PUBLIC`）→ 核對指紋、筆數、擁有者、ACL 逐字相同，用應用帳號實測權限 → 管理帳號改名切換；確認舊 image 相容（或已還原）之後，最後才 `./deploy.sh --rollback --schema-checked <run_id>` 啟動舊 image |
+   | 全部套用成功、新服務的最終檢查失敗 | 優先換回已驗證相容的舊 image、保留新 schema（回滾窗口內舊版必須能讀寫新 schema）：`./deploy.sh --rollback`（`--force-recreate`，見下方「回滾」） |
+
+   ⚠️ 有 migration 的部署窗口＝備份＋套用上限（15 分鐘）＋停止確認＋可能的還原，⛔ 不能只算套用的時間。完整的還原程序與演練結果見 `docs/plans/t087-migration-in-deploy.md` 第五、六節。
+7. **最終檢查**（T-092 起；部署與回滾共用）：先等 backend readiness，再等 python-server 的 `/health`（從 backend 容器打 `http://python-server:8001/health`，
+   總上限 `PY_READY_TIMEOUT_SEC` 60 秒，從 backend ready 之後開始算；dev 實測 python-server 從容器啟動到可以接請求約 14 秒，2026-11-30），
+   最後三個容器都要 `running`、`RestartCount` 0、image 等於剛 build 的 ID。通過才解除未完成標記、回傳 0。
+   ⚠️ 啟動之後才慢慢壞掉的服務（例如 python-worker 跑了幾分鐘才崩潰）最終檢查看不到，部署後的人工確認照做。
+   **backend readiness**：從 container 內部打 `/health`（busybox 的 `wget`），要同時「拿到成功回應」而且「backend 的 `RestartCount` 是 0」才算通過。
    上限是 **90 秒的總截止時間**（`READY_TIMEOUT_SEC`），⛔ 不是檢查次數：每個 docker 呼叫都用 host 的 `timeout`（coreutils，preflight 會確認有）包住，
    單次上限取 `READY_REQUEST_TIMEOUT_SEC`（5 秒）與剩餘時間較小的那個，`wget` 也帶 `-T`。請求卡住或回應緩慢時最多超過約 1 秒（`SECONDS` 的精度），
    ⛔ 不會在截止之後才回報成功（review 2026-11-16：原本只限制次數、`wget` 沒有逾時，請求一慢就超過 90 秒，還可能在逾時之後回報成功）。
@@ -969,38 +1022,127 @@ repo 的 `deploy.sh` 是範本（I-132 的 A3，2026-11-16）：複製到 script
 2026-11-16 live 第一次用新版部署就因此停在第 5 步的探測（120 秒後被 `timeout` 砍掉，當時的訊息誤報成「不認得 `-check-config`」；
 ⛔ 還沒 down）；readiness 的 `compose exec` 也會卡住，而且是在 down 之後。測試在偽終端機（`script`）裡執行 `deploy.sh` 重現這個情況。
 
-⚠️ 部署失敗時⛔ 沒有自動回滾：只會回報失敗，由人判斷要不要換回前一版的 image。
-在 `down` **之後**失敗時，三個服務都已經停了：把要退回的服務的 `latest` 標回回滾標籤，再 `compose up -d --no-build`（⛔ 不帶 `--no-deps backend`，
-否則 python 兩個服務不會起來），然後**分別**確認三個服務：都 `Up`、各自的 `RestartCount` 0、backend 的 `/health`、從 backend container 打
-`http://python-server:8001/health`、python-worker 的 log 沒有 `Traceback`。只看 backend 的 `/health` 證明不了 python 恢復了。
-⚠️ **回滾目標要在部署前用標籤留住，而且要標「正在跑的 container 的 image」，⛔ 不是 `latest`**：前一次部署如果 build 完才失敗，
-`latest` 已經指向沒上線的新 image，跟正在跑的版本不同。做法（`C` 是案號；image 不存在時 `docker image inspect` 失敗、⛔ 不打標籤，要記成「沒有回滾目標」）：
+**回滾**（T-092，2026-12-02；計畫書 `docs/plans/t092-deploy-rollback.md`）：⚠️ 部署失敗時⛔ 沒有自動回滾，只會回報失敗並印出 `./deploy.sh --rollback`，由人判斷要不要退回。
 
-```bash
-C=i132
-for s in backend python-server python-worker; do
-  run="$(docker inspect -f '{{.Image}}' "stock_trading-$s-1")"
-  docker image inspect "$run" >/dev/null && docker tag "$run" "stock_trading-$s:pre-$C"
-done
-```
+* **回滾目標**：pull 之前，三個服務都要存在、`running`、`RestartCount` 0、backend 與 python-server 的 `/health` 正常（不符合就停下，⛔ 不把壞掉或沒上線成功的 image 存成回滾目標）。
+  替**正在跑的容器的 image**（⛔ 不是 `latest`——前一次部署如果 build 完才失敗，`latest` 已經指向沒上線的新 image）打 `<image>:rb-<run_id>`，逐一核對；
+  三個都核對過才寫**回滾清單** `.deploy-rollback`（scripts 目錄；`run_id` 一行＋`服務 image 名稱 sha256:…` 三行、順序固定＋`db <實例識別> <版本指紋>` 一行），先寫暫存檔、讀回核對、`mv -T` 原子換上；
+  最後才把三個 `<image>:previous` 改到同一組 ID。**`run_id` ⛔ 不能重用**：`<image>:rb-<run_id>` 已經存在、或目前的清單就是這個 `run_id`，在打任何標籤之前就停下
+  （否則覆寫到一半失敗時，上一組的 `rb-` 標籤已經被改掉、清單卻還指著它）；三個標籤打完、發布清單之前再重新核對一次整組。所以清單只有「舊的一整組」或「新的一整組」兩種狀態：清單換上之前失敗或中斷，原本那組照樣可用；
+  換上之後由新的一整組接手，`previous` 沒改完只影響給人看的標籤（`--preflight` 會提示不一致）。image 名稱由 `compose config --images <服務>` 推出，⛔ 不寫死。
+  ⛔ 不記 image 的來源 commit：image ⛔ 沒有記錄建置來源的 label，build 目錄的 commit 也可能比正在跑的 image 新。
+* **未完成標記** `.deploy-incomplete`（一行）：部署在 `down` 之前寫 `deploy stopped <run_id>`，migration 套用期間是 `deploy migrating <run_id>`，`up` 之前是 `deploy starting <run_id>`；
+  `--rollback` 在第一次改 `latest` 之前寫 `rollback <清單的 run_id>`。只有三種情況會解除：部署的最終檢查通過、`--rollback` 的最終檢查通過、`--clear-incomplete <run_id>`。
+  標記存在時一般部署在打任何標籤之前就停下（不論內容），所以「上一次部署或回滾失敗、又直接重跑」⛔ 不會把半成品存成回滾目標。
+* **`./deploy.sh --rollback`**：拿部署鎖 → 只查 `compose.yml`、`.env`、`env_file`（⛔ 不查 git、`BACKUP_DIR`、回測與 JWT：回滾要在最糟的情況下也能用，設定沒變）
+  → 讀清單並驗證（格式、image 名稱等於 compose 推出來的、每個 `rb-<run_id>` 都在而且 ID 等於清單；不符就停下、⛔ 不動任何東西）
+  → 檢查既有的標記：只接受「沒有標記」或「讀得懂、種類是 `deploy`／`rollback`、`run_id` 等於清單」；讀不懂、未知的種類或階段、`run_id` 不符都保留原標記並停下，
+  `deploy migrating` 改走 migration 的復原順序（上表）→ 寫 `rollback` 標記 → 把三個 `latest` 改回清單的 ID、逐一核對
+  → 三個容器都 `running`、`RestartCount` 0、image 已經是清單的：**快速路徑**，只改 `latest`、⛔ 不重建；其他情況（含 `down` 只停掉部分服務、重啟過的容器）：`up -d --no-build --force-recreate`
+  → 兩條路徑都跑最終檢查，通過才解除標記。成功時提示：**build 目錄還在新的 commit，下一次部署之前先在部署分支 revert 那次變更**，否則會再部署同一版。
+* **一般 `--rollback` 的 DB 核對**（T-092 實作複審第三、四輪）：改任何標籤之前，**兩邊**都唯讀查**目前** DB 的實例識別與 migration 版本指紋，
+  要等於回滾清單 `db` 那一行記的（那次部署的 migration 套用成功過時，指紋改看 `.deploy-db-after` 記的套用後指紋）；不符或無法確認就停下、⛔ 不換 image，
+  改走人工核對 schema。同一個 PostgreSQL 實例的 migration 紀錄也可能變了，只看實例識別⛔ 不夠。
+  * 腳本那邊：`DB_CONTAINER`／`DB_NAME` 跑 `INSTANCE_SQL`、`APPLIED_SQL`。
+  * compose 那邊：用 compose 的 backend（compose 的 DSN）跑 `-migrate=status`，看的是服務重建之後實際會連到的 DB；只查 `DB_CONTAINER` 的話，
+    compose 的 DSN 改指到別的 DB 時看不出來。先 grep 執行檔確認認得 `-migrate`，⛔ 不執行不認得的 binary（不解析參數的舊版會直接啟動整個服務）。
+  * 查詢用的 image 是**固定的**，⛔ 不用 `latest`（實作複審第五輪：回滾改過 `latest`、`up` 失敗之後重試時，`latest` 可能是不認得 `-migrate` 的舊 image，重試就會被擋）：
+    部署每次通過 5a 之後，把那個 backend image 打成 `<backend image>:dbcheck-<run_id>`，ID 記在 `.deploy-dbcheck`（`run_id sha256:…` 一行，暫存檔＋`mv -T`）。
+    回滾時 `run_id` 等於清單就用它，否則（部署在 5a 之前就停了）用清單的 backend `rb-<run_id>`；標籤不存在或 ID 不符就停下。
+    `deploy.sh` 寫一個暫時的 override 檔（scripts 目錄的 `.deploy-dbcheck-<pid>.yml`：只換 backend 的 `image`、`pull_policy: never`），用 `-f compose.yml -f 它` 跑，查完就刪。
+    用 `rb-<run_id>` 而那是不認得 `-migrate` 的舊 image 時（live 換檔後第一次部署、而且在 5a 之前就停了），一般回滾停下，改走人工核對＋`--schema-checked`。
+  * 版本指紋＝已套用版本清單的 SHA-256，跟 backend `-migrate=status` 的 `fingerprint` 同一套規則：每個 `version_id` 取最後一列（`id` 最大）、`is_applied` 為真、排除 0，由小到大用逗號串起來，
+    空的是 `-`（`deploy.sh` 的 `APPLIED_SQL`；⛔ 不靠 image 裡的 binary 算，舊 image 不一定認得 `-migrate`）。
+  * 部署的 5b 每次都把腳本算的指紋跟 migrator 印的逐字比對，不同就在 `down` 之前停下（規則分岔時第一次部署就會發現）；也確認 DB 從留回滾目標到 5b ⛔ 沒有變。
+  * 2026-12-02 在拋棄式 `postgres:16-alpine` 上實測 `APPLIED_SQL` 的 8 種邊界（起始紀錄 0、撤回、撤回後重新套用、插入順序、三位數以上的版本、空表），結果都跟 Go 的規則相同。
+* **`--rollback --schema-checked <run_id>`**：人工核對過 schema 之後的回滾。`run_id` 要等於回滾清單的；標記要不是沒有、就是讀得懂而且同一個 `run_id`（任何階段，含 `deploy migrating`）。
+  在部署鎖內**再做一次停止確認**，通過才換 image；⛔ 不做上面的 DB 核對（由操作者核對過）。`migrating` 時 `--clear-incomplete` 一律拒絕，
+  ⛔ 沒有繞過停止確認的路。`--confirm-migrator-stopped` 也拿同一把鎖。
+* **參數**：每一種操作模式明確分派，`RUN_ID` 在參數解析時就驗格式（英數與 `_.-`、1～30 字元；空字串也擋），不符就在任何 git／docker 呼叫之前停下
+  （T-092 複審：以前 `--confirm-migrator-stopped ""` 會被當成一般部署）。
+* **`--clear-incomplete <run_id>`**：人工確認現況之後解除標記；`run_id` 要等於標記裡的，先印出三個容器的唯讀狀態，⛔ 不碰容器與標籤。
+* ⛔ **不回退 DB**：回滾只換容器。migration 必須向後相容（「先加後刪」，見 `database-schema.md`），舊 image 遇到較新的 schema 照常啟動（goose v3.21.1：DB 的版本比 image 內建的新、
+  而且 image 內建的每一支都已套用時，⛔ 沒有事要做、不報錯）。
+* **舊的 `rb-`、`dbcheck-` 標籤⛔ 不會自動刪**：每次部署多留一組 image。清理時保留清單裡那個 `run_id` 的 `rb-` 與 `dbcheck-`，用 `docker images` 找出其他的再 `docker rmi <image>:rb-<run_id>`（`dbcheck-` 同理）。
+* 為什麼要 `--force-recreate`：Compose ⛔ 不把「標籤指向別的 image」當成設定變更，只改 `latest` 再 `up -d --no-build` 時**還在跑的容器⛔ 不會被重建**。
+  2026-11-26 T-087 的 dev 演練 3 踩到（Compose v5.7.0）：readiness 失敗後照舊寫法回滾，只有當時在重啟的 backend 被重建，python 兩個還是新 image。
+  T-092 的實機演練（2026-12-02，`scripts/drill-deploy-rollback.sh`）確認 `--force-recreate` 三個都重建、快速路徑⛔ 不重建。
 
-build 會把 `latest` 移到新 image，而且同一份輸入、全部用快取的 build，image ID 也會變（2026-11-16 實測：backend 兩次 build 的建立時間都是 14:08:54、
-大小相同，ID 卻是 `cfe7f679` 與 `14ac07bb`；python 也一樣）——⛔ 不能靠 ID 或「沒改程式所以一樣」認舊版。同一天還發現 live 兩個 python container
-正在跑的 image 已經不在 image 庫（`No such image`，原因未查），container 照常跑，但那一版已經沒有可以退回的 image。
-沒有標籤可用時，可以用「container 內 vs image 內」的實際內容比對（Python 版本、`pip freeze` 與原始碼的雜湊）判斷換版會不會改到**這些項目**；
-⚠️ 它⛔ 不能證明整個 image 只差 metadata（基底 image、系統套件、其他檔案都沒比到），所以⛔ 不能代替回滾目標——那一版仍然要記成「沒有可以完整退回的 image」。
-⚠️ **回滾到 E 之前的版本時⛔ 不能用這份 `deploy.sh`**：第 5 步會因為舊 image 不認得 `-check-config` 而停下（這是刻意的）。那種回滾要手動 build、`down`、`up -d --no-build`。
+**人工回滾**（`deploy.sh` 不能用時；取代以前的手動 `pre-<案號>` 標籤）：跟 `--rollback` 同一把鎖、同一套標記規則。
+1. 在操作的 shell 裡開 `.deploy.lock` 並 `flock -n`，拿不到就停；鎖持有到最後一步。
+2. 檢查 `.deploy-incomplete`：`deploy migrating` → 放掉鎖、改走上表 migration 的復原順序（⛔ 沒有純人工的容器回滾路徑；`deploy.sh` 那時也不能用就停下找人）；
+   讀不懂、未知的種類或階段、`run_id` 跟清單不符 → 停下查明。
+3. 讀 `.deploy-rollback`，逐一確認 `<image>:rb-<run_id>` 存在、ID 等於清單。要用 `previous` 的話，先確認三個 `previous` 都等於清單，有一個不同就改用 `rb-<run_id>`。
+   再用唯讀查詢核對目前 DB 的實例識別與版本指紋（`deploy.sh` 的 `INSTANCE_SQL`、`APPLIED_SQL`）等於清單 `db` 那一行（或 `.deploy-db-after` 記的套用後指紋），
+   compose 的 backend 的 `-migrate=status` 印的實例與指紋也要相同——用 `.deploy-dbcheck` 記的 image（`dbcheck-<run_id>`；沒有就用 `rb-<run_id>`，要認得 `-migrate`），
+   寫一個只換 backend `image` 的 override 檔，`docker compose -f compose.yml -f 它 --project-directory 同上 run --rm --no-deps -T backend ./trading-backend -migrate=status`；
+   不符或查不到就停下，先人工核對 compose 的 DSN 與 schema。
+4. **改標籤之前**寫 `rollback <清單的 run_id>` 標記（先寫暫存檔再 `mv`），中斷時下一次部署會被擋住。
+5. 三個 `latest` 改回清單的 ID、逐一核對，再 `"${DC[@]}" up -d --no-build --force-recreate`（⛔ 不帶 `--no-deps backend`，否則 python 兩個服務不會起來）。
+6. **分別**確認三個服務：都 `Up`、各自的 `RestartCount` 0、backend 的 `/health`、從 backend container 打 `http://python-server:8001/health`、python-worker 的 log 沒有 `Traceback`，
+   並逐一核對三個容器的 image ID 等於清單（只看 backend 的 `/health` 證明不了 python 恢復了）；全部通過才刪掉標記，最後放掉鎖。
 
-**部署前的回測雙零檢查**（I-134 的 D4；⛔ 沒有寫進 `deploy.sh`，自動化另列 `todo.md` T-084）：開始部署之前，`backtest_jobs` 的 `pending` 與
+**歷史與限制**：
+* 同一份輸入、全部用快取的 build，image ID 也會變（2026-11-16 實測：backend 兩次 build 的建立時間都是 14:08:54、大小相同，ID 卻是 `cfe7f679` 與 `14ac07bb`；python 也一樣）——
+  ⛔ 不能靠 ID 或「沒改程式所以一樣」認舊版，回滾目標一定要在部署前留住。同一天還發現 live 兩個 python container 正在跑的 image 已經不在 image 庫（`No such image`，原因未查）；
+  這種情況健康門檻會停下（推不出可以標的 image），要先處理。
+* 沒有回滾目標時，可以用「container 內 vs image 內」的實際內容比對（Python 版本、`pip freeze` 與原始碼的雜湊）判斷換版會不會改到**這些項目**；
+  ⚠️ 它⛔ 不能證明整個 image 只差 metadata，所以⛔ 不能代替回滾目標。
+* ⚠️ **回滾到 E 之前的版本時⛔ 不能用一般部署**（第 5 步會因為舊 image 不認得 `-check-config` 而停下，這是刻意的）；`--rollback` 只換 image、⛔ 不跑第 5 步，不受這個限制。
+* **換上這版 `deploy.sh` 之後的第一次部署之前還沒有回滾清單**：那一次部署前照舊手動打 `pre-<案號>` 標籤當備援，部署本身會建立第一份清單。
+
+**部署前的回測雙零檢查**（I-134 的 D4；T-084 起由 `deploy.sh` 判定）：開始部署之前，`backtest_jobs` 的 `pending` 與
 `running` 都要是 0；從這個確認到部署後的確認做完，⛔ 不從前端或 API 送出回測（build 期間舊的 worker 還在跑，會接走新任務，`down` 時被中斷）。
 I-134 之後，被中斷的任務會在 python 重啟時收成 `failed`／`interrupted_on_restart`（⛔ 不再停在 `running`），但仍然⛔ 不會自動重跑。
 
-**`./deploy.sh --preflight`**：只跑第 1、2 步（加上讀 `MemAvailable`），⛔ 不 pull、⛔ 不 build、⛔ 不 down。換上新的 `deploy.sh` 之前，先用暫存檔名放在
+`deploy.sh` 查兩次（同一個函式）：preflight 的最後（`git pull` 之前，`--preflight` 也會跑到）、`down` 之前。做法：
+`docker inspect -f '{{.State.Running}}' "$DB_CONTAINER"` 確認 DB 的 container 在跑，再
+`docker exec -e PGOPTIONS="-c default_transaction_read_only=on -c statement_timeout=5000" "$DB_CONTAINER" psql -U "$DB_USER" -d "$DB_NAME" -X -v ON_ERROR_STOP=1 -qtAc …`
+查兩個筆數（container 內的本機連線，⛔ 不需要密碼；⛔ 不帶 `-i`）。兩個 docker 呼叫都包 `timeout -k 5 "$BACKTEST_CHECK_TIMEOUT_SEC"`（15 秒；到期送 TERM、
+再過 5 秒 KILL），daemon ⛔ 沒有回應時單次檢查最多約 40 秒。判定：
+
+| 情況 | 判定 |
+|---|---|
+| 剛好一行 `0\|0` | 通過，印出 `==> 回測：pending 0、running 0` |
+| 任何一個 > 0 | 停下，訊息列出兩個筆數 |
+| `inspect` 或 `exec` 逾時（124／137） | 停下「查回測狀態逾時（inspect／exec）」 |
+| container 不存在或⛔ 沒有在跑 | 停下「找不到在跑的 DB container DB_CONTAINER=…」 |
+| 其他非 0 結束碼 | 停下，訊息帶結束碼（⛔ 不顯示原始錯誤） |
+| 輸出不是剛好一行「數字\|數字」 | 停下「輸出格式不對」 |
+
+* 解析看**原始輸出**：`$(…)` 會去掉結尾所有的換行，所以成功時在輸出後面補一個標記字元再取出，必須剛好是「數字\|數字」加一個換行
+  （`0|0` 後面多一個空行、沒有換行都算格式不對）。是不是 0 用**字串比對**，⛔ 不做整數比較——超出 Bash 整數範圍的筆數（例如 `9223372036854775808`）
+  會讓 `[ -ne ]` 出錯，在 `if` 裡被當成「不大於 0」而放行（2026-11-25 review 的兩個反例）。
+
+* ⛔ **不留跳過檢查的選項**（T-084 使用者裁決）：真的要在有回測時部署，改用人工流程（手動 build、`down`、`up -d --no-build`），並先處理那些回測。
+* psql／docker 的 stderr 丟掉，只依結束碼分類；訊息只帶兩個數字與 `DB_CONTAINER`。
+* 第二次檢查到 `down` 之間仍有幾秒的空窗，所以「部署期間⛔ 不送回測」的規範照舊保留。
+* live 換上新版 `deploy.sh` 之前，部署手冊 A 段的人工查詢照做；換上之後 A 段的查詢保留當作紀錄，判定以 `deploy.sh` 為準。
+
+**`./deploy.sh --preflight`**：只跑第 1、2 步（含第一次回測檢查，加上讀 `MemAvailable`）與回滾目標的唯讀檢查（T-092：未完成標記存在、健康門檻不過、推不出 image 名稱、
+查不到 DB 的實例識別或版本指紋就失敗；有回滾清單時順便用 `DB_CONTAINER` 核對目前的 DB：相同時只說 `DB_CONTAINER` 那邊通過、註明 compose 連到的 DB 還沒核對（preflight ⛔ 不跑 compose，
+一般回滾時才核對；實作複審第五輪：以前會印「一般 `--rollback` 可以用」，compose 的 DSN 指到別的 DB 時是誤報），⛔ 不符時提示一般 `--rollback` 會被擋；
+印出將會標的三個 ID、目前的回滾清單，`previous` 跟清單不一致或清單壞掉時提示），⛔ 不 pull、⛔ 不 build、⛔ 不 down、⛔ 不打標籤、⛔ 不拿鎖。換上新的 `deploy.sh` 之前，先用暫存檔名放在
 scripts 目錄試跑（腳本只認自己所在的目錄）。
-測試：`scripts/test-deploy-sh.sh`（假的 `git`／`docker` 驗證每一種失敗的停止點與正常的呼叫順序；真的 `docker compose config` 驗證 `env_file` 的解析；`dc.sh` 的放行與擋下）。
+測試：`scripts/test-deploy-sh.sh`（假的 `git`／`docker`／`timeout` 驗證每一種失敗的停止點與正常的呼叫順序——回測檢查的兩次位置、唯讀的 `PGOPTIONS`、
+每個 DB 的 docker 呼叫都包 `timeout -k`、查不到的各種分類、卡住與忽略 TERM 時在上限內結束而且⛔ 沒有殘留；每個案例另有 30 秒的外層上限；
+真的 `docker compose config` 驗證 `env_file` 的解析；`dc.sh` 的放行與擋下）。T-092 起假 docker 另外有容器、image 與標籤的狀態，驗回滾目標、清單的混版
+（打標籤失敗、中斷）、未完成標記、`--rollback` 的兩條路徑、回滾途中失敗、migrating 的門檻與部署鎖。
+實機演練：`scripts/drill-deploy-rollback.sh`（真的 docker 與 compose、busybox 假服務、project 名稱每一輪不同（`t092drill-<亂數>`），⛔ 不碰 dev、live 或同時在跑的另一輪——
+假 DB 建立成功才記下容器 ID，清理只依 ID 刪、image 只 prune 本輪 label 的；
+先清掉所有 `COMPOSE_*` 環境變數再 `export COMPOSE_PROJECT_NAME=<本輪的名稱>`，啟動、受測的 `deploy.sh`、清理共用；任何寫入之前確認解析出來的 project 與 image 名稱，
+⚠️ 只在 `compose.yml` 寫 `name:` 擋不住環境變數；
+部署 → 回滾 → 快速路徑 → python-server 起不來 → 重跑被擋 → 回滾 → python-worker 一直重啟 → 回滾 → DB 的版本紀錄變了（一般回滾被擋、`--schema-checked` 通過）
+→ compose 的 DSN 指到別的 DB（一般回滾被擋、改回來之後通過）→ `latest` 是不認得 `-migrate` 的 image（用 `dbcheck-` 標籤查 DB、通過）；
+結束一律清掉容器、image、網路與暫存目錄）。
 
 **live 的 `deploy.sh`**（2026-11-16）：是這份範本、只替換 `PROJECT_DIR`、`DEPLOY_BRANCH`（`init`）、`REDIS_ENV_FILE` 三行，版本以 SHA-256 固定
 （先用暫存檔名 `--preflight` 試跑，再備份、換上）。目前換上的是 `bd89610` 的範本（含上面 stdin 的修正；2026-11-16 換上；經過見 `git show 85849b9:docs/plans/i132-redis-silent-disable.md` 第八節）。
+⚠️ 這一版還⛔ 沒有回測檢查、migration 與回滾的步驟。換上 T-084＋T-087＋T-092 的範本時要換的行從三行變**六行**（T-092 ⛔ 沒有新增要填的值）：加 `DB_CONTAINER`＝`postgres-postgres-1`、`DB_USER`＝`trading_user`、
+`BACKUP_DIR`＝`/opt/stacks/deploy/db-backups`（新建、700）。`TRIAL_PG_IMAGE`（`postgres:16-alpine`）與 `DB_NAME`（`trading`）的範本預設值就是 live 的值，⛔ 不用改
+（2026-11-26 live 盤點確認：主機上已經有跟 live DB 同一個 `postgres:16-alpine`）。
+換上之前另要唯讀核對 `DB_CONTAINER`／`DB_NAME` 就是三個服務正在用的 DB（程序見 `docs/plans/t084-deploy-backtest-check.md` 第八節；換檔的完整程序與指令見
+`docs/plans/t087-migration-in-deploy.md` 第七節「live `deploy.sh` 換檔程序」）。
 
 ### python 的套件版本與升級（T-083）
 
@@ -1030,7 +1172,7 @@ dev、live 與 `python/scripts/test.sh` 的測試 image 都由同一份 Dockerfi
 2. build 之後用新 image 的 `pip freeze --all` 重新產生間接依賴的那一段，⛔ 不手改；`pip check` 要通過。
 3. `python/scripts/test.sh` 全部通過；`scripts/smoke-dev.sh` 與 `scripts/smoke-dev-worker.sh` 通過。
 4. 影響 SR 計算的套件（numpy、pandas、scikit-learn、lightgbm、shap、scipy）升級時，另外做 SR 的回歸驗證，並注意 I-116（模型檔的 pickle 跨版本）。
-5. 部署照「部署腳本：失敗即停」：部署前替 python 正在跑的 image 打回滾標籤，部署前後比對 `LC_ALL=C` 排序的 `pip freeze` md5。
+5. 部署照「部署腳本：失敗即停」（`deploy.sh` 會替正在跑的 image 留回滾目標），部署前後比對 `LC_ALL=C` 排序的 `pip freeze` md5。
 
 **程式註解裡的 T-083**：T-083 在 2026-11-19 收斂。`python/Dockerfile`、`python/requirements.txt`、`scripts/smoke-dev-worker.sh` 與它的測試裡的「（T-083）」是**由來標記**，
 規格以本節為準。T-083 做的是：python 套件全部照 live 的 `pip freeze` 精確釘版、基底 image 固定到 digest、build 時跑 `pip check`，以及新增 worker 的 dev 驗收腳本。
@@ -1161,6 +1303,11 @@ lazy model load（4.17 MB joblib ＋ SHAP background）的暖機成本。
 **migration 是 embed 進 binary 的**，所以「schema 有沒有更新」等於「image 有沒有重建」。
 `docker compose up -d` 只重建容器不重建 image（原記於 `todo.md` T-067，已收斂）。
 
+**T-087 之後**（live 換上 T-087 的 `deploy.sh` 與程式之後）：migration ⛔ 不再在 backend 啟動時套用，改由 `deploy.sh` 在 `down` 之後、`up` 之前套用
+（停機前先在拋棄式 PostgreSQL 上試跑，停機中先備份；見「部署腳本：失敗即停」），backend 啟動時只做唯讀檢查。
+套用時三個應用服務都已經停了，⛔ 不會跟排程的寫入搶鎖；下面「挑窗口」的考量仍然適用在**部署時段**本身（停機的影響、部署後的確認）。
+dev 的 backend 照舊在啟動時自動套用（dev compose 的 `DATABASE_AUTO_MIGRATE: "true"`）；本機直接 `go run` 時要自己設這個變數，或先跑一次 `./trading-backend -migrate=up`。
+
 #### 挑窗口：先確認哪些排程會寫到你要改的表
 
 `ALTER TABLE` 要 `ACCESS EXCLUSIVE`，撞到寫入就會互相阻塞。動手前先對照排程表
@@ -1243,7 +1390,7 @@ FROM information_schema.columns WHERE table_name = '…' AND column_name = '…'
 `compose.yml` 也只有 `build:`、沒有 `image:` tag，所以**沒有「回舊 tag」這個動作**。
 
 * **純放寬型別的 migration（加寬欄位、加可為 NULL 的欄位）不需要回滾 schema**：
-  舊 binary 對更寬的欄位完全相容。要退版就 **revert 程式碼並重跑 deploy.sh，schema 留著**。
+  舊 binary 對更寬的欄位完全相容。要退版就 **`./deploy.sh --rollback` 換回部署前的 image（T-092），schema 留著**，之後在部署分支 revert 那次變更。
   ⚠️ **不要為了「型別看起來太寬」去縮回去**——那才是製造風險的動作。
 * 真的要縮回去時，**預設是中止而不是繼續**：先查有沒有超界的列，非零就停；
   要刪必須先匯出留底並取得人工確認，且要分清楚哪些表是可重算的衍生資料、

@@ -15,13 +15,17 @@
 #     → 有待套用的 migration 時，在拋棄式 PostgreSQL 上試跑（失敗就停下，原服務照常運作）
 #   → 再查一次回測 → down
 #   → 有待套用的 migration 時：備份 → 具名的一次性容器正式套用 → 停止確認 → 再讀一次狀態（pending 要是空的）
-#   → up -d --no-build → readiness（/health 與 RestartCount，總上限 90 秒）
+#   → up -d --no-build → 最終檢查（backend readiness、python-server /health、三個容器的 image 與 RestartCount）
+# 回滾（T-092）：pull 之前先拿部署鎖、確認⛔ 沒有未完成標記、三個服務都健康，替正在跑的 image 打 rb-<RUN_ID>、
+#   原子換上回滾清單（.deploy-rollback）、再改 previous；down 之前寫未完成標記（.deploy-incomplete），最終檢查通過才解除。
+#   ./deploy.sh --rollback：照回滾清單換回上一版（⛔ 不碰 DB、⛔ 不回退 git）；./deploy.sh --clear-incomplete RUN_ID：人工確認後解除標記。
+#   migration 套到一半（標記停在 migrating）：先 --confirm-migrator-stopped、再核對或還原 schema，最後 --rollback --schema-checked RUN_ID。
 # migration 失敗時⛔ 不 up、⛔ 不自動 goose down：印出下一步，照部署手冊的復原分支處理。
 # 手動做停止確認：./deploy.sh --confirm-migrator-stopped RUN_ID
 # 回測（T-084）：backtest_jobs 有任何 pending 或 running 就停下；查不到（container 不在、逾時、權限、輸出格式不對）
 # 也算失敗、停下。⛔ 不留跳過檢查的選項：真的要在有回測時部署，改用人工流程（手動 build、down、up）。
-# `./deploy.sh --preflight` 只跑 preflight（含第一次回測檢查）與 JWT 檢查（⛔ 不 pull、不 build、不 down），換上新版之前試跑用。
-# ⚠️ 部署失敗時⛔ 沒有自動回滾：只會回報失敗，由人判斷要不要換回前一版的 image。
+# `./deploy.sh --preflight` 只跑 preflight（含第一次回測檢查）、JWT 檢查與回滾目標的唯讀檢查（⛔ 不 pull、不 build、不 down、不打標籤），換上新版之前試跑用。
+# ⚠️ 部署失敗時⛔ 沒有自動回滾：只會回報失敗並印出 ./deploy.sh --rollback，由人判斷要不要退回。
 # ⛔ 這裡不再 export 任何設定：應用設定在 .env、Redis 密碼在 Redis stack 的 .env，都由 compose 的 env_file 注入。
 set -euo pipefail
 # ⛔ 不讀 stdin（整支腳本都不需要輸入）：在終端機執行時，timeout 會把它底下的 docker 放進新的程序群組
@@ -73,6 +77,11 @@ BACKUP_TIMEOUT_SEC=1800
 STOP_WAIT_SEC=60
 CANCEL_WAIT_SEC=30
 STOP_POLL_SEC=5
+# ── 回滾（T-092）──
+# 留回滾目標與最終檢查裡，單次 docker 呼叫（compose ps、inspect、tag、config --images）的上限（秒）
+DOCKER_CALL_TIMEOUT_SEC=15
+# 最終檢查：backend ready 之後，等 python-server 的 /health 正常的總上限（秒；從 backend 容器打）
+PY_READY_TIMEOUT_SEC=60
 
 # ── 由腳本位置推出來的路徑（⛔ 不要改）────────────────────────
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -92,8 +101,21 @@ RUN_ID="${DEPLOY_RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)-$(od -An -N3 -tx1 /dev/urand
 # 實例識別（system_identifier|database|oid|postmaster 啟動時間）：跟 backend 的 database.InstanceSQL 逐字相同（Go 測試會比對）。
 # migrator（compose 的 DSN）與這支腳本（DB_CONTAINER／DB_NAME）各查一次、逐字比對，確認備份、正式套用、停止確認都是同一個 DB
 INSTANCE_SQL="SELECT s.system_identifier::text || '|' || current_database() || '|' || d.oid::text || '|' || to_char(pg_postmaster_start_time() AT TIME ZONE 'UTC', 'YYYYMMDDHH24MISSUS') FROM pg_control_system() s, pg_database d WHERE d.datname = current_database()"
-# 部署互斥（T-087 review）：同一個 scripts 目錄（同一個部署目標）同時只能有一個 deploy.sh 在 pull 之後的步驟
+# 已套用的 migration 版本清單（T-092 實作複審第三輪）：跟 backend 的 database.readApplied＋JoinVersions 同一套規則——
+# 每個 version_id 取最後一列（id 最大），is_applied 為真、排除 0（goose 建表的起始紀錄），由小到大用逗號串起來，空的是「-」。
+# 腳本對它算 SHA-256 就是 -migrate=status 的 fingerprint；部署的 5b 每次都跟 migrator 印的逐字比對（不同就停下），規則不會悄悄分岔
+APPLIED_SQL="SELECT coalesce(string_agg(version_id::text, ',' ORDER BY version_id), '-') FROM (SELECT DISTINCT ON (version_id) version_id, is_applied FROM goose_db_version ORDER BY version_id, id DESC) t WHERE is_applied AND version_id <> 0"
+# 部署互斥（T-087 review）：同一個 scripts 目錄（同一個部署目標）同時只能有一個 deploy.sh 在 pull 之後的步驟。
+# T-092：--rollback、--clear-incomplete、--confirm-migrator-stopped 也拿同一把鎖
 LOCK_FILE="$SCRIPT_DIR/.deploy.lock"
+# 回滾清單與未完成標記（T-092）：跟這支腳本、鎖檔放在一起
+ROLLBACK_FILE="$SCRIPT_DIR/.deploy-rollback"
+INCOMPLETE_FILE="$SCRIPT_DIR/.deploy-incomplete"
+# migration 套用成功之後，DB 預期的版本指紋（run_id＋fingerprint；只在跟回滾清單同一個 run_id 時取代清單裡記的）
+DB_AFTER_FILE="$SCRIPT_DIR/.deploy-db-after"
+# T-092 實作複審第五輪：一般 --rollback 查 compose 連到的 DB 時用的 backend image（「run_id sha256:…」一行；標籤 <backend image>:dbcheck-<run_id>）
+DBCHECK_FILE="$SCRIPT_DIR/.deploy-dbcheck"
+RB_SERVICES=(backend python-server python-worker)
 
 # 跟 backend 設定契約的 PublicJWTSecrets 相同（backend/internal/config/contract.go；測試會比對）
 PUBLIC_JWT_SECRETS="change-me-in-production change-me dev-only-change-me"
@@ -105,14 +127,41 @@ die() {
 
 PREFLIGHT_ONLY=0
 CONFIRM_ONLY=""
-case "${1:-}" in
-  "") [ $# -le 1 ] || die "參數太多（只有 --preflight 或 --confirm-migrator-stopped RUN_ID）" ;;
-  --preflight) PREFLIGHT_ONLY=1; [ $# -le 1 ] || die "參數太多（只有 --preflight）" ;;
+# 操作模式（T-092 複審：每一種都明確分派，⛔ 不靠「值是不是空的」推斷）：
+#   deploy（沒有參數）、preflight、confirm（--confirm-migrator-stopped RUN_ID）、
+#   rollback（--rollback，可帶 --schema-checked RUN_ID）、clear（--clear-incomplete RUN_ID）。RUN_ID 在這裡就驗格式（空字串也擋）
+OP=""
+SCHEMA_CHECKED=""
+CLEAR_ID=""
+USAGE="只有 --preflight、--rollback [--schema-checked RUN_ID]、--clear-incomplete RUN_ID、--confirm-migrator-stopped RUN_ID"
+valid_run_id() { [[ "$1" =~ ^[A-Za-z0-9_.-]{1,30}$ ]]; }
+if [ $# -eq 0 ]; then
+  OP=deploy
+else
+case "$1" in
+  --preflight) OP=preflight; PREFLIGHT_ONLY=1; [ $# -eq 1 ] || die "參數太多（只有 --preflight）" ;;
   --confirm-migrator-stopped)
+    OP=confirm
     [ $# -eq 2 ] || die "用法：./deploy.sh --confirm-migrator-stopped RUN_ID"
-    CONFIRM_ONLY="$2" ;;
-  *) die "不認得的參數：$1（只有 --preflight 或 --confirm-migrator-stopped RUN_ID）" ;;
+    CONFIRM_ONLY="$2"
+    valid_run_id "$CONFIRM_ONLY" || die "RUN_ID 的格式不對（只能用英數與 _.-、1～30 字元）" ;;
+  --rollback)
+    OP=rollback
+    if [ $# -eq 3 ] && [ "$2" = --schema-checked ]; then
+      SCHEMA_CHECKED="$3"
+      valid_run_id "$SCHEMA_CHECKED" || die "RUN_ID 的格式不對（只能用英數與 _.-、1～30 字元）"
+    elif [ $# -ne 1 ]; then
+      die "用法：./deploy.sh --rollback 或 ./deploy.sh --rollback --schema-checked RUN_ID"
+    fi ;;
+  --clear-incomplete)
+    OP=clear
+    [ $# -eq 2 ] || die "用法：./deploy.sh --clear-incomplete RUN_ID"
+    CLEAR_ID="$2"
+    valid_run_id "$CLEAR_ID" || die "RUN_ID 的格式不對（只能用英數與 _.-、1～30 字元）" ;;
+  *) die "不認得的參數：$1（$USAGE）" ;;
 esac
+fi
+case "$OP" in deploy|preflight|confirm|rollback|clear) ;; *) die "內部錯誤：操作模式不明（$OP）" ;; esac
 
 COMPOSE=(docker compose -f "$STACK_COMPOSE_FILE" --project-directory "$PROJECT_DIR")
 compose() {
@@ -414,6 +463,531 @@ script_instance() {
 }
 valid_instance() { [[ "$1" =~ ^[0-9]+[|][A-Za-z0-9_.-]+[|][0-9]+[|][0-9]{20}$ ]]; }
 
+# ── 回滾的函式（T-092；規格見 docs/development-workflow.md「部署腳本：失敗即停」的「回滾」）──
+declare -A IMG_REPO=() IMG_REF=() CUR_ID=() NEW_ID=() RB_REPO=() RB_ID=() EXPECT_ID=()
+RB_RID=""
+# 回滾清單記的 DB 狀態（留回滾目標時查的實例識別與版本指紋）
+RB_DBINST=""
+RB_DBFP=""
+DB0_INST=""
+DB0_FP=""
+MK_KIND=""
+MK_PHASE=""
+MK_RID=""
+
+# take_lock 停下時的說明：拿部署鎖（flock -n，拿不到就停、⛔ 不等）。鎖跟著程序，結束就放掉
+take_lock() {
+  command -v flock >/dev/null 2>&1 || die "找不到 flock 指令（util-linux；部署互斥要用），$1"
+  exec 9>>"$LOCK_FILE" || die "開不了鎖檔 $LOCK_FILE，$1"
+  flock -n 9 || die "另一個 deploy.sh 正在部署或回滾同一個目標（$LOCK_FILE），$1"
+}
+
+# resolve_images：由 compose 推出三個服務的 image（⛔ 不寫死 project 名稱）。IMG_REF 是 compose 用的參照
+# （沒寫標籤就是 :latest），IMG_REPO 去掉標籤；回滾標籤是 IMG_REPO:rb-<RUN_ID>、IMG_REPO:previous
+resolve_images() {
+  local svc out last
+  for svc in "${RB_SERVICES[@]}"; do
+    out="$(timeout -k 5 "$DOCKER_CALL_TIMEOUT_SEC" "${COMPOSE[@]}" config --images "$svc" 2>/dev/null)" || return 1
+    [[ "$out" =~ ^[A-Za-z0-9_.:/-]+$ ]] || return 1
+    last="${out##*/}"
+    if [[ "$last" == *:* ]]; then
+      IMG_REPO[$svc]="${out%:*}"
+      IMG_REF[$svc]="$out"
+    else
+      IMG_REPO[$svc]="$out"
+      IMG_REF[$svc]="$out:latest"
+    fi
+  done
+}
+
+# image_id 參照或 ID：印出完整的 image ID；不存在、docker 沒回應、格式不對都回 1
+image_id() {
+  local out
+  out="$(timeout -k 5 "$DOCKER_CALL_TIMEOUT_SEC" docker image inspect -f '{{.Id}}' "$1" 2>/dev/null)" || return 1
+  [[ "$out" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+  printf '%s\n' "$out"
+}
+
+# tag_to ID 參照：打標籤，再核對參照的 ID 等於 ID
+tag_to() {
+  timeout -k 5 "$DOCKER_CALL_TIMEOUT_SEC" docker tag "$1" "$2" >/dev/null 2>&1 || return 1
+  [ "$(image_id "$2" || true)" = "$1" ]
+}
+
+# svc_state 服務：印出「容器 ID 狀態 RestartCount image ID」。容器不存在、不只一個、docker 沒回應時印出原因、回 1
+svc_state() {
+  local ids n out
+  if ! ids="$(timeout -k 5 "$DOCKER_CALL_TIMEOUT_SEC" "${COMPOSE[@]}" ps -a -q "$1" 2>/dev/null)"; then
+    echo "查不到容器（docker 沒有回應）"
+    return 1
+  fi
+  n="$(printf '%s' "$ids" | grep -c .)" || true
+  case "$n" in
+    0) echo "的容器不存在"; return 1 ;;
+    1) ;;
+    *) echo "有 $n 個容器（預期 1 個）"; return 1 ;;
+  esac
+  if ! out="$(timeout -k 5 "$DOCKER_CALL_TIMEOUT_SEC" docker inspect -f '{{.State.Status}} {{.RestartCount}} {{.Image}}' "$ids" 2>/dev/null)"; then
+    echo "查不到容器狀態（docker 沒有回應）"
+    return 1
+  fi
+  if ! [[ "$out" =~ ^[a-z]+\ [0-9]+\ sha256:[0-9a-f]{64}$ ]]; then
+    echo "的容器狀態格式不對"
+    return 1
+  fi
+  printf '%s %s\n' "$ids" "$out"
+}
+
+# backend_health 秒數／py_health 秒數：單次確認（都在 backend 容器裡打；python-server 跟人工 D 段相同）
+backend_health() {
+  timeout -k 5 "$1" "${COMPOSE[@]}" exec -T backend wget -q -T "$1" -O /dev/null http://127.0.0.1:8080/health >/dev/null 2>&1
+}
+py_health() {
+  timeout -k 5 "$1" "${COMPOSE[@]}" exec -T backend wget -q -T "$1" -O /dev/null http://python-server:8001/health >/dev/null 2>&1
+}
+
+short_id() { printf '%s' "${1:7:12}"; }
+ids_line() {  # ids_line 陣列名稱：「backend xxx、python-server xxx、python-worker xxx」
+  local -n arr="$1"
+  local svc out=""
+  for svc in "${RB_SERVICES[@]}"; do out="$out${out:+、}$svc $(short_id "${arr[$svc]}")"; done
+  printf '%s' "$out"
+}
+
+# check_live_healthy 停下時的說明：三個服務正在跑的容器都要存在、running、RestartCount 0，backend 與 python-server 的
+# /health 都要正常，才能當回滾目標（填 CUR_ID）。⛔ 不把壞掉或沒上線成功的 image 標成回滾目標
+check_live_healthy() {
+  local svc s cid st rc img
+  for svc in "${RB_SERVICES[@]}"; do
+    s="$(svc_state "$svc")" || die "回滾目標：$svc $s，⛔ 不打回滾標籤，$1"
+    read -r cid st rc img <<<"$s"
+    [ "$st" = running ] || die "回滾目標：$svc 的容器是 $st（⛔ 不是 running），⛔ 不打回滾標籤，$1"
+    [ "$rc" = 0 ] || die "回滾目標：$svc 的 RestartCount 是 $rc，⛔ 不打回滾標籤，$1"
+    CUR_ID[$svc]="$img"
+  done
+  backend_health "$DOCKER_CALL_TIMEOUT_SEC" || die "回滾目標：backend 的 /health 沒有正常回應，⛔ 不打回滾標籤，$1"
+  py_health "$DOCKER_CALL_TIMEOUT_SEC" || die "回滾目標：python-server 的 /health 沒有正常回應，⛔ 不打回滾標籤，$1"
+}
+
+# script_fingerprint：用 DB_CONTAINER 唯讀查已套用的版本清單（APPLIED_SQL），印出它的 SHA-256（＝-migrate=status 的 fingerprint）；查不到回 1
+script_fingerprint() {
+  local out
+  out="$(timeout -k 5 "$BACKTEST_CHECK_TIMEOUT_SEC" docker exec -e PGOPTIONS="$BACKTEST_PGOPTIONS" "$DB_CONTAINER" \
+    psql -U "$DB_USER" -d "$DB_NAME" -X -v ON_ERROR_STOP=1 -qtAc "$APPLIED_SQL" 2>/dev/null && printf '#')" || return 1
+  out="${out%#}"
+  [[ "$out" =~ ^(-|[0-9]+(,[0-9]+)*)$'\n'$ ]] || return 1
+  printf '%s' "${BASH_REMATCH[1]}" | sha256sum | cut -c1-64
+}
+
+# expected_db_fp：一般 --rollback 要核對的版本指紋——套用後的指紋檔跟清單同一個 run_id 時用它，否則用清單記的
+expected_db_fp() {
+  local lines
+  if [ -f "$DB_AFTER_FILE" ] && mapfile -t lines < "$DB_AFTER_FILE" && [ "${#lines[@]}" = 1 ] \
+     && [[ "${lines[0]}" =~ ^([A-Za-z0-9_.-]{1,30})\ ([0-9a-f]{64})$ ]] && [ "${BASH_REMATCH[1]}" = "$RB_RID" ]; then
+    printf '%s\n' "${BASH_REMATCH[2]}"
+  else
+    printf '%s\n' "$RB_DBFP"
+  fi
+}
+
+# check_db_matches：目前 DB 的實例識別與版本指紋都要等於回滾清單記的（套用成功過就是套用後的）；不符或查不到時印出原因、回 1
+check_db_matches() {
+  local inst fp want
+  inst="$(script_instance)" || { echo "查不到目前 DB 的實例識別"; return 1; }
+  fp="$(script_fingerprint)" || { echo "查不到目前 DB 的 migration 版本指紋"; return 1; }
+  want="$(expected_db_fp)"
+  [ "$inst" = "$RB_DBINST" ] || { echo "目前 DB 的實例識別（$inst）跟回滾清單記的（$RB_DBINST）不同"; return 1; }
+  [ "$fp" = "$want" ] || { echo "目前 DB 的 migration 版本指紋（${fp:0:12}…）跟預期的（${want:0:12}…）不同"; return 1; }
+}
+
+# dbcheck_image：一般 --rollback 查 compose 連到的 DB 要用的 backend image（固定的標籤與 ID，⛔ 不用 latest：回滾改過 latest 之後，
+# latest 可能是不認得 -migrate 的舊 image，重試就會被擋；實作複審第五輪）。設定 DBQ_REF／DBQ_ID；
+# 那次部署有記下通過 5a 的 image（.deploy-dbcheck 的 run_id 等於清單）就用它，否則用清單的 backend（rb-<run_id>）。標籤不存在或 ID 不符回 1
+dbcheck_image() {
+  local lines
+  if [ -f "$DBCHECK_FILE" ] && mapfile -t lines < "$DBCHECK_FILE" && [ "${#lines[@]}" = 1 ] \
+     && [[ "${lines[0]}" =~ ^([A-Za-z0-9_.-]{1,30})\ (sha256:[0-9a-f]{64})$ ]] && [ "${BASH_REMATCH[1]}" = "$RB_RID" ]; then
+    DBQ_REF="${RB_REPO[backend]}:dbcheck-$RB_RID"
+    DBQ_ID="${BASH_REMATCH[2]}"
+  else
+    DBQ_REF="${RB_REPO[backend]}:rb-$RB_RID"
+    DBQ_ID="${RB_ID[backend]}"
+  fi
+  [ "$(image_id "$DBQ_REF" || true)" = "$DBQ_ID" ]
+}
+
+# compose_db_state：用 compose 的 backend（compose 的 DSN）、但 image 換成 DBQ_REF（暫時的 override 檔，pull_policy never），
+# 唯讀跑 -migrate=status，印出「實例識別 版本指紋」。先 grep 執行檔確認認得 -migrate（⛔ 不執行舊的 binary：不解析參數的版本會直接啟動整個服務）；
+# 不認得、失敗、逾時、格式不對都回 1（⛔ 不猜）
+compose_db_state() {
+  local out inst fp rc=0 ov="$SCRIPT_DIR/.deploy-dbcheck-$$.yml"
+  local dc=(docker compose -f "$STACK_COMPOSE_FILE" -f "$ov" --project-directory "$PROJECT_DIR")
+  printf 'services:\n  backend:\n    image: %s\n    pull_policy: never\n' "$DBQ_REF" > "$ov" 2>/dev/null || { rm -f -- "$ov"; return 1; }
+  if timeout "$CHECK_CONFIG_TIMEOUT_SEC" "${dc[@]}" run --rm --no-deps -T --entrypoint grep backend -qF migrate-statement-timeout ./trading-backend \
+       >/dev/null 2>&1; then
+    out="$(timeout "$CHECK_CONFIG_TIMEOUT_SEC" "${dc[@]}" run --rm --no-deps -T backend ./trading-backend -migrate=status 2>/dev/null)" || rc=1
+  else
+    rc=1
+  fi
+  rm -f -- "$ov" 2>/dev/null || true
+  [ "$rc" = 0 ] || return 1
+  # 查完再核對一次：查詢期間 DBQ_REF 被改掉的話⛔ 不採信
+  [ "$(image_id "$DBQ_REF" || true)" = "$DBQ_ID" ] || return 1
+  inst="$(status_field "$out" instance)" || return 1
+  fp="$(status_field "$out" fingerprint)" || return 1
+  valid_instance "$inst" && valid_fp "$fp" || return 1
+  printf '%s %s\n' "$inst" "$fp"
+}
+
+# check_compose_db：一般 --rollback 用——compose 的 backend 實際連到的 DB 也要等於回滾清單記的（實作複審第四輪：
+# 只查 DB_CONTAINER 的話，compose 的 DSN 改指到別的 DB 時看不出來）；不符或無法確認時印出原因、回 1
+check_compose_db() {
+  local st inst fp want
+  dbcheck_image || { echo "查 DB 用的 backend image $DBQ_REF 不存在或 ID 跟紀錄的 $(short_id "$DBQ_ID") 不同，無法確認 compose 的 backend 實際連到的 DB"; return 1; }
+  st="$(compose_db_state)" || { echo "無法確認 compose 的 backend 實際連到的 DB（用 $DBQ_REF 查：image 不認得 -migrate、-migrate=status 失敗或逾時、輸出格式不對）"; return 1; }
+  read -r inst fp <<<"$st"
+  want="$(expected_db_fp)"
+  [ "$inst" = "$RB_DBINST" ] || { echo "compose 的 backend 連到的 DB 實例識別（$inst）跟回滾清單記的（$RB_DBINST）不同"; return 1; }
+  [ "$fp" = "$want" ] || { echo "compose 的 backend 連到的 DB 的 migration 版本指紋（${fp:0:12}…）跟預期的（${want:0:12}…）不同"; return 1; }
+}
+
+# read_manifest 檔案：驗證回滾清單的格式（run_id 一行＋三個服務各一行、順序固定＋db 一行），填 RB_RID、RB_REPO、RB_ID、RB_DBINST、RB_DBFP；不符回 1
+read_manifest() {
+  local lines i svc
+  [ -f "$1" ] || return 1
+  mapfile -t lines < "$1" || return 1
+  [ "${#lines[@]}" = 5 ] || return 1
+  [ "$(tail -c 1 "$1" | od -An -tx1 | tr -d ' ')" = 0a ] || return 1
+  [[ "${lines[0]}" =~ ^run_id\ ([A-Za-z0-9_.-]{1,30})$ ]] || return 1
+  RB_RID="${BASH_REMATCH[1]}"
+  for i in 0 1 2; do
+    svc="${RB_SERVICES[$i]}"
+    [[ "${lines[$((i + 1))]}" =~ ^([a-z-]+)\ ([A-Za-z0-9_./:-]+)\ (sha256:[0-9a-f]{64})$ ]] || return 1
+    [ "${BASH_REMATCH[1]}" = "$svc" ] || return 1
+    RB_REPO[$svc]="${BASH_REMATCH[2]}"
+    RB_ID[$svc]="${BASH_REMATCH[3]}"
+  done
+  [[ "${lines[4]}" =~ ^db\ ([0-9]+[|][A-Za-z0-9_.-]+[|][0-9]+[|][0-9]{20})\ ([0-9a-f]{64})$ ]] || return 1
+  RB_DBINST="${BASH_REMATCH[1]}"
+  RB_DBFP="${BASH_REMATCH[2]}"
+}
+
+# check_manifest_tags：回滾清單的 image 名稱要等於 compose 推出來的、每個 rb-<run_id> 標籤都存在且 ID 等於清單；不符時印出原因、回 1
+check_manifest_tags() {
+  local svc
+  for svc in "${RB_SERVICES[@]}"; do
+    if [ "${RB_REPO[$svc]}" != "${IMG_REPO[$svc]}" ]; then
+      echo "回滾清單的 $svc image 名稱 ${RB_REPO[$svc]} 跟 compose 推出來的 ${IMG_REPO[$svc]} 不同"
+      return 1
+    fi
+    if [ "$(image_id "${RB_REPO[$svc]}:rb-$RB_RID" || true)" != "${RB_ID[$svc]}" ]; then
+      echo "回滾標籤 ${RB_REPO[$svc]}:rb-$RB_RID 不存在或 ID 跟清單不同"
+      return 1
+    fi
+  done
+}
+
+# save_rollback_target：pull 之前留回滾目標（CUR_ID 由 check_live_healthy 填）。
+#   1. 三個 rb-<RUN_ID> 標籤逐一打、逐一核對；2. 寫清單暫存檔、讀回核對；3. mv -T 原子換上（只有舊的一整組或新的一整組）；
+#   4. 改 previous（給人看；--rollback 以清單為準）。任何一步失敗都停下：1～2 失敗時清單是舊的那一組，3 之後是新的一整組
+save_rollback_target() {
+  local stop="停止部署（還沒 pull、還沒 down）" svc tmp ok out
+  # T-092 複審：RUN_ID ⛔ 不能重用——rb-<RUN_ID> 已經存在、或目前的清單就是這個 RUN_ID，都在打任何標籤之前停下，
+  # 否則覆寫到一半失敗時，上一組的 rb- 標籤已經被改掉、清單卻還指著它
+  for svc in "${RB_SERVICES[@]}"; do
+    out="$(timeout -k 5 "$DOCKER_CALL_TIMEOUT_SEC" docker image ls -q --no-trunc "${IMG_REPO[$svc]}:rb-$RUN_ID" 2>/dev/null)" \
+      || die "查不到 ${IMG_REPO[$svc]}:rb-$RUN_ID 存不存在（docker 沒有回應），⛔ 沒有打標籤，$stop"
+    [ -z "$out" ] || die "RUN_ID $RUN_ID 已經用過（${IMG_REPO[$svc]}:rb-$RUN_ID 已經存在），⛔ 不覆寫既有的回滾標籤，$stop"
+  done
+  if [ -e "$ROLLBACK_FILE" ] && read_manifest "$ROLLBACK_FILE" && [ "$RB_RID" = "$RUN_ID" ]; then
+    die "RUN_ID $RUN_ID 已經用過（目前的回滾清單就是它），⛔ 沒有打標籤，$stop"
+  fi
+  for svc in "${RB_SERVICES[@]}"; do
+    tag_to "${CUR_ID[$svc]}" "${IMG_REPO[$svc]}:rb-$RUN_ID" \
+      || die "打回滾標籤 ${IMG_REPO[$svc]}:rb-$RUN_ID 失敗；回滾清單⛔ 沒有改（仍是上一組），$stop"
+  done
+  # 發布清單之前重新核對整組 rb- 標籤（逐一打的時候核對過，但前面的可能在打後面的期間被改掉）
+  for svc in "${RB_SERVICES[@]}"; do
+    [ "$(image_id "${IMG_REPO[$svc]}:rb-$RUN_ID" || true)" = "${CUR_ID[$svc]}" ] \
+      || die "重新核對 rb-$RUN_ID 時 $svc 的標籤跟正在跑的 image 不同；回滾清單⛔ 沒有改（仍是上一組），$stop"
+  done
+  # 回滾清單也記下這時 DB 的實例識別與版本指紋（一般 --rollback 換 image 之前要核對；實作複審第三輪）
+  DB0_INST="$(script_instance)" || die "用 DB_CONTAINER 查不到實例識別（留回滾目標時），⛔ 沒有寫回滾清單（仍是上一組），$stop"
+  DB0_FP="$(script_fingerprint)" || die "用 DB_CONTAINER 查不到 migration 版本指紋，⛔ 沒有寫回滾清單（仍是上一組），$stop"
+  tmp="$ROLLBACK_FILE.$RUN_ID.tmp"
+  ok=0
+  if { printf 'run_id %s\n' "$RUN_ID"
+       for svc in "${RB_SERVICES[@]}"; do printf '%s %s %s\n' "$svc" "${IMG_REPO[$svc]}" "${CUR_ID[$svc]}"; done
+       printf 'db %s %s\n' "$DB0_INST" "$DB0_FP"
+     } > "$tmp" 2>/dev/null && read_manifest "$tmp" && [ "$RB_RID" = "$RUN_ID" ] && [ "$RB_DBINST" = "$DB0_INST" ] && [ "$RB_DBFP" = "$DB0_FP" ]; then
+    ok=1
+    for svc in "${RB_SERVICES[@]}"; do [ "${RB_ID[$svc]}" = "${CUR_ID[$svc]}" ] || ok=0; done
+  fi
+  if [ "$ok" != 1 ] || ! mv -f -T -- "$tmp" "$ROLLBACK_FILE" 2>/dev/null; then
+    rm -f -- "$tmp" 2>/dev/null || true
+    die "寫回滾清單 $ROLLBACK_FILE 失敗；清單⛔ 沒有改（仍是上一組），$stop"
+  fi
+  echo "==> 回滾清單：run_id $RUN_ID（$(ids_line CUR_ID)）"
+  for svc in "${RB_SERVICES[@]}"; do
+    tag_to "${CUR_ID[$svc]}" "${IMG_REPO[$svc]}:previous" \
+      || die "改 ${IMG_REPO[$svc]}:previous 失敗（回滾清單已經是這一組，--rollback 以清單為準；previous 只給人看），$stop"
+  done
+}
+
+# read_marker：讀未完成標記。回 0＝沒有標記；1＝讀得懂（填 MK_KIND、MK_PHASE、MK_RID）；2＝讀不懂（未知的種類或階段、格式不對）
+# 內容是一行：deploy stopped|migrating|starting RUN_ID，或 rollback RUN_ID
+read_marker() {
+  local line
+  MK_KIND=""; MK_PHASE=""; MK_RID=""
+  if [ ! -e "$INCOMPLETE_FILE" ] && [ ! -L "$INCOMPLETE_FILE" ]; then return 0; fi
+  [ -f "$INCOMPLETE_FILE" ] && [ -r "$INCOMPLETE_FILE" ] || return 2
+  [ "$(wc -l < "$INCOMPLETE_FILE")" = 1 ] || return 2
+  line="$(cat "$INCOMPLETE_FILE")" || return 2
+  if [[ "$line" =~ ^deploy\ (stopped|migrating|starting)\ ([A-Za-z0-9_.-]{1,30})$ ]]; then
+    MK_KIND=deploy; MK_PHASE="${BASH_REMATCH[1]}"; MK_RID="${BASH_REMATCH[2]}"
+  elif [[ "$line" =~ ^rollback\ ([A-Za-z0-9_.-]{1,30})$ ]]; then
+    MK_KIND=rollback; MK_RID="${BASH_REMATCH[1]}"
+  else
+    return 2
+  fi
+  return 1
+}
+marker_desc() { printf '%s' "$MK_KIND${MK_PHASE:+ $MK_PHASE} $MK_RID"; }
+# migrating 時的復原順序（T-087 第五節）：先停 migrator、再核對或還原 schema、最後才啟動舊容器
+migrating_steps() {
+  printf '%s' "照順序處理——1. ./deploy.sh --confirm-migrator-stopped $1（確認 migrator 已停止）；2. 用 -migrate=status 查最後成功的版本、對照實際 schema；3. 不相容或有部分變更就照部署手冊從備份還原到乾淨的 DB；4. 確認舊 image 相容後 ./deploy.sh --rollback --schema-checked $1"
+}
+# marker_hint：未完成標記存在時的下一步
+marker_hint() {
+  if [ "$MK_PHASE" = migrating ]; then
+    printf 'migration 套到一半，%s' "$(migrating_steps "$MK_RID")"
+  else
+    printf '先 ./deploy.sh --rollback，或人工確認現況後 ./deploy.sh --clear-incomplete %s' "$MK_RID"
+  fi
+}
+
+# write_marker 內容：先寫暫存檔、mv -T 原子換上，再讀回核對；失敗回 1
+write_marker() {
+  local tmp="$INCOMPLETE_FILE.$RUN_ID.tmp"
+  if printf '%s\n' "$1" > "$tmp" 2>/dev/null && mv -f -T -- "$tmp" "$INCOMPLETE_FILE" 2>/dev/null \
+     && [ "$(cat "$INCOMPLETE_FILE" 2>/dev/null)" = "$1" ]; then
+    return 0
+  fi
+  rm -f -- "$tmp" 2>/dev/null || true
+  return 1
+}
+clear_marker() {
+  rm -f -- "$INCOMPLETE_FILE" 2>/dev/null || true
+  [ ! -e "$INCOMPLETE_FILE" ] && [ ! -L "$INCOMPLETE_FILE" ]
+}
+
+# wait_backend_ready 動作 提示：backend readiness（「container 內打 /health 拿到成功回應」而且「RestartCount 是 0」）。
+# 上限是**總截止時間**（READY_TIMEOUT_SEC），⛔ 不是檢查次數：每個 docker 呼叫都用 timeout 包住，
+# 單次上限取 READY_REQUEST_TIMEOUT_SEC 與剩餘時間較小的那個；wget 自己也帶 -T。
+# 請求卡住或回應緩慢時，最多超過總上限約 1 秒（SECONDS 的精度），⛔ 不會在截止之後才回報成功。
+wait_backend_ready() {
+  local what="$1" hint="$2" deadline t checks=0 cid restarts
+  echo "==> 等 backend ready（最多 ${READY_TIMEOUT_SEC} 秒）"
+  deadline=$((SECONDS + READY_TIMEOUT_SEC))
+  remaining() {
+    local r=$((deadline - SECONDS))
+    [ "$r" -gt 0 ] || r=0
+    if [ "$r" -gt "$1" ]; then echo "$1"; else echo "$r"; fi
+  }
+  while :; do
+    t="$(remaining "$READY_REQUEST_TIMEOUT_SEC")"
+    [ "$t" -gt 0 ] || break
+    checks=$((checks + 1))
+    cid="$(timeout "$t" "${COMPOSE[@]}" ps -q backend 2>/dev/null || true)"
+    if [ -n "$cid" ]; then
+      t="$(remaining "$READY_REQUEST_TIMEOUT_SEC")"
+      [ "$t" -gt 0 ] || break
+      restarts="$(timeout "$t" docker inspect -f '{{.RestartCount}}' "$cid" 2>/dev/null || echo "?")"
+      if [ "$restarts" != "0" ] && [ "$restarts" != "?" ]; then
+        die "backend 重啟過（RestartCount $restarts），${what}失敗；看 log：docker compose logs --tail 200 backend（⛔ 沒有自動回滾）。$hint"
+      fi
+      t="$(remaining "$READY_REQUEST_TIMEOUT_SEC")"
+      [ "$t" -gt 0 ] || break
+      if timeout "$t" "${COMPOSE[@]}" exec -T backend wget -q -T "$t" -O /dev/null http://127.0.0.1:8080/health >/dev/null 2>&1; then
+        # 成功回應之後再確認一次：沒有重啟過、而且還在截止時間之內
+        t="$(remaining "$READY_REQUEST_TIMEOUT_SEC")"
+        [ "$t" -gt 0 ] || break
+        restarts="$(timeout "$t" docker inspect -f '{{.RestartCount}}' "$cid" 2>/dev/null || echo "?")"
+        if [ "$restarts" = "0" ] && [ "$SECONDS" -le "$deadline" ]; then
+          echo "==> backend ready：/health 正常、RestartCount 0（第 $checks 次確認）"
+          return 0
+        fi
+        [ "$restarts" = "?" ] || die "backend 重啟過（RestartCount $restarts），${what}失敗（⛔ 沒有自動回滾）。$hint"
+      fi
+    fi
+    t="$(remaining "$READY_INTERVAL_SEC")"
+    [ "$t" -gt 0 ] || break
+    sleep "$t"
+  done
+  die "等了 ${READY_TIMEOUT_SEC} 秒 backend 還沒 ready（確認 $checks 次），${what}失敗；看 log：docker compose logs --tail 200 backend（⛔ 沒有自動回滾）。$hint"
+}
+
+# final_check 動作 提示：部署與回滾共用的最終檢查（EXPECT_ID 是三個服務預期的 image ID）。
+#   backend readiness → python-server 的 /health（總上限 PY_READY_TIMEOUT_SEC）→ 三個容器都 running、RestartCount 0、image 等於預期。
+# 失敗就停下（帶提示）；⛔ 不做其他動作
+final_check() {
+  local what="$1" hint="$2" deadline r t svc s cid st rc img
+  wait_backend_ready "$what" "$hint"
+  echo "==> 等 python-server ready（最多 ${PY_READY_TIMEOUT_SEC} 秒）"
+  deadline=$((SECONDS + PY_READY_TIMEOUT_SEC))
+  while :; do
+    r=$((deadline - SECONDS))
+    [ "$r" -gt 0 ] || die "等了 ${PY_READY_TIMEOUT_SEC} 秒 python-server 的 /health 還沒正常（從 backend 容器打），${what}失敗；看 log：docker compose logs --tail 200 python-server（⛔ 沒有自動回滾）。$hint"
+    t="$READY_REQUEST_TIMEOUT_SEC"; [ "$t" -le "$r" ] || t="$r"
+    if py_health "$t"; then break; fi
+    r=$((deadline - SECONDS))
+    [ "$r" -gt 0 ] || continue
+    t="$READY_INTERVAL_SEC"; [ "$t" -le "$r" ] || t="$r"
+    sleep "$t"
+  done
+  echo "==> python-server ready：/health 正常"
+  for svc in "${RB_SERVICES[@]}"; do
+    s="$(svc_state "$svc")" || die "$svc $s，${what}失敗（⛔ 沒有自動回滾）。$hint"
+    read -r cid st rc img <<<"$s"
+    [ "$st" = running ] || die "$svc 的容器是 $st（⛔ 不是 running），${what}失敗（⛔ 沒有自動回滾）。$hint"
+    [ "$rc" = 0 ] || die "$svc 重啟過（RestartCount $rc），${what}失敗；看 log：docker compose logs --tail 200 $svc（⛔ 沒有自動回滾）。$hint"
+    [ "$img" = "${EXPECT_ID[$svc]}" ] || die "$svc 的容器跑的 image $(short_id "$img") 不是預期的 $(short_id "${EXPECT_ID[$svc]}")，${what}失敗（⛔ 沒有自動回滾）。$hint"
+  done
+  echo "==> 最終檢查通過：三個容器都 running、RestartCount 0、image 是 $(ids_line EXPECT_ID)"
+}
+
+# preflight_rollback：--preflight 的唯讀檢查（⛔ 不拿鎖、⛔ 不打標籤、⛔ 不寫檔）
+preflight_rollback() {
+  local rc=0 svc warn=""
+  read_marker || rc=$?
+  case "$rc" in
+    1) die "上一次的 $(marker_desc) 沒有完成（未完成標記 $INCOMPLETE_FILE）：$(marker_hint)；preflight 沒有通過" ;;
+    2) die "未完成標記 $INCOMPLETE_FILE 讀不懂（⛔ 不猜），請人工查明；preflight 沒有通過" ;;
+  esac
+  resolve_images || die "推不出三個服務的 image 名稱（docker compose config --images），preflight 沒有通過"
+  check_live_healthy "preflight 沒有通過"
+  # 部署時回滾清單要記的 DB 狀態：現在就查一次（換檔前在 live 上驗證 APPLIED_SQL 查得到）
+  DB0_INST="$(script_instance)" || die "用 DB_CONTAINER 查不到 DB 的實例識別，preflight 沒有通過"
+  DB0_FP="$(script_fingerprint)" || die "用 DB_CONTAINER 查不到 migration 版本指紋（APPLIED_SQL），preflight 沒有通過"
+  echo "==> DB：實例識別 $DB0_INST、migration 版本指紋 ${DB0_FP:0:12}…"
+  echo "==> 回滾目標：部署時會把正在跑的 image 標成 rb-<RUN_ID> 與 previous（$(ids_line CUR_ID)）"
+  if [ ! -e "$ROLLBACK_FILE" ]; then
+    echo "==> ⚠️ 還沒有回滾清單（第一次用這版 deploy.sh 部署時才會建立；在那之前 --rollback ⛔ 沒有目標）"
+  elif ! read_manifest "$ROLLBACK_FILE"; then
+    echo "==> ⚠️ 回滾清單 $ROLLBACK_FILE 讀不懂：--rollback 現在⛔ 不能用（下一次部署會換上新的一整組）"
+  elif ! warn="$(check_manifest_tags)"; then
+    echo "==> ⚠️ $warn：--rollback 現在⛔ 不能用（下一次部署會換上新的一整組）"
+  else
+    echo "==> 目前的回滾清單：run_id $RB_RID（$(ids_line RB_ID)）"
+    if warn="$(check_db_matches)"; then
+      echo "==> DB 核對（DB_CONTAINER）：實例識別與 migration 版本指紋都跟回滾清單記的相同；compose 的 backend 實際連到的 DB 還沒核對（preflight ⛔ 不跑 compose，一般 --rollback 時才核對）"
+    else
+      echo "==> ⚠️ $warn：一般 --rollback 會被擋下，要人工核對 schema 後用 --rollback --schema-checked $RB_RID"
+    fi
+    for svc in "${RB_SERVICES[@]}"; do
+      if [ "$(image_id "${RB_REPO[$svc]}:previous" || true)" != "${RB_ID[$svc]}" ]; then
+        echo "==> ⚠️ ${RB_REPO[$svc]}:previous 跟回滾清單不一致（--rollback 以清單為準；人工回滾改用 rb-$RB_RID）"
+      fi
+    done
+  fi
+}
+
+# do_rollback：./deploy.sh --rollback [--schema-checked RUN_ID]。照回滾清單把三個服務換回上一版（⛔ 不碰 DB、⛔ 不回退 git）
+do_rollback() {
+  local stop="停止回滾（⛔ 沒有改任何標籤、⛔ 沒有 up）" svc s cid st rc img fast=1 mrc=0 why
+  take_lock "$stop"
+  echo "==> 回滾：部署鎖 $LOCK_FILE"
+  resolve_images || die "推不出三個服務的 image 名稱（docker compose config --images），$stop"
+  [ -e "$ROLLBACK_FILE" ] || die "沒有回滾清單 $ROLLBACK_FILE（還沒用這版 deploy.sh 部署過？），$stop；改用部署手冊的人工程序"
+  read_manifest "$ROLLBACK_FILE" || die "回滾清單 $ROLLBACK_FILE 讀不懂（格式不對），$stop；請人工查明"
+  why="$(check_manifest_tags)" || die "$why，$stop"
+  echo "==> 回滾清單：run_id $RB_RID（$(ids_line RB_ID)）"
+  read_marker || mrc=$?
+  if [ -n "$SCHEMA_CHECKED" ]; then
+    # 人工核對過 schema 之後的回滾：RUN_ID 要等於回滾清單；標記要不是沒有、就是讀得懂而且同一個 RUN_ID（任何階段）
+    if [ "$SCHEMA_CHECKED" != "$RB_RID" ]; then
+      die "--schema-checked $SCHEMA_CHECKED 跟回滾清單的 run_id $RB_RID 不同（未完成標記⛔ 沒有改），$stop"
+    fi
+    case "$mrc" in
+      0) ;;
+      2) die "未完成標記 $INCOMPLETE_FILE 讀不懂（未知的種類或階段、格式不對；原標記⛔ 沒有改），$stop；請人工查明" ;;
+      1) [ "$MK_RID" = "$RB_RID" ] || die "未完成標記（$(marker_desc)）的 RUN_ID 跟回滾清單的 $RB_RID 不同（原標記⛔ 沒有改），$stop；請人工查明" ;;
+    esac
+    echo "==> --schema-checked：在部署鎖內再做一次停止確認（⛔ 不核對 DB：由操作者核對過）"
+    confirm_migrator_stopped "$SCHEMA_CHECKED"
+  else
+    case "$mrc" in
+      0) ;;
+      2) die "未完成標記 $INCOMPLETE_FILE 讀不懂（未知的種類或階段、格式不對；原標記⛔ 沒有改），$stop；請人工查明" ;;
+      1) if [ "$MK_PHASE" = migrating ]; then
+           die "上一次部署的 migration 套到一半（deploy migrating $MK_RID）：⛔ 不換 image。$(migrating_steps "$MK_RID")（未完成標記⛔ 沒有改）"
+         fi ;;
+    esac
+  fi
+  if [ "$mrc" = 1 ] && [ "$MK_RID" != "$RB_RID" ]; then
+    die "未完成標記（$(marker_desc)）的 RUN_ID 跟回滾清單的 $RB_RID 不同（原標記⛔ 沒有改），$stop；請人工查明"
+  fi
+  # 一般回滾：改任何標籤之前，目前 DB 的實例識別與版本指紋要等於回滾清單記的（套用成功過就是套用後的）。
+  # 腳本（DB_CONTAINER）與 compose 的 backend（compose 的 DSN）兩邊都要核對：只查一邊的話，另一邊指到別的 DB 時看不出來。
+  # 不符或無法確認：⛔ 不換 image，改走人工核對（實作複審第三、四輪）
+  if [ -z "$SCHEMA_CHECKED" ]; then
+    local manual="請人工核對 compose 的 DSN 與 schema（-migrate=status、實際的表與欄位），確認舊 image 相容之後 ./deploy.sh --rollback --schema-checked $RB_RID"
+    why="$(check_db_matches)" || die "$why：⛔ 不換 image（未完成標記⛔ 沒有改）。$manual"
+    why="$(check_compose_db)" || die "$why：⛔ 不換 image（未完成標記⛔ 沒有改）。$manual"
+    echo "==> DB 核對：腳本與 compose 的 backend 看到的 DB，實例識別與 migration 版本指紋都跟回滾清單記的相同"
+  fi
+  # 第一次改 latest 之前就寫標記：回滾做到一半失敗時，下一次部署會被擋住、⛔ 不會把半回滾的狀態存成回滾目標
+  write_marker "rollback $RB_RID" || die "寫不進未完成標記 $INCOMPLETE_FILE，$stop"
+  for svc in "${RB_SERVICES[@]}"; do
+    if ! s="$(svc_state "$svc")"; then fast=0; break; fi
+    read -r cid st rc img <<<"$s"
+    # 快速路徑只限三個都 running、RestartCount 0、image 等於清單；重啟過的容器要重建，RestartCount 才會歸零
+    if [ "$st" != running ] || [ "$rc" != 0 ] || [ "$img" != "${RB_ID[$svc]}" ]; then fast=0; break; fi
+  done
+  local undone="回滾沒有完成（未完成標記 rollback $RB_RID 保留，下一次部署會被擋下）；查明之後可以再跑 ./deploy.sh --rollback"
+  for svc in "${RB_SERVICES[@]}"; do
+    tag_to "${RB_ID[$svc]}" "${IMG_REF[$svc]}" || die "把 ${IMG_REF[$svc]} 改回清單的 ID 失敗；$undone"
+  done
+  echo "==> latest 已改回回滾清單的 image"
+  if [ "$fast" = 1 ]; then
+    echo "==> 三個容器都已經在跑回滾清單的 image：只改 latest、⛔ 不重建"
+  else
+    echo "==> up -d --no-build --force-recreate"
+    compose up -d --no-build --force-recreate || die "up 失敗；服務可能有部分是停的。$undone"
+  fi
+  for svc in "${RB_SERVICES[@]}"; do EXPECT_ID[$svc]="${RB_ID[$svc]}"; done
+  final_check "回滾" "$undone"
+  clear_marker || die "回滾的最終檢查通過，但刪不掉未完成標記 $INCOMPLETE_FILE；確認後 ./deploy.sh --clear-incomplete $RB_RID"
+  echo "==> 回滾完成：三個服務都是回滾清單 run_id $RB_RID 的 image（⛔ 沒有動 DB）"
+  echo "==> ⚠️ build 目錄還在新的 commit：下一次部署之前，先在 $DEPLOY_BRANCH 上 revert 那次變更，否則會再部署同一版"
+}
+
+# do_clear：./deploy.sh --clear-incomplete RUN_ID。人工確認現況之後解除未完成標記（⛔ 不碰容器與標籤）
+do_clear() {
+  local stop="⛔ 沒有解除標記" mrc=0 svc s cid st rc img
+  take_lock "$stop"
+  read_marker || mrc=$?
+  case "$mrc" in
+    0) die "沒有未完成標記（$INCOMPLETE_FILE），⛔ 不需要解除" ;;
+    2) die "未完成標記 $INCOMPLETE_FILE 讀不懂（未知的種類或階段、格式不對），$stop；請人工查明" ;;
+  esac
+  if [ "$MK_PHASE" = migrating ]; then
+    die "migration 套到一半（deploy migrating $MK_RID）：⛔ 不能用 --clear-incomplete 解除（會繞過停止確認與 schema 核對）。$(migrating_steps "$MK_RID")"
+  fi
+  [ "$MK_RID" = "$CLEAR_ID" ] || die "未完成標記是「$(marker_desc)」，RUN_ID 跟 $CLEAR_ID 不同，$stop"
+  echo "==> 三個服務目前的狀態（唯讀）"
+  for svc in "${RB_SERVICES[@]}"; do
+    if s="$(svc_state "$svc")"; then
+      read -r cid st rc img <<<"$s"
+      echo "  $svc：$st、RestartCount $rc、image $(short_id "$img")"
+    else
+      echo "  $svc：$s"
+    fi
+  done
+  clear_marker || die "刪不掉未完成標記 $INCOMPLETE_FILE"
+  echo "==> 已解除未完成標記（$(marker_desc)）"
+}
+
 # ── 1. preflight（都在 git pull 之前）────────────────────────
 echo "==> preflight"
 # 查回測用的 DB 設定：佔位值或空字串、不允許的字元 → 停下（⛔ 不呼叫 docker；值會拼進 docker 的參數）
@@ -435,18 +1009,28 @@ if ! { [[ "$MIGRATE_LOCK_TIMEOUT" =~ ^[1-9][0-9]*(ms|s|m)$ ]] && [[ "$MIGRATE_ST
 fi
 [[ "$TRIAL_PG_IMAGE" =~ ^[A-Za-z0-9_.:/@-]+$ ]] || die "TRIAL_PG_IMAGE 的格式不對，停止部署（還沒 pull、還沒 down）"
 [[ "$RUN_ID" =~ ^[A-Za-z0-9_.-]{1,30}$ ]] || die "RUN_ID 的格式不對，停止部署（還沒 pull、還沒 down）"
-if [ -n "$CONFIRM_ONLY" ]; then
-  [[ "$CONFIRM_ONLY" =~ ^[A-Za-z0-9_.-]{1,30}$ ]] || die "RUN_ID 的格式不對"
+if [ "$OP" = confirm ]; then
+  valid_run_id "$CONFIRM_ONLY" || die "RUN_ID 的格式不對"
   command -v timeout >/dev/null 2>&1 || die "找不到 timeout 指令（coreutils）"
+  # T-092：跟部署、回滾拿同一把鎖（⛔ 不跟它們同時操作 migrator 與 DB 連線）
+  take_lock "⛔ 沒有做停止確認"
   confirm_migrator_stopped "$CONFIRM_ONLY"
   exit 0
 fi
-case "$BACKUP_DIR" in /path/to/*|"") die "先填 BACKUP_DIR（deploy.sh 開頭的「要填的值」），停止部署（還沒 pull、還沒 down）" ;; esac
-if ! { [ -d "$BACKUP_DIR" ] && [ -w "$BACKUP_DIR" ]; }; then die "BACKUP_DIR=$BACKUP_DIR 不存在或不能寫入，停止部署（還沒 pull、還沒 down）"; fi
-[ "$(stat -c %a "$BACKUP_DIR")" = 700 ] || die "BACKUP_DIR 的權限必須是 700，停止部署（還沒 pull、還沒 down）"
+# --rollback／--clear-incomplete（T-092）⛔ 不查 BACKUP_DIR、git、回測與 JWT：回滾要在最糟的情況下也能用，設定沒變
+if [ "$OP" = deploy ] || [ "$OP" = preflight ]; then
+  case "$BACKUP_DIR" in /path/to/*|"") die "先填 BACKUP_DIR（deploy.sh 開頭的「要填的值」），停止部署（還沒 pull、還沒 down）" ;; esac
+  if ! { [ -d "$BACKUP_DIR" ] && [ -w "$BACKUP_DIR" ]; }; then die "BACKUP_DIR=$BACKUP_DIR 不存在或不能寫入，停止部署（還沒 pull、還沒 down）"; fi
+  [ "$(stat -c %a "$BACKUP_DIR")" = 700 ] || die "BACKUP_DIR 的權限必須是 700，停止部署（還沒 pull、還沒 down）"
+fi
+if ! { [[ "$DOCKER_CALL_TIMEOUT_SEC" =~ ^[1-9][0-9]*$ ]] && [[ "$PY_READY_TIMEOUT_SEC" =~ ^[1-9][0-9]*$ ]]; }; then
+  die "DOCKER_CALL_TIMEOUT_SEC／PY_READY_TIMEOUT_SEC 要是正整數，停止（還沒 pull、還沒 down）"
+fi
 # readiness 用 timeout 限制每次請求（coreutils；⛔ 不能缺，否則一個卡住的請求就沒有上限）
 command -v timeout >/dev/null 2>&1 || die "找不到 timeout 指令（coreutils），停止部署（還沒 down）"
 command -v flock >/dev/null 2>&1 || die "找不到 flock 指令（util-linux；部署互斥要用），停止部署（還沒 down）"
+command -v sha256sum >/dev/null 2>&1 || die "找不到 sha256sum 指令（coreutils；核對 DB 的版本指紋要用），停止（還沒 down）"
+if [ "$OP" = deploy ] || [ "$OP" = preflight ]; then
 if ! git -C "$PROJECT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   die "$PROJECT_DIR 不是 git checkout，停止部署（還沒 down）"
 fi
@@ -462,6 +1046,7 @@ if ! dirty="$(git -C "$PROJECT_DIR" status --porcelain --untracked-files=no)"; t
 fi
 if [ -n "$dirty" ]; then
   die "$PROJECT_DIR 有本機修改（build 目錄⛔ 不能改檔案），停止部署（還沒 down）"
+fi
 fi
 
 [ -f "$STACK_COMPOSE_FILE" ] || die "找不到 $STACK_COMPOSE_FILE，停止部署（還沒 down）"
@@ -508,6 +1093,14 @@ case $rc in
   *) die "讀不到 $REDIS_ENV_FILE，停止部署（還沒 down）" ;;
 esac
 
+# T-092：--rollback、--clear-incomplete 到這裡為止（compose 需要的 compose.yml、.env、env_file 都查過了）
+case "$OP" in
+  rollback) do_rollback; exit 0 ;;
+  clear) do_clear; exit 0 ;;
+  deploy|preflight) ;;
+  *) die "內部錯誤：操作模式不明（$OP）" ;;
+esac
+
 # 回測的 pending／running（第一次）：preflight 的最後、JWT 檢查之前，所以 --preflight 也會跑到。最早擋下，什麼都還沒動。
 check_backtests "還沒 pull、還沒 down"
 
@@ -544,19 +1137,32 @@ case "${st[1]}" in
   *) die "檢查 AUTH_JWT_SECRET 時發生錯誤，停止部署（還沒 down）" ;;
 esac
 
-# --preflight：只跑上面兩步（含第一次回測檢查，加上讀 MemAvailable），⛔ 不 pull、⛔ 不 build、⛔ 不 down。
+# --preflight：只跑上面兩步（含第一次回測檢查，加上讀 MemAvailable）與回滾目標的唯讀檢查（T-092），
+# ⛔ 不 pull、⛔ 不 build、⛔ 不 down、⛔ 不打標籤、⛔ 不拿鎖。
 # 用途：換上新的 deploy.sh 之前，先用暫存檔名放在 scripts 目錄試跑（SCRIPT_DIR 由腳本位置決定）。
 if [ "$PREFLIGHT_ONLY" = 1 ]; then
+  preflight_rollback
   avail="$(awk '/^MemAvailable:/ { print int($2 / 1024) }' "$MEMINFO_FILE" 2>/dev/null || true)"
   echo "==> preflight 通過（⛔ 沒有 pull、build、down）；MemAvailable ${avail:-?}MiB，build 的下限 ${MIN_MEM_AVAILABLE_MB}MiB"
   exit 0
 fi
 
-# ── 3. 更新 build 目錄 ────────────────────────────────────────
-# 部署互斥（T-087 review）：pull／build 之前取得同一個部署目標（scripts 目錄）的鎖；拿不到就停下（⛔ 不等）。鎖跟著程序，結束就放掉
-exec 9>>"$LOCK_FILE" || die "開不了鎖檔 $LOCK_FILE，停止部署（還沒 pull、還沒 down）"
-flock -n 9 || die "另一個 deploy.sh 正在部署同一個目標（$LOCK_FILE），停止部署（還沒 pull、還沒 down）"
+# ── 3. 部署鎖、留回滾目標、更新 build 目錄 ──────────────────
+# 部署互斥（T-087 review）：留回滾目標與 pull／build 之前取得同一個部署目標（scripts 目錄）的鎖；拿不到就停下（⛔ 不等）。
+# 鎖跟著程序，結束就放掉
+take_lock "停止部署（還沒 pull、還沒 down）"
 echo "==> 部署鎖：$LOCK_FILE（run_id $RUN_ID）"
+# T-092：上一次部署或回滾沒有完成（未完成標記還在）就停下，⛔ 不把沒上線成功的 image 存成回滾目標
+mrc=0
+read_marker || mrc=$?
+case "$mrc" in
+  1) die "上一次的 $(marker_desc) 沒有完成（未完成標記 $INCOMPLETE_FILE）：$(marker_hint)；停止部署（還沒 pull、還沒 down，回滾清單⛔ 沒有改）" ;;
+  2) die "未完成標記 $INCOMPLETE_FILE 讀不懂（⛔ 不猜），請人工查明；停止部署（還沒 pull、還沒 down，回滾清單⛔ 沒有改）" ;;
+esac
+# 留回滾目標：三個服務都健康才打標籤（rb-<RUN_ID> → 清單原子換上 → previous）
+resolve_images || die "推不出三個服務的 image 名稱（docker compose config --images），停止部署（還沒 pull、還沒 down）"
+check_live_healthy "停止部署（還沒 pull、還沒 down）"
+save_rollback_target
 echo "==> git pull --ff-only origin $DEPLOY_BRANCH"
 if ! git -C "$PROJECT_DIR" pull --ff-only origin "$DEPLOY_BRANCH"; then
   die "git pull 失敗（只允許 fast-forward），停止部署（還沒 down）"
@@ -609,6 +1215,7 @@ esac
 # ── 5a～5c. migration（停機前；T-087）───────────────────────
 # 5a 先確認新 image 認得 -migrate（grep 執行檔裡的旗標名稱，⛔ 不執行；比照 -check-config）
 echo "==> 確認新 image 支援 -migrate"
+DBQ_ID="$(image_id "${IMG_REF[backend]}")" || die "讀不到新 backend image 的 ID，停止部署（還沒 down）"
 rc=0
 timeout "$CHECK_CONFIG_TIMEOUT_SEC" "${COMPOSE[@]}" run --rm --no-deps -T --entrypoint grep backend -qF migrate-statement-timeout ./trading-backend || rc=$?
 case "$rc" in
@@ -617,6 +1224,16 @@ case "$rc" in
   124) die "確認 -migrate 的步驟逾時（${CHECK_CONFIG_TIMEOUT_SEC} 秒），停止部署（還沒 down）" ;;
   *) die "確認 -migrate 的步驟失敗（compose run 的結束碼 $rc），停止部署（還沒 down）" ;;
 esac
+# T-092 實作複審第五輪：通過 5a 的 backend image 打固定標籤 dbcheck-<RUN_ID> 並記下 ID；一般 --rollback 用它查 compose 連到的 DB
+# （⛔ 不用 latest：回滾改過 latest、up 失敗之後重試時，latest 可能是不認得 -migrate 的舊 image）
+[ "$(image_id "${IMG_REF[backend]}" || true)" = "$DBQ_ID" ] || die "確認 -migrate 期間 ${IMG_REF[backend]} 被改掉了，停止部署（還沒 down）"
+tag_to "$DBQ_ID" "${IMG_REPO[backend]}:dbcheck-$RUN_ID" || die "打 ${IMG_REPO[backend]}:dbcheck-$RUN_ID 失敗，停止部署（還沒 down）"
+if ! { printf '%s %s\n' "$RUN_ID" "$DBQ_ID" > "$DBCHECK_FILE.$RUN_ID.tmp" 2>/dev/null \
+       && mv -f -T -- "$DBCHECK_FILE.$RUN_ID.tmp" "$DBCHECK_FILE" 2>/dev/null \
+       && [ "$(cat "$DBCHECK_FILE" 2>/dev/null)" = "$RUN_ID $DBQ_ID" ]; }; then
+  rm -f -- "$DBCHECK_FILE.$RUN_ID.tmp" 2>/dev/null || true
+  die "寫不進 $DBCHECK_FILE，停止部署（還沒 down）"
+fi
 if ! NEW_IMAGE="$(compose config --images backend 2>/dev/null)" || ! [[ "$NEW_IMAGE" =~ ^[A-Za-z0-9_.:/@-]+$ ]]; then
   die "讀不到 backend 的 image 名稱，停止部署（還沒 down）"
 fi
@@ -643,6 +1260,13 @@ if [ "$MIG_INSTANCE" != "$SCRIPT_INSTANCE" ]; then
   die "backend 的 DSN 與 DB_CONTAINER=$DB_CONTAINER／DB_NAME=$DB_NAME 指向不同的 DB（migrator：$MIG_INSTANCE、腳本：$SCRIPT_INSTANCE），停止部署（還沒 down）"
 fi
 echo "==> migrator 與腳本連到同一個 DB：$MIG_INSTANCE"
+# T-092：腳本用 APPLIED_SQL 算的版本指紋要跟 migrator 的逐字相同（一般 --rollback 用同一個算法核對 DB），
+# 而且 DB 從留回滾目標（pull 之前）到現在⛔ 沒有變
+SCRIPT_FP="$(script_fingerprint)" || die "用 DB_CONTAINER 查不到 migration 版本指紋，停止部署（還沒 down）"
+[ "$SCRIPT_FP" = "$BASE_FP" ] || die "腳本算的 migration 版本指紋（${SCRIPT_FP:0:12}…）跟 migrator 的（${BASE_FP:0:12}…）不同（APPLIED_SQL 跟 backend 的規則分岔？），停止部署（還沒 down）"
+if ! { [ "$MIG_INSTANCE" = "$DB0_INST" ] && [ "$BASE_FP" = "$DB0_FP" ]; }; then
+  die "DB 在部署期間變了（跟留回滾目標時記的實例識別或版本指紋不同），停止部署（還沒 down，舊服務照常運作）"
+fi
 # 5c 有待套用的 migration：停機前試跑
 if [ "$BASE_PENDING" != "-" ]; then
   echo "==> 待套用的 migration：$BASE_PENDING（基準 ${BASE_FP:0:12}…）"
@@ -654,20 +1278,43 @@ fi
 # 回測的 pending／running（第二次，down 之前）：build 要好幾分鐘，這段期間舊的 worker 還在跑、會接走新送出的回測。
 check_backtests "還沒 down" "；新 image 已經 build 好、舊服務照常運作，回測結束後重跑 ./deploy.sh"
 
+# T-092：最終檢查要核對的新 image（compose 用的參照現在指向剛 build 的 image）
+for svc in "${RB_SERVICES[@]}"; do
+  NEW_ID[$svc]="$(image_id "${IMG_REF[$svc]}")" || die "讀不到新 image ${IMG_REF[$svc]} 的 ID，停止部署（還沒 down，舊服務照常運作）"
+  EXPECT_ID[$svc]="${NEW_ID[$svc]}"
+done
+ROLLBACK_HINT="要退回上一版就 ./deploy.sh --rollback（回滾清單 run_id $RUN_ID）"
+
 # ── 6. 換版 ──────────────────────────────────────────────────
+# T-092：down 之前寫未完成標記，最終檢查通過才解除；寫不進去就⛔ 不 down。
+# 有待套用的 migration 時，down 之前先寫會擋住一般回滾的 migrating（實作複審）：down 之後確認 DB 的實例跟基準相同，才改成 stopped。
+# 中斷、實例變了、改寫失敗，標記都停在 migrating，要先核對實際的 DB 與 schema
+if [ "$BASE_PENDING" != "-" ]; then
+  write_marker "deploy migrating $RUN_ID" || die "寫不進未完成標記 $INCOMPLETE_FILE，停止部署（還沒 down，舊服務照常運作）"
+else
+  write_marker "deploy stopped $RUN_ID" || die "寫不進未完成標記 $INCOMPLETE_FILE，停止部署（還沒 down，舊服務照常運作）"
+fi
 echo "==> down"
 if ! compose down; then
-  die "down 失敗，⛔ 不進 up；請手動確認服務狀態"
+  die "down 失敗，⛔ 不進 up；部分服務可能已經停了，先查實際狀態（docker compose -f compose.yml --project-directory \"$PROJECT_DIR\" ps -a）。$ROLLBACK_HINT"
 fi
 
 # ── 6a～6b. 停機中套用 migration（T-087）──────────────────────
 # 失敗時⛔ 不 up（build 之後 latest 已經指向新 image，自動 up 會啟動新版）、⛔ 不 goose down：印出下一步，照部署手冊的復原分支處理。
 if [ "$BASE_PENDING" != "-" ]; then
-  untouched="⛔ 沒有碰 schema：用部署前的回滾標籤把舊 image 換回 latest，再 up -d --no-build（部署手冊 R1、R2）"
+  untouched="⛔ 沒有碰 schema。$ROLLBACK_HINT"
   BACKUP_FILE=""
   now_instance="$(script_instance)" || now_instance=""
-  [ "$now_instance" = "$MIG_INSTANCE" ] || die "down 之後 DB 的實例識別變了（${now_instance:-查不到}），⛔ 不備份、⛔ 不套用；服務目前是停的。$untouched"
+  if [ "$now_instance" != "$MIG_INSTANCE" ]; then
+    # DB 跟停機前看到的不同（重啟、切換、指錯）——⛔ 沒有套用，但要先核對實際的 DB 與 schema 才能啟動舊 image。標記在 down 之前就是 migrating，這裡⛔ 不用再寫
+    die "down 之後 DB 的實例識別變了（${now_instance:-查不到}），⛔ 不備份、⛔ 不套用；服務目前是停的。DB 跟停機前不同，未完成標記停在 deploy migrating $RUN_ID：$(migrating_steps "$RUN_ID")"
+  fi
+  # 實例跟基準相同：⛔ 沒有碰 schema，放行一般回滾（改不過去就留在 migrating，照保守的順序處理）
+  write_marker "deploy stopped $RUN_ID" \
+    || die "DB 的實例跟基準相同，但未完成標記改不成 stopped（停在 deploy migrating $RUN_ID），⛔ 不備份、⛔ 不套用；服務目前是停的。$(migrating_steps "$RUN_ID")"
   backup_db || die "備份失敗，⛔ 不套用；服務目前是停的。$untouched"
+  # T-092：正式套用開始前，標記改成 migrating（停止確認通過、pending 是空的之後才離開）；寫不進去就⛔ 不套用
+  write_marker "deploy migrating $RUN_ID" || die "寫不進未完成標記 $INCOMPLETE_FILE，⛔ 不套用；服務目前是停的。$untouched"
   echo "==> 正式套用：run_id $RUN_ID（容器 stock_trading-migrator-$RUN_ID、application_name trading-migrator-$RUN_ID）"
   rc=0
   timeout -k 10 "$MIGRATE_OUTER_TIMEOUT_SEC" "${COMPOSE[@]}" run --rm --no-deps -T --name "stock_trading-migrator-$RUN_ID" backend \
@@ -675,10 +1322,11 @@ if [ "$BASE_PENDING" != "-" ]; then
     -migrate-lock-timeout="$MIGRATE_LOCK_TIMEOUT" -migrate-statement-timeout="$MIGRATE_STATEMENT_TIMEOUT" -migrate-timeout="${MIGRATE_TIMEOUT_SEC}s" || rc=$?
   # 不論成功失敗都先確認 migrator 已經停下（外層 timeout 只砍得掉 docker CLI，⛔ 不代表容器與 DB 上的工作已經結束）
   confirm_migrator_stopped "$RUN_ID"
-  partial="套用到一半：照部署手冊的復原分支——用 -migrate=status 查最後成功的版本並對照實際 schema；已提交的都是「先加」的變更、舊 image 確認相容才換回舊 image 啟動，否則從備份 $BACKUP_FILE 還原到乾淨的 DB 再啟動舊 image。服務目前是停的"
+  partial="套用到一半（未完成標記停在 deploy migrating $RUN_ID；備份 $BACKUP_FILE）：$(migrating_steps "$RUN_ID")。服務目前是停的"
   case "$rc" in
     0) ;;
-    5) die "正式套用前 live 的版本紀錄或實例跟基準不同（-expect-fingerprint／-expect-instance 不符），⛔ 沒有套用任何一支；服務目前是停的。$untouched" ;;
+    5) # ⛔ 沒有套用任何一支，但 DB 的版本紀錄或實例已經跟基準不同（T-092 複審）：標記留在 migrating，先核對實際的 DB 與 schema 才能啟動舊 image
+       die "正式套用前 live 的版本紀錄或實例跟基準不同（-expect-fingerprint／-expect-instance 不符），⛔ 沒有套用任何一支；但 DB 已經跟停機前看到的不同，未完成標記停在 deploy migrating $RUN_ID：$(migrating_steps "$RUN_ID")。服務目前是停的" ;;
     3) die "正式套用有一支失敗（結束碼 3；前面的已提交）。$partial" ;;
     4) die "正式套用逾時（結束碼 4，整體上限 ${MIGRATE_TIMEOUT_SEC} 秒）。$partial" ;;
     124|137) die "正式套用的外層 timeout 到期（${MIGRATE_OUTER_TIMEOUT_SEC} 秒；停止確認已通過）。$partial" ;;
@@ -689,56 +1337,40 @@ if [ "$BASE_PENDING" != "-" ]; then
   out="$(timeout "$CHECK_CONFIG_TIMEOUT_SEC" "${COMPOSE[@]}" run --rm --no-deps -T backend ./trading-backend -migrate=status 2>/dev/null)" || rc=$?
   after_pending="$(status_field "$out" pending)" || after_pending=""
   if ! { [ "$rc" = 0 ] && [ "$after_pending" = "-" ]; }; then die "套用之後 pending 不是空的（結束碼 $rc、pending ${after_pending:-?}）。$partial"; fi
+  # T-092：套用後的版本指紋（migrator 與腳本一致）記下來，一般 --rollback 之後核對的是它；任何一步不成就留在 migrating。
+  # 先確認兩邊看到的 DB 實例都還是停機前的基準（實作複審第四輪：指紋相同但實例不同時，⛔ 不能記下來、⛔ 不能 up）
+  after_inst="$(status_field "$out" instance)" || after_inst=""
+  now_inst="$(script_instance)" || now_inst=""
+  if ! { [ "$after_inst" = "$MIG_INSTANCE" ] && [ "$now_inst" = "$MIG_INSTANCE" ]; }; then
+    die "套用之後 DB 的實例識別跟停機前的基準不同（migrator：${after_inst:-查不到}、腳本：${now_inst:-查不到}、基準：$MIG_INSTANCE），⛔ 不記套用後的指紋、⛔ 不 up。$partial"
+  fi
+  after_fp="$(status_field "$out" fingerprint)" || after_fp=""
+  now_fp="$(script_fingerprint)" || now_fp=""
+  if ! { valid_fp "$after_fp" && [ "$now_fp" = "$after_fp" ]; }; then die "套用之後腳本與 migrator 的版本指紋對不上（${now_fp:0:12}…／${after_fp:0:12}…）。$partial"; fi
+  if ! { printf '%s %s\n' "$RUN_ID" "$after_fp" > "$DB_AFTER_FILE.$RUN_ID.tmp" 2>/dev/null \
+         && mv -f -T -- "$DB_AFTER_FILE.$RUN_ID.tmp" "$DB_AFTER_FILE" 2>/dev/null \
+         && [ "$(cat "$DB_AFTER_FILE" 2>/dev/null)" = "$RUN_ID $after_fp" ]; }; then
+    rm -f -- "$DB_AFTER_FILE.$RUN_ID.tmp" 2>/dev/null || true
+    die "寫不進套用後的版本指紋 $DB_AFTER_FILE。$partial"
+  fi
   echo "==> migration 套用完成：$BASE_PENDING"
 fi
 
+# T-092：up 之前標記改成 starting（有 migration 時，這一步才離開 migrating）
+if ! write_marker "deploy starting $RUN_ID"; then
+  if [ "$BASE_PENDING" != "-" ]; then
+    die "migration 已套用完成，但寫不進未完成標記 $INCOMPLETE_FILE（停在 migrating），⛔ 不 up；服務目前是停的。$partial"
+  fi
+  die "寫不進未完成標記 $INCOMPLETE_FILE，⛔ 不 up；服務目前是停的。$ROLLBACK_HINT"
+fi
 echo "==> up -d --no-build"
 if ! compose up -d --no-build; then
-  die "up 失敗；服務目前是停的，請手動處理（⛔ 沒有自動回滾）"
+  die "up 失敗；服務可能有部分是停的（⛔ 沒有自動回滾）。$ROLLBACK_HINT"
 fi
 
-# ── 7. readiness ─────────────────────────────────────────────
-# up -d 成功只代表 Docker 收下了啟動要求，⛔ 不代表 backend 通過了設定和 Redis 的檢查。
-# 要同時符合「container 內打 /health 拿到成功回應」和「RestartCount 是 0」才算通過。
-# 上限是**總截止時間**（READY_TIMEOUT_SEC），⛔ 不是檢查次數：每個 docker 呼叫都用 timeout 包住，
-# 單次上限取 READY_REQUEST_TIMEOUT_SEC 與剩餘時間較小的那個；wget 自己也帶 -T。
-# 請求卡住或回應緩慢時，最多超過總上限約 1 秒（SECONDS 的精度），⛔ 不會在截止之後才回報成功。
-echo "==> 等 backend ready（最多 ${READY_TIMEOUT_SEC} 秒）"
-deadline=$((SECONDS + READY_TIMEOUT_SEC))
-remaining() {
-  local r=$((deadline - SECONDS))
-  [ "$r" -gt 0 ] || r=0
-  if [ "$r" -gt "$1" ]; then echo "$1"; else echo "$r"; fi
-}
-checks=0
-while :; do
-  t="$(remaining "$READY_REQUEST_TIMEOUT_SEC")"
-  [ "$t" -gt 0 ] || break
-  checks=$((checks + 1))
-  cid="$(timeout "$t" "${COMPOSE[@]}" ps -q backend 2>/dev/null || true)"
-  if [ -n "$cid" ]; then
-    t="$(remaining "$READY_REQUEST_TIMEOUT_SEC")"
-    [ "$t" -gt 0 ] || break
-    restarts="$(timeout "$t" docker inspect -f '{{.RestartCount}}' "$cid" 2>/dev/null || echo "?")"
-    if [ "$restarts" != "0" ] && [ "$restarts" != "?" ]; then
-      die "backend 重啟過（RestartCount $restarts），部署失敗；看 log：docker compose logs --tail 200 backend（⛔ 沒有自動回滾）"
-    fi
-    t="$(remaining "$READY_REQUEST_TIMEOUT_SEC")"
-    [ "$t" -gt 0 ] || break
-    if timeout "$t" "${COMPOSE[@]}" exec -T backend wget -q -T "$t" -O /dev/null http://127.0.0.1:8080/health >/dev/null 2>&1; then
-      # 成功回應之後再確認一次：沒有重啟過、而且還在截止時間之內
-      t="$(remaining "$READY_REQUEST_TIMEOUT_SEC")"
-      [ "$t" -gt 0 ] || break
-      restarts="$(timeout "$t" docker inspect -f '{{.RestartCount}}' "$cid" 2>/dev/null || echo "?")"
-      if [ "$restarts" = "0" ] && [ "$SECONDS" -le "$deadline" ]; then
-        echo "==> 部署完成：backend /health 正常、RestartCount 0（第 $checks 次確認）"
-        exit 0
-      fi
-      [ "$restarts" = "?" ] || die "backend 重啟過（RestartCount $restarts），部署失敗（⛔ 沒有自動回滾）"
-    fi
-  fi
-  t="$(remaining "$READY_INTERVAL_SEC")"
-  [ "$t" -gt 0 ] || break
-  sleep "$t"
-done
-die "等了 ${READY_TIMEOUT_SEC} 秒 backend 還沒 ready（確認 $checks 次），部署失敗；看 log：docker compose logs --tail 200 backend（⛔ 沒有自動回滾）"
+# ── 7. 最終檢查（T-092：backend readiness、python-server /health、三個容器的 image 與 RestartCount）──
+# up -d 成功只代表 Docker 收下了啟動要求，⛔ 不代表三個服務都起來了。
+final_check "部署" "$ROLLBACK_HINT"
+clear_marker || die "部署的最終檢查通過，但刪不掉未完成標記 $INCOMPLETE_FILE；確認後 ./deploy.sh --clear-incomplete $RUN_ID"
+echo "==> 部署完成：$(ids_line NEW_ID)"
+echo "==> 回滾清單 run_id $RUN_ID（$(ids_line CUR_ID)）；出問題時 ./deploy.sh --rollback"

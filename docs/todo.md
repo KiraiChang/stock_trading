@@ -54,7 +54,7 @@
 
 | 欄位 | 內容 |
 |---|---|
-| 狀態 | 規劃中：計畫書 [`docs/plans/t092-deploy-rollback.md`](./plans/t092-deploy-rollback.md) v1.3（2026-12-02 併入三輪 review：回滾清單、未完成標記、共用最終檢查、與 T-087 的整合與復原順序；2026-12-02 確認，已實作，2026-12-02 實作 review 通過（五輪）；`t092` 分支已 push，待 I-140 上版後與 `t084`、`t087` 一起合併進 `init`、live 換檔） |
+| 狀態 | 規劃中：計畫書 [`docs/plans/t092-deploy-rollback.md`](./plans/t092-deploy-rollback.md) v1.3（2026-12-02 併入三輪 review：回滾清單、未完成標記、共用最終檢查、與 T-087 的整合與復原順序；2026-12-02 確認，已實作，2026-12-02 實作 review 通過（五輪）；2026-12-02 I-140 上版後與 `t084`、`t087` 一起合併進 `init`（`74f68f0`），待 live 換檔） |
 
 ### T-091：盤中逐檔存證保存每輪評估實際讀到的最後一根 1 分 K（I-140 的精確重播要用）
 
@@ -181,7 +181,7 @@
 
 | 欄位 | 內容 |
 |---|---|
-| 狀態 | 進行中（`t087` 分支、⛔ 沒有合併進 `init`）：計畫書 [`docs/plans/t087-migration-in-deploy.md`](./plans/t087-migration-in-deploy.md) v1.2 待複審；程式與部署腳本已實作（第十節），dev 演練與 live 唯讀盤點還沒做；合併與換上 live 排在 I-141 上版（11-30）之後、跟 T-084 一次換檔 |
+| 狀態 | 已實作；2026-12-02 與 T-084、T-092 一起合併進 `init`（`74f68f0`），待 live 換檔（三案一次換，計畫書第七節；SHA-256 已重算）：計畫書 [`docs/plans/t087-migration-in-deploy.md`](./plans/t087-migration-in-deploy.md) v1.9；dev 演練與 live 唯讀盤點已做（第六、七節） |
 | 優先度 | 中（主要價值：migration 失敗提早到換版之前發現） |
 | 分類 | 部署／資料庫 |
 | 建立日期 | 2026-11-20 |
@@ -254,7 +254,7 @@
 
 | 欄位 | 內容 |
 |---|---|
-| 狀態 | 已實作、2026-11-25 實作複審通過（`t084` 分支、⛔ 沒有合併進 `init`；待合併、換上 live 後收斂）：計畫書 [`docs/plans/t084-deploy-backtest-check.md`](./plans/t084-deploy-backtest-check.md) v1.1 與第九節實作備註；合併與換上 live 排在 I-141 上版（11-30）之後 |
+| 狀態 | 已實作、2026-11-25 實作複審通過；2026-12-02 與 T-087、T-092 一起合併進 `init`（`74f68f0`），待 live 換檔後收斂：計畫書 [`docs/plans/t084-deploy-backtest-check.md`](./plans/t084-deploy-backtest-check.md) v1.1 與第九節實作備註 |
 | 優先度 | 低（目前由部署規範的人工檢查涵蓋） |
 | 分類 | 部署 |
 | 建立日期 | 2026-11-18 |

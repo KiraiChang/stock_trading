@@ -422,7 +422,11 @@
   * python 兩個 image 的 ID 換了，內容核對跟 `pre-i140` 相同（`libgomp1` 14.2.0-19、程式檔雜湊 `fff301889a12`、`pip freeze` `cd18f89342f1`）。
 * **同日 16:28 又部署一次**（T-084＋T-087＋T-092 的程式 `1e90000`，使用者裁決，紀錄在 T-087 計畫書第七節）：會影響執行的只有 backend 啟動改成唯讀檢查，
   寫訊號的程式跟 `65eeee7` 相同，所以 E、F 的判讀照舊；E 的 log 計數只涵蓋 16:28 之後的新容器。I-140 若要撤掉，`./deploy.sh --rollback` 只會退回 `65eeee7`（仍含 I-140），要用 `pre-i140` 或 revert 後再部署。
-* **還沒做**：12-03 早上看 12-02 晚間的排程與新容器的 log；12-03 15:05 之後看新版第一個完整交易日（`timeframe`、`created_at`、各類訊號的量級）。
+* **E（12-03 09:21，唯讀）**：通過。backend 17:36:59 起（T-093 切 `.env` 時重建）`running 0`、半夜⛔ 沒有重啟；新容器的 log 依序 `1`、`0`、`0`、`0`。
+  12-02 15:12 之後的排程（不含盤中）：`evaluation_universe_sync` 2、`sr_analysis` 2、`sr_analysis_chip` 1、`chip_daily_sync` 1、`stock_symbol_sync` 1、`delisting_reconcile` 1、`pre_market` 1（12-03 08:50，新版第一批訊號）都是 `success`。
+  不是 `success` 的 3 筆都是 `2867`（`issue.md` I-113）：`candle_gap_detection` 兩輪 `partial`（`2 筆驗不了`，回看跨月、11 月與 12 月各一筆），
+  `corporate_action_sync` 12-03 06:30 `partial`（`dividends_failed:1 (2867:internal_error)`，Yahoo 回 404）。
+* **還沒做**：12-03 15:05 之後看新版第一個完整交易日（`timeframe`、`created_at`、各類訊號的量級）。
 
 ## 十、實作備註（2026-11-24，`i140` 分支、未 commit）
 

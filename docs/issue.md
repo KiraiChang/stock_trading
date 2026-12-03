@@ -1751,7 +1751,7 @@ B 的形狀：
 
 * `candle_gap_detection` 從 2026-11-16 起**每個交易日**都是 `partial`、`verification_unavailable: 1 筆驗不了`（在那之前是 `timeout`），log 是
   `candle gap verification unavailable`、`symbol` `2867`、TWSE 的月資料回「很抱歉，沒有符合條件的資料!」。偵測的母體是 `evaluation_universe` 的 135 檔（含已下市、仍是 `active` 的 `2867`），
-  所以每天都會去驗它、每天都驗不到。2026-11-26 `corporate_action_sync` 的 `dividends_failed:1` 也是 `2867`。
+  所以每天都會去驗它、每天都驗不到。2026-11-26 `corporate_action_sync` 的 `dividends_failed:1` 也是 `2867`；2026-12-03 06:30 那輪又一次（`2867:internal_error`），log 是 `fetch dividends failed`、`yahoo dividends 2867: HTTP 404`（下市後 Yahoo 查不到，⛔ 不是暫時性失敗）。
 * 回看範圍跨月時（例如 2026-12-02），同一檔會按月各驗一次，`error` 變成 `2 筆驗不了`、log 有兩行 `2867`（11 月與 12 月），⛔ 不是新的標的。
 * 影響：⛔ 不會造成錯的資料，但缺漏偵測天天顯示 `partial`，真的有缺漏時容易被忽略。依據：I-123 新版窗口的判讀（`architecture/data-pipeline.md`「live 的觀察（2026-11-13～11-27，新主機）」）。
 * 處理時一併考慮：已下市（`is_listed=false`）但仍 `active` 的標的，缺漏偵測與公司行動同步要不要略過或另外標示（本筆的可逆契約⛔ 不變：⛔ 不自動停用）。

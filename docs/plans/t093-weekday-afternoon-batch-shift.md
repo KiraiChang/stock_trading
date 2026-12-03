@@ -238,7 +238,12 @@ A 只重建 backend、⛔ 不 build，從最後一次檢查到停機只有幾秒
   `.env` 兩行恢復成 `EVALUATION_UNIVERSE_CRON="30 19 * * 1-5"  # 台北時區`、`SR_ANALYSIS_CRON="0 19 * * 1-5"       # 台北時區，不含當日籌碼那輪`，權限 `600 app`；
   `docker compose … config` 解析出的值是 `30 19 * * 1-5`、`0 19 * * 1-5`（註解⛔ 沒有混進值；也先在 dev 用 compose 5.7.0 確認過這種寫法），容器的設定⛔ 沒有變。
   之後改 `.env` 的指令要保留行尾註解（只換引號裡的值）。
-* 待做：當晚 20:05 之後查 19:00／19:30 的實際觸發與重跑的內容（`analyzed`／`skipped`）；第一個完整交易日（12-03）的實際觸發驗收。
+* **當晚的觸發（12-03 09:21 查，唯讀）**：符合第五節的逐支判定。12-02 18:55～22:55 的 `job_runs`：19:00 `sr_analysis` 只有一筆、`success`（`symbols_total` 11），
+  log 的 `sr analysis done` 是 `analyzed` 0、`skipped` 11，原因全部是「已分析過今日 K 棒」（17:00 那輪 `analyzed` 11）；
+  19:30 `evaluation_universe_sync` 只有一筆、`success`（135），log 是 `attempted` 0、`skipped` 134、`delisted` 1、`failed` 0（16:00 那輪是 `attempted` 128）；
+  緊接的 `candle_gap_detection` 24 秒、`partial`（`2867` 的 11 月與 12 月，`issue.md` I-113，16:25 那輪也一樣）；22:00 `chip_daily_sync` `success`（11 檔，22:04 結束）；
+  23:00 `sr_analysis_chip` `success`。整天的 log ⛔ 沒有 `cron register failed`。
+* 待做：第一個完整交易日（12-03）的實際觸發驗收。
 
 **還沒做**：B（一般部署上新 image）；第一個切換後交易日的實際觸發驗收；完成後 T-076 移除 ⑤、收斂本案。
 

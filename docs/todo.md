@@ -80,7 +80,7 @@
 
 | 欄位 | 內容 |
 |---|---|
-| 狀態 | 規劃中：計畫書 [`docs/plans/t094-deploy-gates-and-post-checks.md`](./plans/t094-deploy-gates-and-post-checks.md) v1.5（v1.0～v1.4 review 的意見已併入，待複審；使用者 2026-12-03 裁決固定時段、`--outside-window` 要寫理由、驗證不成立⛔ 不自動回滾） |
+| 狀態 | 已實作／待 review：計畫書 [`docs/plans/t094-deploy-gates-and-post-checks.md`](./plans/t094-deploy-gates-and-post-checks.md) v1.5（2026-12-03 複審通過；同日 `init` 實作，測試 390、演練 30 項通過，偏差記在計畫書第八節）；live 的 `deploy.sh` 還沒換 |
 | 優先度 | 中 |
 | 分類 | 部署腳本／live 維運 |
 | 建立日期 | 2026-12-02（2026-12-03 擴大範圍） |

@@ -1,4 +1,5 @@
 #!/bin/bash
+# shellcheck disable=SC2016  # T-094：狀態檔與備份的子程序腳本刻意用單引號，參數由 bash -c 的位置參數帶入（⛔ 不讓外層展開）
 # deploy.sh 範本（I-132）：部署 stock_trading 的 backend、python-worker、python-server。
 #
 # 目錄的配置（跟 live 相同）：
@@ -20,6 +21,10 @@
 #   原子換上回滾清單（.deploy-rollback）、再改 previous；down 之前寫未完成標記（.deploy-incomplete），最終檢查通過才解除。
 #   ./deploy.sh --rollback：照回滾清單換回上一版（⛔ 不碰 DB、⛔ 不回退 git）；./deploy.sh --clear-incomplete RUN_ID：人工確認後解除標記。
 #   migration 套到一半（標記停在 migrating）：先 --confirm-migrator-stopped、再核對或還原 schema，最後 --rollback --schema-checked RUN_ID。
+# T-094：一般部署一開始就拿部署鎖、查未完成標記；preflight 再查排程與工作表、舊 backend 最近的 job_runs start failed、可部署時段（DEPLOY_WINDOWS）；
+#   down 之前同樣再查一次，讀完新 image 的 ID 做「時段與停機預算」的最後判斷（只讀時鐘、在寫標記之前）；down／up 有上限；最終檢查多等排程器啟動；
+#   最後做部署後驗證（不成立 rc 3、⛔ 不自動回滾）並印摘要。.deploy-last 記最近一次部署進行到哪一步，一般 --rollback 靠它確認清單是不是最近一次的；
+#   ./deploy.sh --outside-window "理由" 只略過時段判斷（理由寫進 .deploy-history 才放行）；./deploy.sh --rollback --run-id RUN_ID 明確指定回滾清單。
 # migration 失敗時⛔ 不 up、⛔ 不自動 goose down：印出下一步，照部署手冊的復原分支處理。
 # 手動做停止確認：./deploy.sh --confirm-migrator-stopped RUN_ID
 # 回測（T-084）：backtest_jobs 有任何 pending 或 running 就停下；查不到（container 不在、逾時、權限、輸出格式不對）
@@ -73,6 +78,8 @@ MIGRATE_OUTER_TIMEOUT_SEC=960
 # 試跑每一步（匯出還原、status、up）與備份的上限（秒）
 TRIAL_STEP_TIMEOUT_SEC=600
 BACKUP_TIMEOUT_SEC=1800
+# 備份完用 pg_restore -l 讀一次的上限（秒；T-094 從寫死的 300 改成設定，停機預算照它算）
+RESTORE_LIST_TIMEOUT_SEC=300
 # 停止確認：等 migrator 的連線自己結束最多幾秒、cancel 之後再等幾秒、每次確認的間隔
 STOP_WAIT_SEC=60
 CANCEL_WAIT_SEC=30
@@ -82,6 +89,24 @@ STOP_POLL_SEC=5
 DOCKER_CALL_TIMEOUT_SEC=15
 # 最終檢查：backend ready 之後，等 python-server 的 /health 正常的總上限（秒；從 backend 容器打）
 PY_READY_TIMEOUT_SEC=60
+# ── 部署閘門與部署後驗證（T-094；規格見 docs/development-workflow.md「部署腳本：失敗即停」的「部署閘門」）──
+# 可部署時段（DEPLOY_TZ 的時間）：每段「星期 開始-結束 恢復期限 [after_close]」，用 ; 分隔。
+#   星期 1=週一…7=週日；時刻 HHMM。開始-結束：可以開始部署、也可以 down 的時段（開始的 HH:MM:00 到結束的 HH:MM:59）；
+#   「可以 down」指實際 down 的時刻，最後一次判斷會預留寫未完成標記的上限。
+#   恢復期限：服務（含排程器）最晚要恢復的時刻；實際 down 的時刻＋該路徑的停機預算⛔ 不能超過它。
+#   after_close：當天最新一輪 daily_close 與緊接的 sr_zone_verify 都成功結束、而且⛔ 沒有其他輪重疊才算。
+# ⚠️ 改了 live 的排程時刻（*_CRON、收盤時間）就要一起改這裡（docs/development-workflow.md「只改 live 的環境變數」）
+DEPLOY_WINDOWS="1-5 1405-1450 1458;1-5 1512-1550 1850 after_close;6-7 0845-2350 2359"
+DEPLOY_TZ="Asia/Taipei"
+# compose down／up 的上限（秒）：逾時的處理跟 down／up 失敗相同
+DOWN_TIMEOUT_SEC=120
+UP_TIMEOUT_SEC=180
+# 最終檢查：backend ready 之後，等新容器的 log 出現 scheduler started 的上限（秒）
+SCHED_READY_TIMEOUT_SEC=30
+# 狀態檔（未完成標記、.deploy-last、套用後的版本指紋、備份檔的檢查與收尾、.deploy-history）每一次操作的上限（秒）；逾時算失敗
+FILE_OP_TIMEOUT_SEC=5
+# down 之前查正在跑的 backend 最近多久的 log 有沒有 job_runs start failed（docker logs --since 的寫法：數字加 s／m／h）
+DEPLOY_LOG_LOOKBACK="2h"
 
 # ── 由腳本位置推出來的路徑（⛔ 不要改）────────────────────────
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -116,12 +141,38 @@ DB_AFTER_FILE="$SCRIPT_DIR/.deploy-db-after"
 # T-092 實作複審第五輪：一般 --rollback 查 compose 連到的 DB 時用的 backend image（「run_id sha256:…」一行；標籤 <backend image>:dbcheck-<run_id>）
 DBCHECK_FILE="$SCRIPT_DIR/.deploy-dbcheck"
 RB_SERVICES=(backend python-server python-worker)
+# T-094：最近一次部署的紀錄（一行「run_id RUN_ID started|manifest|done」）與部署紀錄（追加、每行一筆）
+LAST_FILE="$SCRIPT_DIR/.deploy-last"
+HISTORY_FILE="$SCRIPT_DIR/.deploy-history"
+# T-094：工作表與收盤批次的唯讀查詢（timezone 用 DEPLOY_TZ：current_date 是台北的今天）。⛔ 不要改：測試會從這裡取出字串、在拋棄式 PostgreSQL 上實測
+JOBS_CHECK_SQL="SELECT (SELECT count(*) FROM job_runs WHERE status = 'running') || '|' || (SELECT count(*) FROM chip_sync_jobs WHERE status IN ('pending', 'running')) || '|' || (SELECT count(*) FROM market_backfill_jobs WHERE status IN ('pending', 'running')) || '|' || (SELECT count(*) FROM sr_scoring_train_jobs WHERE status IN ('pending', 'running')) || '|' || (SELECT count(*) FROM sr_evaluation_jobs WHERE status IN ('pending', 'running'))"
+JOBS_RUNNING_SQL="SELECT coalesce(string_agg(job_name || '@' || to_char(started_at, 'MM-DD HH24:MI'), ',' ORDER BY id), '-') FROM job_runs WHERE status = 'running'"
+# after_close：c＝今天 14:55 之後最新一輪 daily_close；v＝開始時刻不早於 c 結束的第一筆 sr_zone_verify；o＝其他輪中、在 c 開始之後還沒結束的筆數（重疊或在它之後）
+AFTER_CLOSE_SQL="WITH c AS (SELECT id, status, started_at, finished_at FROM job_runs WHERE job_name = 'daily_close' AND started_at >= current_date + time '14:55' ORDER BY id DESC LIMIT 1), v AS (SELECT j.id, j.status, j.finished_at FROM job_runs j, c WHERE j.job_name = 'sr_zone_verify' AND c.finished_at IS NOT NULL AND j.started_at >= c.finished_at ORDER BY j.started_at, j.id LIMIT 1), o AS (SELECT count(*) AS n FROM job_runs j, c WHERE j.job_name IN ('daily_close', 'sr_zone_verify') AND j.started_at >= current_date AND j.id <> c.id AND j.id IS DISTINCT FROM (SELECT id FROM v) AND coalesce(j.finished_at, 'infinity') > c.started_at) SELECT coalesce((SELECT status FROM c), '-') || '|' || ((SELECT finished_at FROM c) IS NOT NULL)::text || '|' || coalesce((SELECT status FROM v), '-') || '|' || ((SELECT finished_at FROM v) IS NOT NULL)::text || '|' || coalesce((SELECT n FROM o), 0)"
+# 啟動時回收孤兒紀錄寫的固定文字（跟 backend 的 jobRunAbortedError 逐字相同；測試會比對）
+JOB_ABORTED_ERROR="沒有寫入結束狀態（process 中斷，或結束狀態寫入失敗），結果未知（啟動時回收）"
+# backend 的 log 字串（跟 backend 的程式逐字相同；測試會比對）
+LOG_SCHED_STARTED="scheduler started"
+LOG_CRON_FAILED="cron register failed"
+LOG_START_FAILED="job_runs start failed"
+LOG_ORPHAN_FAILED="回收孤兒 job_runs 失敗"
+LOG_ORPHAN_ABORTED="回收上次未跑完的排程紀錄"
+LOG_SCHEMA_OK="schema check passed (read only)"
+LOG_REDIS_OK="redis connected"
+LOG_REDIS_OFF="redis disabled (no addr configured)"
+LOG_CONFIG_BAD="config contract violated|config load failed"
 
 # 跟 backend 設定契約的 PublicJWTSecrets 相同（backend/internal/config/contract.go；測試會比對）
 PUBLIC_JWT_SECRETS="change-me-in-production change-me dev-only-change-me"
 
+# T-094：一般部署寫過 .deploy-last 的 started 之後，停下時在 .deploy-history 追加 stopped（寫不進去⛔ 不影響結束碼）
+HIST_STARTED=0
 die() {
   echo "deploy.sh: $*" >&2
+  if [ "$HIST_STARTED" = 1 ]; then
+    HIST_STARTED=0
+    history_append "stopped" >/dev/null 2>&1 || true
+  fi
   exit 1
 }
 
@@ -133,13 +184,25 @@ CONFIRM_ONLY=""
 OP=""
 SCHEMA_CHECKED=""
 CLEAR_ID=""
-USAGE="只有 --preflight、--rollback [--schema-checked RUN_ID]、--clear-incomplete RUN_ID、--confirm-migrator-stopped RUN_ID"
+# T-094：--outside-window 的理由（只有一般部署）、--rollback --run-id 指定的回滾清單
+OUTSIDE_REASON=""
+RB_RUN_ID=""
+USAGE="只有 --preflight、--outside-window 理由、--rollback [--schema-checked RUN_ID | --run-id RUN_ID]、--clear-incomplete RUN_ID、--confirm-migrator-stopped RUN_ID"
 valid_run_id() { [[ "$1" =~ ^[A-Za-z0-9_.-]{1,30}$ ]]; }
 if [ $# -eq 0 ]; then
   OP=deploy
 else
 case "$1" in
   --preflight) OP=preflight; PREFLIGHT_ONLY=1; [ $# -eq 1 ] || die "參數太多（只有 --preflight）" ;;
+  --outside-window)
+    # T-094：只略過時段判斷；理由必填（1～200 字、一行、⛔ 不能只有空白或控制字元），寫進 .deploy-history 才放行
+    OP=deploy
+    [ $# -eq 2 ] || die "用法：./deploy.sh --outside-window \"理由\""
+    OUTSIDE_REASON="$2"
+    [[ "$OUTSIDE_REASON" =~ [^[:space:]] ]] || die "--outside-window 的理由不能是空的或只有空白"
+    if [[ "$OUTSIDE_REASON" == *[[:cntrl:]]* ]]; then die "--outside-window 的理由只能一行（⛔ 不能有換行或控制字元）"; fi
+    n="$(printf '%s' "$OUTSIDE_REASON" | LC_ALL=C.UTF-8 wc -m 2>/dev/null || printf '%s' "${#OUTSIDE_REASON}")"
+    [ "${n// /}" -le 200 ] 2>/dev/null || die "--outside-window 的理由太長（最多 200 字）" ;;
   --confirm-migrator-stopped)
     OP=confirm
     [ $# -eq 2 ] || die "用法：./deploy.sh --confirm-migrator-stopped RUN_ID"
@@ -150,8 +213,11 @@ case "$1" in
     if [ $# -eq 3 ] && [ "$2" = --schema-checked ]; then
       SCHEMA_CHECKED="$3"
       valid_run_id "$SCHEMA_CHECKED" || die "RUN_ID 的格式不對（只能用英數與 _.-、1～30 字元）"
+    elif [ $# -eq 3 ] && [ "$2" = --run-id ]; then
+      RB_RUN_ID="$3"
+      valid_run_id "$RB_RUN_ID" || die "RUN_ID 的格式不對（只能用英數與 _.-、1～30 字元）"
     elif [ $# -ne 1 ]; then
-      die "用法：./deploy.sh --rollback 或 ./deploy.sh --rollback --schema-checked RUN_ID"
+      die "用法：./deploy.sh --rollback、./deploy.sh --rollback --run-id RUN_ID 或 ./deploy.sh --rollback --schema-checked RUN_ID"
     fi ;;
   --clear-incomplete)
     OP=clear
@@ -410,46 +476,57 @@ run_trial() {
 #     -T 讓目的路徑是目錄或指向目錄的符號連結時也直接失敗（⛔ 不會把連結建到那個目錄裡；T-087 review）；
 #     連結之後確認正式檔就是這次的 .partial（同一個 inode），才刪掉 .partial。
 backup_db() {
-  local f
+  local f rc=0
   f="$BACKUP_DIR/trading_${RUN_ID}_${BASE_FP:0:12}.dump"
   echo "==> 備份 live DB：$f"
-  if [ -e "$f" ] || [ -e "$f.partial" ]; then
-    echo "deploy.sh: 備份檔 $f（或 .partial）已經存在，⛔ 不覆蓋" >&2
+  # T-094：備份前的檢查、建檔與輸出的開檔、收尾、pg_restore -l 的輸入開檔都在有上限的子程序裡（開檔卡住也在計時內）
+  fileop backup-precheck '[ ! -e "$1" ] && [ ! -L "$1" ] && [ ! -e "$1.partial" ] && [ ! -L "$1.partial" ]' "$f" 2>/dev/null || rc=$?
+  case "$rc" in
+    0) ;;
+    1) echo "deploy.sh: 備份檔 $f（或 .partial）已經存在，⛔ 不覆蓋" >&2; return 1 ;;
+    *) echo "deploy.sh: 檢查備份檔存不存在失敗或逾時（結束碼 $rc）" >&2; return 1 ;;
+  esac
+  rc=0
+  timeout -k 10 "$BACKUP_TIMEOUT_SEC" bash -c "$HK"'
+    hk backup-open "$1.partial"
+    set -C; umask 077
+    exec 3> "$1.partial" || exit 3
+    docker exec -e PGOPTIONS="$2" "$3" pg_dump -U "$4" -d "$5" -Fc 2>/dev/null >&3' backup-dump "$f" "$DUMP_PGOPTIONS" "$DB_CONTAINER" "$DB_USER" "$DB_NAME" </dev/null || rc=$?
+  if [ "$rc" != 0 ]; then
+    case "$rc" in
+      3) echo "deploy.sh: 備份檔 $f.partial 已經存在或建立不了，⛔ 不覆寫" >&2 ;;
+      124|137) echo "deploy.sh: 備份逾時（${BACKUP_TIMEOUT_SEC} 秒；含建檔與開檔）" >&2; fileop backup-cleanup 'rm -f -- "$1.partial"' "$f" >/dev/null 2>&1 || true ;;
+      *) fileop backup-cleanup 'rm -f -- "$1.partial"' "$f" >/dev/null 2>&1 || true ;;
+    esac
     return 1
   fi
-  if ! ( set -C; umask 077; : > "$f.partial" ) 2>/dev/null; then
-    echo "deploy.sh: 備份檔 $f.partial 已經存在或建立不了，⛔ 不覆寫" >&2
-    return 1
-  fi
-  if ! timeout -k 10 "$BACKUP_TIMEOUT_SEC" docker exec -e PGOPTIONS="$DUMP_PGOPTIONS" "$DB_CONTAINER" \
-      pg_dump -U "$DB_USER" -d "$DB_NAME" -Fc 2>/dev/null >> "$f.partial"; then
-    rm -f -- "$f.partial"
-    return 1
-  fi
-  if [ ! -s "$f.partial" ]; then
-    rm -f -- "$f.partial"
-    return 1
-  fi
-  if ! ln -T -- "$f.partial" "$f" 2>/dev/null; then
-    echo "deploy.sh: 備份檔 $f 已經存在（pg_dump 期間出現？）或連結失敗，⛔ 不覆寫" >&2
-    rm -f -- "$f.partial"
-    return 1
-  fi
-  if ! [ "$f" -ef "$f.partial" ]; then
-    echo "deploy.sh: 備份檔 $f 不是這次寫的那一份" >&2
-    rm -f -- "$f.partial"
-    return 1
-  fi
-  if ! rm -f -- "$f.partial" || [ -e "$f.partial" ] || [ ! -s "$f" ]; then
-    echo "deploy.sh: 整理備份檔失敗（$f）" >&2
-    return 1
-  fi
-  if ! timeout -k 5 300 docker exec -i "$DB_CONTAINER" pg_restore -l < "$f" >/dev/null 2>&1; then
-    echo "deploy.sh: 備份檔讀不出來（pg_restore -l）" >&2
+  rc=0
+  fileop backup-finalize '
+    [ -s "$1.partial" ] || exit 4
+    ln -T -- "$1.partial" "$1" 2>/dev/null || exit 5
+    [ "$1" -ef "$1.partial" ] || exit 6
+    rm -f -- "$1.partial" && [ ! -e "$1.partial" ] && [ -s "$1" ] || exit 7' "$f" 2>/dev/null || rc=$?
+  case "$rc" in
+    0) ;;
+    4) fileop backup-cleanup 'rm -f -- "$1.partial"' "$f" >/dev/null 2>&1 || true; echo "deploy.sh: 備份檔是空的" >&2; return 1 ;;
+    5) fileop backup-cleanup 'rm -f -- "$1.partial"' "$f" >/dev/null 2>&1 || true; echo "deploy.sh: 備份檔 $f 已經存在（pg_dump 期間出現？）或連結失敗，⛔ 不覆寫" >&2; return 1 ;;
+    6) fileop backup-cleanup 'rm -f -- "$1.partial"' "$f" >/dev/null 2>&1 || true; echo "deploy.sh: 備份檔 $f 不是這次寫的那一份" >&2; return 1 ;;
+    *) echo "deploy.sh: 整理備份檔失敗或逾時（$f，結束碼 $rc）" >&2; return 1 ;;
+  esac
+  rc=0
+  timeout -k 5 "$RESTORE_LIST_TIMEOUT_SEC" bash -c "$HK"'
+    hk restore-open "$1"
+    exec 0< "$1" || exit 3
+    exec docker exec -i "$2" pg_restore -l >/dev/null 2>&1' backup-restore-l "$f" "$DB_CONTAINER" || rc=$?
+  if [ "$rc" != 0 ]; then
+    case "$rc" in
+      124|137) echo "deploy.sh: 備份檔讀不出來（pg_restore -l 逾時 ${RESTORE_LIST_TIMEOUT_SEC} 秒；含開檔）" >&2 ;;
+      *) echo "deploy.sh: 備份檔讀不出來（pg_restore -l）" >&2 ;;
+    esac
     return 1
   fi
   BACKUP_FILE="$f"
-  echo "==> 備份完成：$(stat -c %s "$f") bytes，pg_restore -l 讀得出來"
+  echo "==> 備份完成：$(fileop backup-size 'stat -c %s "$1"' "$f" 2>/dev/null || echo '?') bytes，pg_restore -l 讀得出來"
 }
 
 # script_instance：用 DB_CONTAINER／DB_NAME 查實例識別（唯讀；跟 migrator 的 -migrate=status 印的 instance 逐字比對）
@@ -623,9 +700,9 @@ compose_db_state() {
   local out inst fp rc=0 ov="$SCRIPT_DIR/.deploy-dbcheck-$$.yml"
   local dc=(docker compose -f "$STACK_COMPOSE_FILE" -f "$ov" --project-directory "$PROJECT_DIR")
   printf 'services:\n  backend:\n    image: %s\n    pull_policy: never\n' "$DBQ_REF" > "$ov" 2>/dev/null || { rm -f -- "$ov"; return 1; }
-  if timeout "$CHECK_CONFIG_TIMEOUT_SEC" "${dc[@]}" run --rm --no-deps -T --entrypoint grep backend -qF migrate-statement-timeout ./trading-backend \
+  if timeout -k 5 "$CHECK_CONFIG_TIMEOUT_SEC" "${dc[@]}" run --rm --no-deps -T --entrypoint grep backend -qF migrate-statement-timeout ./trading-backend \
        >/dev/null 2>&1; then
-    out="$(timeout "$CHECK_CONFIG_TIMEOUT_SEC" "${dc[@]}" run --rm --no-deps -T backend ./trading-backend -migrate=status 2>/dev/null)" || rc=1
+    out="$(timeout -k 5 "$CHECK_CONFIG_TIMEOUT_SEC" "${dc[@]}" run --rm --no-deps -T backend ./trading-backend -migrate=status 2>/dev/null)" || rc=1
   else
     rc=1
   fi
@@ -690,18 +767,29 @@ check_manifest_tags() {
 # save_rollback_target：pull 之前留回滾目標（CUR_ID 由 check_live_healthy 填）。
 #   1. 三個 rb-<RUN_ID> 標籤逐一打、逐一核對；2. 寫清單暫存檔、讀回核對；3. mv -T 原子換上（只有舊的一整組或新的一整組）；
 #   4. 改 previous（給人看；--rollback 以清單為準）。任何一步失敗都停下：1～2 失敗時清單是舊的那一組，3 之後是新的一整組
-save_rollback_target() {
-  local stop="停止部署（還沒 pull、還沒 down）" svc tmp ok out
-  # T-092 複審：RUN_ID ⛔ 不能重用——rb-<RUN_ID> 已經存在、或目前的清單就是這個 RUN_ID，都在打任何標籤之前停下，
-  # 否則覆寫到一半失敗時，上一組的 rb- 標籤已經被改掉、清單卻還指著它
+# check_run_id_unused（T-092 複審；T-094 提前到寫 .deploy-last 之前）：RUN_ID ⛔ 不能重用——rb-<RUN_ID> 已經存在、目前的回滾清單就是它、
+# 或 .deploy-last 已經是它，都在寫 .deploy-last 與打任何標籤之前停下（否則覆寫到一半失敗時，上一組的 rb- 標籤已經被改掉、清單卻還指著它；
+# 寫了 started 也會讓舊清單被當成這一次的）
+check_run_id_unused() {
+  local stop="停止部署（還沒 pull、還沒 down；⛔ 沒有寫 .deploy-last、⛔ 沒有打標籤）" svc out lrc=0
   for svc in "${RB_SERVICES[@]}"; do
     out="$(timeout -k 5 "$DOCKER_CALL_TIMEOUT_SEC" docker image ls -q --no-trunc "${IMG_REPO[$svc]}:rb-$RUN_ID" 2>/dev/null)" \
-      || die "查不到 ${IMG_REPO[$svc]}:rb-$RUN_ID 存不存在（docker 沒有回應），⛔ 沒有打標籤，$stop"
+      || die "查不到 ${IMG_REPO[$svc]}:rb-$RUN_ID 存不存在（docker 沒有回應），$stop"
     [ -z "$out" ] || die "RUN_ID $RUN_ID 已經用過（${IMG_REPO[$svc]}:rb-$RUN_ID 已經存在），⛔ 不覆寫既有的回滾標籤，$stop"
   done
   if [ -e "$ROLLBACK_FILE" ] && read_manifest "$ROLLBACK_FILE" && [ "$RB_RID" = "$RUN_ID" ]; then
-    die "RUN_ID $RUN_ID 已經用過（目前的回滾清單就是它），⛔ 沒有打標籤，$stop"
+    die "RUN_ID $RUN_ID 已經用過（目前的回滾清單就是它），$stop"
   fi
+  read_last || lrc=$?
+  case "$lrc" in
+    0) [ "$LAST_RID" != "$RUN_ID" ] || die "RUN_ID $RUN_ID 已經用過（.deploy-last 就是它），$stop" ;;
+    1) ;;
+    *) die "最近一次部署的紀錄 $LAST_FILE 讀不到或讀不懂（⛔ 不猜），請人工查明，$stop" ;;
+  esac
+}
+
+save_rollback_target() {
+  local stop="停止部署（還沒 pull、還沒 down）" svc tmp ok
   for svc in "${RB_SERVICES[@]}"; do
     tag_to "${CUR_ID[$svc]}" "${IMG_REPO[$svc]}:rb-$RUN_ID" \
       || die "打回滾標籤 ${IMG_REPO[$svc]}:rb-$RUN_ID 失敗；回滾清單⛔ 沒有改（仍是上一組），$stop"
@@ -737,12 +825,17 @@ save_rollback_target() {
 # read_marker：讀未完成標記。回 0＝沒有標記；1＝讀得懂（填 MK_KIND、MK_PHASE、MK_RID）；2＝讀不懂（未知的種類或階段、格式不對）
 # 內容是一行：deploy stopped|migrating|starting RUN_ID，或 rollback RUN_ID
 read_marker() {
-  local line
+  local line out
   MK_KIND=""; MK_PHASE=""; MK_RID=""
-  if [ ! -e "$INCOMPLETE_FILE" ] && [ ! -L "$INCOMPLETE_FILE" ]; then return 0; fi
-  [ -f "$INCOMPLETE_FILE" ] && [ -r "$INCOMPLETE_FILE" ] || return 2
-  [ "$(wc -l < "$INCOMPLETE_FILE")" = 1 ] || return 2
-  line="$(cat "$INCOMPLETE_FILE")" || return 2
+  # T-094：讀檔也在有上限的子程序裡（讀不到、逾時都算讀不懂，⛔ 不猜）
+  out="$(fileop marker-read '
+    if [ ! -e "$1" ] && [ ! -L "$1" ]; then printf none; exit 0; fi
+    [ -f "$1" ] && [ -r "$1" ] || exit 2
+    [ "$(wc -l < "$1")" = 1 ] || exit 2
+    printf "line:"; cat "$1"' "$INCOMPLETE_FILE" 2>/dev/null)" || return 2
+  [ "$out" = none ] && return 0
+  [[ "$out" == line:* ]] || return 2
+  line="${out#line:}"
   if [[ "$line" =~ ^deploy\ (stopped|migrating|starting)\ ([A-Za-z0-9_.-]{1,30})$ ]]; then
     MK_KIND=deploy; MK_PHASE="${BASH_REMATCH[1]}"; MK_RID="${BASH_REMATCH[2]}"
   elif [[ "$line" =~ ^rollback\ ([A-Za-z0-9_.-]{1,30})$ ]]; then
@@ -766,19 +859,331 @@ marker_hint() {
   fi
 }
 
-# write_marker 內容：先寫暫存檔、mv -T 原子換上，再讀回核對；失敗回 1
-write_marker() {
-  local tmp="$INCOMPLETE_FILE.$RUN_ID.tmp"
-  if printf '%s\n' "$1" > "$tmp" 2>/dev/null && mv -f -T -- "$tmp" "$INCOMPLETE_FILE" 2>/dev/null \
-     && [ "$(cat "$INCOMPLETE_FILE" 2>/dev/null)" = "$1" ]; then
+# ── 狀態檔的操作（T-094：每一次都在 timeout -k 2 FILE_OP_TIMEOUT_SEC 底下的子程序裡做，逾時算失敗）──
+# 測試掛鉤：DEPLOY_TEST_HOOK 有值時，子程序在固定的位置呼叫它（scripts/test-deploy-sh.sh 用；正式使用⛔ 不要設）
+HK='hk() { if [ -n "${DEPLOY_TEST_HOOK:-}" ]; then "$DEPLOY_TEST_HOOK" "$@"; fi; }; '
+# fileop 位置 腳本 參數…：$0 是位置名稱、$1… 是參數；stdin 是 /dev/null
+fileop() {
+  local point="$1" script="$2"; shift 2
+  timeout -k 2 "$FILE_OP_TIMEOUT_SEC" bash -c "$HK$script" "$point" "$@" </dev/null
+}
+# write_line 位置 檔案 內容：先寫暫存檔、mv -T 原子換上，再讀回核對；失敗（含逾時）回 1。mv 成功、讀回逾時時檔案已經換上——呼叫端要照實際內容處理
+write_line() {
+  local tmp="$2.$RUN_ID.tmp"
+  if fileop "$1" 'printf "%s\n" "$3" > "$1" && hk "$0-before-mv" "$2" && mv -f -T -- "$1" "$2" && hk "$0-after-mv" "$2" && [ "$(cat "$2")" = "$3" ]' \
+       "$tmp" "$2" "$3" 2>/dev/null; then
     return 0
   fi
-  rm -f -- "$tmp" 2>/dev/null || true
+  fileop "$1-cleanup" 'rm -f -- "$1"' "$tmp" >/dev/null 2>&1 || true
   return 1
 }
+# write_marker 內容：未完成標記
+write_marker() { write_line marker "$INCOMPLETE_FILE" "$1"; }
 clear_marker() {
-  rm -f -- "$INCOMPLETE_FILE" 2>/dev/null || true
-  [ ! -e "$INCOMPLETE_FILE" ] && [ ! -L "$INCOMPLETE_FILE" ]
+  fileop marker-clear 'rm -f -- "$1"; [ ! -e "$1" ] && [ ! -L "$1" ]' "$INCOMPLETE_FILE" 2>/dev/null
+}
+# clear_own_marker：只刪內容是這一次 RUN_ID 的部署標記（別的 RUN_ID、讀不懂都⛔ 不動）；down 之前寫入失敗時用（T-094）
+clear_own_marker() {
+  fileop marker-clear-own '
+    hk "$0" "$1"
+    l="$(cat "$1" 2>/dev/null)" || exit 0
+    case "$l" in "deploy stopped $2"|"deploy migrating $2"|"deploy starting $2") rm -f -- "$1" ;; esac
+    exit 0' "$INCOMPLETE_FILE" "$RUN_ID" >/dev/null 2>&1 || true
+}
+
+# ── 接手指令（T-094：一律依當下實際的未完成標記，⛔ 不依停在哪一步推定）──
+DOWNED=0
+takeover_hint() {
+  local rc=0
+  read_marker || rc=$?
+  case "$rc" in
+    0) if [ "$DOWNED" = 1 ]; then
+         printf '⚠️ 已經 down 過，但⛔ 沒有未完成標記：請人工查明現況（docker compose -f compose.yml --project-directory "%s" ps -a）' "$PROJECT_DIR"
+       else
+         printf '⛔ 沒有未完成標記：還沒 down、服務照常運作，不用恢復'
+       fi ;;
+    2) printf '未完成標記 %s 讀不到或讀不懂：請人工查明（⛔ 不猜）' "$INCOMPLETE_FILE" ;;
+    *) case "$MK_KIND/$MK_PHASE" in
+         deploy/migrating)
+           if [ "$DOWNED" = 1 ]; then
+             printf '接手（未完成標記 %s）：%s' "$(marker_desc)" "$(migrating_steps "$MK_RID")"
+           else
+             printf '接手（未完成標記 %s；還沒 down、⛔ 沒有動 DB，服務仍跑舊 image）：1. ./deploy.sh --confirm-migrator-stopped %s；2. 用 -migrate=status 確認版本指紋等於回滾清單記的基準；3. ./deploy.sh --rollback --schema-checked %s（快速路徑：只改回 latest、⛔ 不重建）。⛔ 不能用 --clear-incomplete' \
+               "$(marker_desc)" "$MK_RID" "$MK_RID"
+           fi ;;
+         deploy/stopped)
+           if [ "$DOWNED" = 1 ]; then
+             printf '接手（未完成標記 %s）：./deploy.sh --rollback' "$(marker_desc)"
+           else
+             printf '接手（未完成標記 %s；還沒 down、服務沒有動過）：./deploy.sh --clear-incomplete %s' "$(marker_desc)" "$MK_RID"
+           fi ;;
+         *) printf '接手（未完成標記 %s）：./deploy.sh --rollback' "$(marker_desc)" ;;
+       esac ;;
+  esac
+}
+# down 之前寫未完成標記失敗（含「已換檔、讀回逾時」）：先刪掉這一次可能寫進去的標記，再依實際標記給接手指令
+die_pre_down_marker() {
+  clear_own_marker
+  die "寫不進未完成標記 $INCOMPLETE_FILE（或寫入逾時），$1。$(takeover_hint)"
+}
+
+# ── 最近一次部署的紀錄與部署紀錄（T-094）──
+LAST_RID=""
+LAST_STAGE=""
+# read_last：讀 .deploy-last。0＝讀得懂（填 LAST_RID、LAST_STAGE）；1＝不存在；2＝讀不懂或讀不到
+read_last() {
+  local out
+  LAST_RID=""; LAST_STAGE=""
+  out="$(fileop last-read 'if [ ! -e "$1" ] && [ ! -L "$1" ]; then printf none; exit 0; fi; printf "line:"; cat "$1"' "$LAST_FILE" 2>/dev/null)" || return 2
+  [ "$out" = none ] && return 1
+  [[ "$out" =~ ^line:run_id\ ([A-Za-z0-9_.-]{1,30})\ (started|manifest|done)$ ]] || return 2
+  LAST_RID="${BASH_REMATCH[1]}"; LAST_STAGE="${BASH_REMATCH[2]}"
+}
+write_last() { write_line last "$LAST_FILE" "run_id $RUN_ID $1"; }
+# history_append 事件…：追加一行「時刻 RUN_ID 事件」；失敗回 1（呼叫端決定要不要停）
+history_append() {
+  local line
+  line="$(TZ="$DEPLOY_TZ" date '+%Y-%m-%dT%H:%M:%S%:z') $RUN_ID $*"
+  fileop history 'umask 077; printf "%s\n" "$2" >> "$1" && tail -n 200 "$1" | grep -qxF -- "$2"' "$HISTORY_FILE" "$line" 2>/dev/null
+}
+
+# ── 停機預算與可部署時段（T-094 計畫書 3.1）──
+# 停機預算：最後一次時段判斷到「最終檢查通過（含排程器已啟動）」，每一步的硬上限（含 timeout -k 的寬限）加總
+ceil_div() { echo $(( ($1 + $2 - 1) / $2 )); }
+# 停止確認裡一段等待的上限：第一次查詢＋⌈W／P⌉ 輪 ×（P＋查詢上限）（wait_sessions_zero 在累計等待 < W 時再等一輪）
+wait_bound() { local q=$((BACKTEST_CHECK_TIMEOUT_SEC + 5)); echo $(( q + $(ceil_div "$1" "$STOP_POLL_SEC") * (STOP_POLL_SEC + q) )); }
+budget_base() {
+  local f=$((FILE_OP_TIMEOUT_SEC + 2)) d=$((DOCKER_CALL_TIMEOUT_SEC + 5))
+  # 寫標記 2 次（down 前、up 前）＋down＋up＋readiness＋排程器＋python-server＋三個服務的狀態（各 compose ps 與 inspect）
+  echo $(( 2 * f + DOWN_TIMEOUT_SEC + 10 + UP_TIMEOUT_SEC + 10 + READY_TIMEOUT_SEC + 10 + SCHED_READY_TIMEOUT_SEC + 10 + PY_READY_TIMEOUT_SEC + 10 + 6 * d ))
+}
+budget_stop_confirm() {
+  local q=$((BACKTEST_CHECK_TIMEOUT_SEC + 5))
+  # 容器狀態 3 次（container_state 的上限 15＋5）＋docker stop（45＋5）＋docker kill（15＋5）＋cancel、terminate＋三段等待
+  echo $(( 3 * 20 + 50 + 20 + 2 * q + $(wait_bound "$STOP_WAIT_SEC") + $(wait_bound "$CANCEL_WAIT_SEC") + $(wait_bound "$STOP_POLL_SEC") ))
+}
+budget_mig() {
+  local f=$((FILE_OP_TIMEOUT_SEC + 2)) q=$((BACKTEST_CHECK_TIMEOUT_SEC + 5))
+  # 多出的狀態檔操作 5 次＋down 後查實例＋pg_dump＋pg_restore -l＋正式套用＋停止確認＋套用後讀狀態、查實例與指紋
+  echo $(( $(budget_base) + 5 * f + q + BACKUP_TIMEOUT_SEC + 10 + RESTORE_LIST_TIMEOUT_SEC + 5 + MIGRATE_OUTER_TIMEOUT_SEC + 10 + $(budget_stop_confirm) + CHECK_CONFIG_TIMEOUT_SEC + 5 + 2 * q ))
+}
+now_epoch() { date +%s; }
+hms() { TZ="$DEPLOY_TZ" date -d "@$1" '+%H:%M:%S'; }
+WIN_D1=(); WIN_D2=(); WIN_S=(); WIN_E=(); WIN_DL=(); WIN_AC=(); WIN_TXT=()
+# parse_windows：拆 DEPLOY_WINDOWS；格式不對回 1（⛔ 不猜）
+parse_windows() {
+  local parts p re='^([1-7])-([1-7]) ([0-9]{4})-([0-9]{4}) ([0-9]{4})( after_close)?$' t
+  WIN_D1=(); WIN_D2=(); WIN_S=(); WIN_E=(); WIN_DL=(); WIN_AC=(); WIN_TXT=()
+  IFS=';' read -r -a parts <<<"$DEPLOY_WINDOWS"
+  [ "${#parts[@]}" -ge 1 ] || return 1
+  for p in "${parts[@]}"; do
+    [[ "$p" =~ $re ]] || return 1
+    [ "${BASH_REMATCH[1]}" -le "${BASH_REMATCH[2]}" ] || return 1
+    for t in "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}" "${BASH_REMATCH[5]}"; do
+      [ $((10#${t:0:2})) -le 23 ] && [ $((10#${t:2:2})) -le 59 ] || return 1
+    done
+    [ $((10#${BASH_REMATCH[3]})) -le $((10#${BASH_REMATCH[4]})) ] && [ $((10#${BASH_REMATCH[4]})) -le $((10#${BASH_REMATCH[5]})) ] || return 1
+    WIN_D1+=("${BASH_REMATCH[1]}"); WIN_D2+=("${BASH_REMATCH[2]}"); WIN_S+=("${BASH_REMATCH[3]}"); WIN_E+=("${BASH_REMATCH[4]}")
+    WIN_DL+=("${BASH_REMATCH[5]}"); WIN_AC+=("${BASH_REMATCH[6]:+1}"); WIN_TXT+=("$p")
+  done
+}
+# win_at 日期 HHMM 秒：那一天那個時刻的 epoch（DEPLOY_TZ）
+win_at() { TZ="$DEPLOY_TZ" date -d "$1 ${2:0:2}:${2:2:2}:$3" +%s; }
+# after_close 的結果：AC_STATE＝ok／不成立的原因；只有當下落在帶 after_close 的時段裡才查（ac_refresh）
+AC_STATE=""
+ac_refresh() {
+  local now dow ymd i need=0 out rc=0
+  AC_STATE=""
+  now="$(now_epoch)"; read -r dow ymd <<<"$(TZ="$DEPLOY_TZ" date -d "@$now" '+%u %F')"
+  for i in "${!WIN_TXT[@]}"; do
+    [ -n "${WIN_AC[$i]}" ] || continue
+    if [ "$dow" -lt "${WIN_D1[$i]}" ] || [ "$dow" -gt "${WIN_D2[$i]}" ]; then continue; fi
+    [ "$now" -ge "$(win_at "$ymd" "${WIN_S[$i]}" 00)" ] && [ "$now" -le "$(win_at "$ymd" "${WIN_E[$i]}" 59)" ] && need=1
+  done
+  [ "$need" = 1 ] || return 0
+  db_query "$AFTER_CLOSE_SQL" || rc=$?
+  if [ "$rc" != 0 ]; then AC_STATE="查不到收盤批次的狀態（結束碼 $rc）"; return 0; fi
+  out="$DBQ_OUT"
+  case "$out" in
+    $'success|true|success|true|0\n'|$'skipped|true|success|true|0\n') AC_STATE=ok ;;
+    *) AC_STATE="收盤批次不成立（最新一輪 daily_close|結束|緊接的 sr_zone_verify|結束|重疊或之後的其他輪＝${out%$'\n'}）" ;;
+  esac
+}
+# window_check 模式 預算：mode＝start（開始前：在某一段內）、mig（5b 有待套用的 migration：現在＋預算 ≤ 恢復期限）、
+#   final（down 前的最後判斷：只讀時鐘；現在＋寫標記上限 ≤ 結束的 :59、現在＋預算 ≤ 恢復期限）。after_close 用之前查好的 AC_STATE。
+#   回 0＝放行；WIN_MSG 是判斷的說明
+WIN_MSG=""
+window_check() {
+  local mode="$1" budget="$2" now dow ymd i st en dl f=$((FILE_OP_TIMEOUT_SEC + 2)) ok why="" latest
+  WIN_MSG=""
+  now="$(now_epoch)"; read -r dow ymd <<<"$(TZ="$DEPLOY_TZ" date -d "@$now" '+%u %F')"
+  for i in "${!WIN_TXT[@]}"; do
+    if [ "$dow" -lt "${WIN_D1[$i]}" ] || [ "$dow" -gt "${WIN_D2[$i]}" ]; then continue; fi
+    st="$(win_at "$ymd" "${WIN_S[$i]}" 00)"; en="$(win_at "$ymd" "${WIN_E[$i]}" 59)"; dl="$(win_at "$ymd" "${WIN_DL[$i]}" 00)"
+    if [ "$now" -lt "$st" ] || [ "$now" -gt "$en" ]; then continue; fi
+    latest=$((en - f)); [ $((dl - budget)) -lt "$latest" ] && latest=$((dl - budget))
+    ok=1
+    if [ -n "${WIN_AC[$i]}" ] && [ "$AC_STATE" != ok ]; then ok=0; why="$why；時段「${WIN_TXT[$i]}」：${AC_STATE:-收盤批次還沒查}"; fi
+    case "$mode" in
+      mig|final) if [ "$((now + budget))" -gt "$dl" ]; then ok=0; why="$why；時段「${WIN_TXT[$i]}」：現在＋停機預算 ${budget} 秒會超過恢復期限 ${WIN_DL[$i]:0:2}:${WIN_DL[$i]:2:2}（最晚 $(hms "$latest") 要 down）"; fi ;;
+    esac
+    if [ "$mode" = final ] && [ "$((now + f))" -gt "$en" ]; then ok=0; why="$why；時段「${WIN_TXT[$i]}」：時段尾端要預留寫標記的 ${f} 秒（最晚 $(hms "$latest") 要 down）"; fi
+    if [ "$ok" = 1 ]; then
+      WIN_MSG="時段「${WIN_TXT[$i]}」（現在 $(hms "$now")；停機預算 ${budget} 秒，最晚 $(hms "$latest") 要 down）"
+      return 0
+    fi
+  done
+  WIN_MSG="現在 $(hms "$now")（星期 $dow）不在可部署時段${why:-（DEPLOY_WINDOWS＝$DEPLOY_WINDOWS）}"
+  return 1
+}
+# preflight 用：印出目前的時段判斷與兩條路徑最晚可停機的時點（⛔ 不因時段失敗）
+window_report() {
+  local b0 b1
+  b0="$(budget_base)"; b1="$(budget_mig)"
+  echo "==> 停機預算：沒有 migration ${b0} 秒、有 migration ${b1} 秒"
+  if window_check final "$b0"; then echo "==> 時段（沒有 migration）：$WIN_MSG"; else echo "==> ⚠️ 時段（沒有 migration）：$WIN_MSG"; fi
+  if window_check final "$b1"; then echo "==> 時段（有 migration）：$WIN_MSG"; else echo "==> ⚠️ 時段（有 migration）：$WIN_MSG"; fi
+}
+
+# ── 工作表與 backend 的 log（T-094 計畫書 3.2）──
+DEPLOY_PGOPTIONS=""
+# db_query SQL：唯讀查詢（timezone 是 DEPLOY_TZ），成功時把原始輸出（含結尾的換行）放進 DBQ_OUT；失敗回 docker／timeout 的結束碼
+DBQ_OUT=""
+db_query() {
+  local out rc=0
+  DBQ_OUT=""
+  out="$(timeout -k 5 "$BACKTEST_CHECK_TIMEOUT_SEC" docker exec -e PGOPTIONS="$DEPLOY_PGOPTIONS" "$DB_CONTAINER" \
+    psql -U "$DB_USER" -d "$DB_NAME" -X -v ON_ERROR_STOP=1 -qtAc "$1" 2>/dev/null && printf '#')" || rc=$?
+  [ "$rc" = 0 ] || return "$rc"
+  DBQ_OUT="${out%#}"
+}
+# check_jobs 階段 [補充說明]：job_runs ⛔ 沒有 running、四張工作表⛔ 沒有 pending／running。查不到、逾時、格式不對都停下；⛔ 不可略過
+check_jobs() {
+  local where="$1" extra="${2:-}" out rc=0 names
+  db_query "$JOBS_CHECK_SQL" || rc=$?
+  out="$DBQ_OUT"
+  case "$rc" in
+    0) ;;
+    124|137) die "查排程與工作表逾時（${BACKTEST_CHECK_TIMEOUT_SEC} 秒），停止部署（$where）$extra" ;;
+    *) die "查排程與工作表失敗（結束碼 $rc；⛔ 不顯示原始錯誤），停止部署（$where）$extra" ;;
+  esac
+  [[ "$out" =~ ^([0-9]+)[|]([0-9]+)[|]([0-9]+)[|]([0-9]+)[|]([0-9]+)$'\n'$ ]] || die "查排程與工作表的輸出格式不對，停止部署（$where）$extra"
+  if [ "${BASH_REMATCH[1]}" != 0 ]; then
+    if db_query "$JOBS_RUNNING_SQL"; then names="$DBQ_OUT"; else names="（列不出名稱）"; fi
+    die "job_runs 有 ${BASH_REMATCH[1]} 筆 running（${names%$'\n'}），等它結束再部署（卡住的紀錄見 docs/development-workflow.md「live 排程失敗的唯讀查證」；⛔ 不可略過），停止部署（$where）$extra"
+  fi
+  if [ "${BASH_REMATCH[2]}${BASH_REMATCH[3]}${BASH_REMATCH[4]}${BASH_REMATCH[5]}" != 0000 ]; then
+    die "工作表還有 pending／running（chip_sync_jobs ${BASH_REMATCH[2]}、market_backfill_jobs ${BASH_REMATCH[3]}、sr_scoring_train_jobs ${BASH_REMATCH[4]}、sr_evaluation_jobs ${BASH_REMATCH[5]}），等它結束再部署（⛔ 不可略過），停止部署（$where）$extra"
+  fi
+  echo "==> 排程與工作表：job_runs running 0、四張工作表 pending／running 0"
+}
+# backend_cid：compose 的 backend 容器 ID（剛好一個；查不到回 1）
+backend_cid() {
+  local ids
+  ids="$(timeout -k 5 "$DOCKER_CALL_TIMEOUT_SEC" "${COMPOSE[@]}" ps -q backend 2>/dev/null)" || return 1
+  [[ "$ids" =~ ^[A-Za-z0-9_]+$ ]] || return 1
+  printf '%s\n' "$ids"
+}
+# check_start_failed_log 階段 [補充說明]：正在跑的 backend 最近 DEPLOY_LOG_LOOKBACK 的 log ⛔ 沒有 job_runs start failed
+# （開始紀錄寫不進去、工作照跑，工作表看不到）；讀不到 log 也停下；⛔ 不可略過
+check_start_failed_log() {
+  local where="$1" extra="${2:-}" cid out hits
+  cid="$(backend_cid)" || die "查不到 backend 的容器（讀 log 用），停止部署（$where）$extra"
+  out="$(timeout -k 5 "$DOCKER_CALL_TIMEOUT_SEC" docker logs --since "$DEPLOY_LOG_LOOKBACK" "$cid" 2>&1)" \
+    || die "讀不到 backend 最近 $DEPLOY_LOG_LOOKBACK 的 log，停止部署（$where）$extra"
+  hits="$(printf '%s\n' "$out" | grep -F -- "$LOG_START_FAILED" | grep -o '"job":"[^"]*"' | sed 's/"job":"\(.*\)"/\1/' | sort -u | tr '\n' ' ')" || true
+  if printf '%s\n' "$out" | grep -qF -- "$LOG_START_FAILED"; then
+    die "backend 最近 $DEPLOY_LOG_LOOKBACK 的 log 有 $LOG_START_FAILED（${hits:-job 不明}）：那一輪⛔ 沒有寫進 job_runs、工作表看不到，要人工確認已經結束（⛔ 不可略過），停止部署（$where）$extra"
+  fi
+  echo "==> backend 最近 $DEPLOY_LOG_LOOKBACK 的 log：⛔ 沒有 $LOG_START_FAILED"
+}
+
+# ── 部署後驗證用的讀取（T-094 計畫書 3.5）──
+# env_hash 容器ID：容器 Config.Env 裡「.env 出現的鍵」的 鍵=值 排序後的 SHA-256（⛔ 不印出值）
+env_hash() {
+  local keys out
+  keys="$(sed -n 's/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}\([A-Za-z_][A-Za-z0-9_]*\)[[:space:]]*=.*/\2/p' "$APP_ENV_FILE" | sort -u)" || return 1
+  out="$(timeout -k 5 "$DOCKER_CALL_TIMEOUT_SEC" docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$1" 2>/dev/null)" || return 1
+  printf '%s\n' "$out" | awk -F= 'NR == FNR { k[$0] = 1; next } ($1 in k)' <(printf '%s\n' "$keys") - | LC_ALL=C sort | sha256sum | cut -c1-64
+}
+# ui_entry_served：backend 回的 / 引用的入口檔名；ui_entry_built：build 目錄的 dist/index.html 引用的入口檔名
+ui_entry_served() {
+  local t="$DOCKER_CALL_TIMEOUT_SEC"
+  timeout -k 5 "$t" "${COMPOSE[@]}" exec -T backend wget -q -T "$t" -O - http://127.0.0.1:8080/ 2>/dev/null | grep -o 'index-[A-Za-z0-9_-]*\.js' | head -1
+}
+ui_entry_built() {
+  fileop ui-entry 'grep -o "index-[A-Za-z0-9_-]*\.js" "$1" | head -1' "$PROJECT_DIR/backend/internal/ui/dist/index.html" 2>/dev/null
+}
+
+# post_verify：部署後驗證（最終檢查通過之後）。不成立的項目放進 VFAIL、只警告的放進 VWARN（⛔ 不停下、⛔ 不回滾）
+VFAIL=(); VWARN=(); ENV1=""; UI_S=""; UI_B=""
+post_verify() {
+  local cid out n fp want q rc=0 jobs bt svc
+  VFAIL=(); VWARN=()
+  echo "==> 部署後驗證"
+  if [ "$BASE_PENDING" != "-" ]; then want="$after_fp"; else want="$BASE_FP"; fi
+  if ! cid="$(backend_cid)"; then
+    VFAIL+=("查不到新 backend 的容器")
+  elif ! out="$(timeout -k 5 "$DOCKER_CALL_TIMEOUT_SEC" docker logs "$cid" 2>&1)"; then
+    VFAIL+=("讀不到新 backend 的 log")
+  else
+    n="$(printf '%s\n' "$out" | grep -cE -- "$LOG_CONFIG_BAD" || true)"
+    [ "$n" = 0 ] || VFAIL+=("backend 的 log 有 $n 行設定錯誤（config contract violated／config load failed）")
+    n="$(printf '%s\n' "$out" | grep -ci -- panic || true)"
+    [ "$n" = 0 ] || VFAIL+=("backend 的 log 有 $n 行 panic")
+    if ! printf '%s\n' "$out" | grep -qF -- "$LOG_REDIS_OK"; then
+      if printf '%s\n' "$out" | grep -qF -- "$LOG_REDIS_OFF"; then VWARN+=("Redis 停用（log 是「$LOG_REDIS_OFF」）")
+      else VFAIL+=("backend 的 log ⛔ 沒有 $LOG_REDIS_OK"); fi
+    fi
+    fp="$(printf '%s\n' "$out" | grep -F -- "$LOG_SCHEMA_OK" | grep -o '"fingerprint":"[0-9a-f]*"' | tail -1 | sed 's/.*:"\(.*\)"/\1/')" || true
+    if [ -z "$fp" ]; then VFAIL+=("backend 的 log ⛔ 沒有 $LOG_SCHEMA_OK")
+    elif [ "$fp" != "$want" ]; then VFAIL+=("schema 檢查的版本指紋 ${fp:0:12}… 跟這次部署後的 ${want:0:12}… 不同"); fi
+    printf '%s\n' "$out" | grep -qF -- "$LOG_ORPHAN_FAILED" && VFAIL+=("backend 的 log 有「$LOG_ORPHAN_FAILED」：被中斷的排程可能仍顯示為 running")
+    printf '%s\n' "$out" | grep -qF -- "$LOG_ORPHAN_ABORTED" && VFAIL+=("backend 的 log 有「$LOG_ORPHAN_ABORTED」：這次重啟回收了殘留的 running")
+    ENV1="$(env_hash "$cid")" || ENV1=""
+    if [ -z "$ENV1" ]; then VFAIL+=("讀不到新 backend 的設定（Config.Env）")
+    elif [ "$ENV1" != "$ENV0" ]; then VFAIL+=(".env 管的鍵在容器裡的值跟部署前不同（雜湊 ${ENV0:0:12}… → ${ENV1:0:12}…）"); fi
+  fi
+  UI_B="$(ui_entry_built)" || UI_B=""
+  UI_S="$(ui_entry_served)" || UI_S=""
+  if [ -z "$UI_B" ]; then VFAIL+=("讀不到 build 目錄的前端入口（backend/internal/ui/dist/index.html）")
+  elif [ "$UI_S" != "$UI_B" ]; then VFAIL+=("backend 回的前端入口 ${UI_S:-（讀不到）} 不是這一版的 $UI_B"); fi
+  # 被這次重啟中斷的排程：啟動時回收把殘留的 running 改成 aborted（之後再查工作表會是全零），直接查回收的結果
+  q="SELECT count(*) || '|' || coalesce(string_agg(job_name || '@' || to_char(started_at, 'MM-DD HH24:MI'), ',' ORDER BY id), '-') FROM job_runs WHERE status = 'aborted' AND error = '$JOB_ABORTED_ERROR' AND finished_at >= to_timestamp($DOWN_AT)"
+  db_query "$q" || rc=$?
+  out="$DBQ_OUT"
+  if [ "$rc" != 0 ] || ! [[ "$out" =~ ^([0-9]+)[|](.*)$'\n'$ ]]; then VFAIL+=("查不到這次重啟回收的排程紀錄")
+  elif [ "${BASH_REMATCH[1]}" != 0 ]; then VFAIL+=("這次重啟中斷了 ${BASH_REMATCH[1]} 筆排程（被回收成 aborted：${BASH_REMATCH[2]}）"); fi
+  rc=0; db_query "$JOBS_CHECK_SQL" || rc=$?
+  jobs="$DBQ_OUT"
+  bt="$(timeout -k 5 "$BACKTEST_CHECK_TIMEOUT_SEC" docker exec -e PGOPTIONS="$BACKTEST_PGOPTIONS" "$DB_CONTAINER" \
+    psql -U "$DB_USER" -d "$DB_NAME" -X -v ON_ERROR_STOP=1 -qtAc "$BACKTEST_CHECK_SQL" 2>/dev/null)" || rc=1
+  if [ "$rc" != 0 ] || [ "$jobs" != $'0|0|0|0|0\n' ] || [ "$bt" != '0|0' ]; then
+    VWARN+=("工作表不是全零或查不到（job_runs／四張工作表 ${jobs%$'\n'}、回測 ${bt:-?}；服務已經在跑，排程可能剛好觸發）")
+  fi
+  if ! { read_manifest "$ROLLBACK_FILE" && [ "$RB_RID" = "$RUN_ID" ]; }; then
+    VFAIL+=("回滾清單不是這一次的（run_id ${RB_RID:-讀不懂}）")
+  else
+    for svc in "${RB_SERVICES[@]}"; do
+      [ "${RB_ID[$svc]}" = "${CUR_ID[$svc]}" ] || VFAIL+=("回滾清單的 $svc 目標 $(short_id "${RB_ID[$svc]}") 不是部署前在跑的 $(short_id "${CUR_ID[$svc]}")")
+    done
+  fi
+  for v in ${VWARN[@]+"${VWARN[@]}"}; do echo "==> ⚠️ $v"; done
+}
+# print_summary：固定格式的摘要（可以直接貼回計畫書）
+print_summary() {
+  local svc mig
+  if [ "$BASE_PENDING" != "-" ]; then mig="套用 $BASE_PENDING（版本指紋 ${BASE_FP:0:12}… → ${after_fp:0:12}…）"; else mig="⛔ 沒有待套用的（版本指紋 ${BASE_FP:0:12}…）"; fi
+  echo "==> 摘要（T-094）"
+  echo "  run_id：$RUN_ID"
+  echo "  git：$GIT0 → $(git -C "$PROJECT_DIR" rev-parse --short HEAD 2>/dev/null || echo '?')"
+  for svc in "${RB_SERVICES[@]}"; do echo "  $svc：$(short_id "${CUR_ID[$svc]}") → $(short_id "${NEW_ID[$svc]}")"; done
+  echo "  migration：$mig"
+  echo "  .env 管的鍵的雜湊：${ENV0:0:12} → ${ENV1:0:12}"
+  echo "  前端入口：${UI_S:-?}（build 目錄 ${UI_B:-?}）"
+  echo "  回滾清單：run_id $RUN_ID（$(ids_line CUR_ID)）"
+  echo "  時段：${OUTSIDE_REASON:+時段外部署（$OUTSIDE_REASON）}${OUTSIDE_REASON:-$WIN_MSG}"
+  echo "  部署後驗證：$([ "${#VFAIL[@]}" = 0 ] && echo 通過 || echo "${#VFAIL[@]} 項不成立")、警告 ${#VWARN[@]} 項"
 }
 
 # wait_backend_ready 動作 提示：backend readiness（「container 內打 /health 拿到成功回應」而且「RestartCount 是 0」）。
@@ -798,21 +1203,21 @@ wait_backend_ready() {
     t="$(remaining "$READY_REQUEST_TIMEOUT_SEC")"
     [ "$t" -gt 0 ] || break
     checks=$((checks + 1))
-    cid="$(timeout "$t" "${COMPOSE[@]}" ps -q backend 2>/dev/null || true)"
+    cid="$(timeout -k 5 "$t" "${COMPOSE[@]}" ps -q backend 2>/dev/null || true)"
     if [ -n "$cid" ]; then
       t="$(remaining "$READY_REQUEST_TIMEOUT_SEC")"
       [ "$t" -gt 0 ] || break
-      restarts="$(timeout "$t" docker inspect -f '{{.RestartCount}}' "$cid" 2>/dev/null || echo "?")"
+      restarts="$(timeout -k 5 "$t" docker inspect -f '{{.RestartCount}}' "$cid" 2>/dev/null || echo "?")"
       if [ "$restarts" != "0" ] && [ "$restarts" != "?" ]; then
         die "backend 重啟過（RestartCount $restarts），${what}失敗；看 log：docker compose logs --tail 200 backend（⛔ 沒有自動回滾）。$hint"
       fi
       t="$(remaining "$READY_REQUEST_TIMEOUT_SEC")"
       [ "$t" -gt 0 ] || break
-      if timeout "$t" "${COMPOSE[@]}" exec -T backend wget -q -T "$t" -O /dev/null http://127.0.0.1:8080/health >/dev/null 2>&1; then
+      if timeout -k 5 "$t" "${COMPOSE[@]}" exec -T backend wget -q -T "$t" -O /dev/null http://127.0.0.1:8080/health >/dev/null 2>&1; then
         # 成功回應之後再確認一次：沒有重啟過、而且還在截止時間之內
         t="$(remaining "$READY_REQUEST_TIMEOUT_SEC")"
         [ "$t" -gt 0 ] || break
-        restarts="$(timeout "$t" docker inspect -f '{{.RestartCount}}' "$cid" 2>/dev/null || echo "?")"
+        restarts="$(timeout -k 5 "$t" docker inspect -f '{{.RestartCount}}' "$cid" 2>/dev/null || echo "?")"
         if [ "$restarts" = "0" ] && [ "$SECONDS" -le "$deadline" ]; then
           echo "==> backend ready：/health 正常、RestartCount 0（第 $checks 次確認）"
           return 0
@@ -827,12 +1232,41 @@ wait_backend_ready() {
   die "等了 ${READY_TIMEOUT_SEC} 秒 backend 還沒 ready（確認 $checks 次），${what}失敗；看 log：docker compose logs --tail 200 backend（⛔ 沒有自動回滾）。$hint"
 }
 
+# wait_scheduler 動作 提示（T-094）：/health 只確認 DB 連得上、可能比排程器先成功；新容器的 log 出現 scheduler started
+# （所有 cron 註冊完、cron.Start() 之後才印）才算恢復，同時 cron register failed 要是 0。總上限 SCHED_READY_TIMEOUT_SEC，每個呼叫都有 -k
+wait_scheduler() {
+  local what="$1" hint="$2" deadline t cid out r
+  echo "==> 等 backend 的排程器啟動（最多 ${SCHED_READY_TIMEOUT_SEC} 秒）"
+  deadline=$((SECONDS + SCHED_READY_TIMEOUT_SEC))
+  while :; do
+    r=$((deadline - SECONDS)); [ "$r" -gt 0 ] || break
+    t="$DOCKER_CALL_TIMEOUT_SEC"; [ "$t" -le "$r" ] || t="$r"
+    cid="$(timeout -k 5 "$t" "${COMPOSE[@]}" ps -q backend 2>/dev/null || true)"
+    r=$((deadline - SECONDS)); [ "$r" -gt 0 ] || break
+    t="$DOCKER_CALL_TIMEOUT_SEC"; [ "$t" -le "$r" ] || t="$r"
+    if [[ "$cid" =~ ^[A-Za-z0-9_]+$ ]] && out="$(timeout -k 5 "$t" docker logs "$cid" 2>&1)"; then
+      if printf '%s\n' "$out" | grep -qF -- "$LOG_CRON_FAILED"; then
+        die "backend 的 log 有 $LOG_CRON_FAILED（排程註冊失敗），${what}失敗（⛔ 沒有自動回滾）。$hint"
+      fi
+      if printf '%s\n' "$out" | grep -qF -- "$LOG_SCHED_STARTED"; then
+        echo "==> 排程器已啟動：log 有 $LOG_SCHED_STARTED、⛔ 沒有 $LOG_CRON_FAILED"
+        return 0
+      fi
+    fi
+    r=$((deadline - SECONDS)); [ "$r" -gt 0 ] || break
+    t=2; [ "$t" -le "$r" ] || t="$r"
+    sleep "$t"
+  done
+  die "等了 ${SCHED_READY_TIMEOUT_SEC} 秒 backend 的 log 還沒有 $LOG_SCHED_STARTED（排程器沒有啟動），${what}失敗；看 log：docker compose logs --tail 200 backend（⛔ 沒有自動回滾）。$hint"
+}
+
 # final_check 動作 提示：部署與回滾共用的最終檢查（EXPECT_ID 是三個服務預期的 image ID）。
-#   backend readiness → python-server 的 /health（總上限 PY_READY_TIMEOUT_SEC）→ 三個容器都 running、RestartCount 0、image 等於預期。
+#   backend readiness → 排程器已啟動（T-094）→ python-server 的 /health（總上限 PY_READY_TIMEOUT_SEC）→ 三個容器都 running、RestartCount 0、image 等於預期。
 # 失敗就停下（帶提示）；⛔ 不做其他動作
 final_check() {
   local what="$1" hint="$2" deadline r t svc s cid st rc img
   wait_backend_ready "$what" "$hint"
+  wait_scheduler "$what" "$hint"
   echo "==> 等 python-server ready（最多 ${PY_READY_TIMEOUT_SEC} 秒）"
   deadline=$((SECONDS + PY_READY_TIMEOUT_SEC))
   while :; do
@@ -892,7 +1326,17 @@ preflight_rollback() {
   fi
 }
 
-# do_rollback：./deploy.sh --rollback [--schema-checked RUN_ID]。照回滾清單把三個服務換回上一版（⛔ 不碰 DB、⛔ 不回退 git）
+# current_line：三個服務目前的狀態（唯讀；給人看）
+current_line() {
+  local svc s cid st rc img out=""
+  for svc in "${RB_SERVICES[@]}"; do
+    if s="$(svc_state "$svc")"; then read -r cid st rc img <<<"$s"; out="$out${out:+、}$svc $st $(short_id "$img")"
+    else out="$out${out:+、}$svc $s"; fi
+  done
+  printf '%s' "$out"
+}
+
+# do_rollback：./deploy.sh --rollback [--schema-checked RUN_ID | --run-id RUN_ID]。照回滾清單把三個服務換回上一版（⛔ 不碰 DB、⛔ 不回退 git）
 do_rollback() {
   local stop="停止回滾（⛔ 沒有改任何標籤、⛔ 沒有 up）" svc s cid st rc img fast=1 mrc=0 why
   take_lock "$stop"
@@ -926,6 +1370,24 @@ do_rollback() {
   fi
   if [ "$mrc" = 1 ] && [ "$MK_RID" != "$RB_RID" ]; then
     die "未完成標記（$(marker_desc)）的 RUN_ID 跟回滾清單的 $RB_RID 不同（原標記⛔ 沒有改），$stop；請人工查明"
+  fi
+  # T-094：回滾清單的歸屬。有未完成標記時以標記為準（復原優先權，上面已核對標記＝清單）；--schema-checked／--run-id 視同明確指定；
+  # 其他情況只接受「.deploy-last 是清單的 run_id、而且停在 manifest 或 done」——部署在留回滾目標之前就停下時，⛔ 不在不知情時退回更舊的版本
+  if [ -n "$RB_RUN_ID" ]; then
+    [ "$RB_RUN_ID" = "$RB_RID" ] || die "--run-id $RB_RUN_ID 跟回滾清單的 run_id $RB_RID 不同，$stop"
+    echo "==> --run-id $RB_RUN_ID：明確指定這份回滾清單（⛔ 不看最近一次部署的紀錄）"
+  elif [ -z "$SCHEMA_CHECKED" ] && [ "$mrc" = 0 ]; then
+    local lrc=0 fact
+    read_last || lrc=$?
+    if ! { [ "$lrc" = 0 ] && [ "$LAST_RID" = "$RB_RID" ] && { [ "$LAST_STAGE" = manifest ] || [ "$LAST_STAGE" = "done" ]; }; }; then
+      case "$lrc" in
+        0) if [ "$LAST_STAGE" = started ]; then fact="最近一次部署 $LAST_RID 停在留回滾目標之前（.deploy-last 是 started）"
+           else fact="最近一次部署 $LAST_RID 的紀錄跟回滾清單 $RB_RID 不同"; fi ;;
+        1) fact="沒有最近一次部署的紀錄（$LAST_FILE 不存在：換上這一版 deploy.sh 之後還沒部署過）" ;;
+        *) fact="最近一次部署的紀錄 $LAST_FILE 讀不到或讀不懂" ;;
+      esac
+      die "$fact；回滾清單是 $RB_RID 的，目標是 $(ids_line RB_ID)；三個服務目前：$(current_line)。真的要退回 $RB_RID 之前的版本，用 ./deploy.sh --rollback --run-id $RB_RID，$stop"
+    fi
   fi
   # 一般回滾：改任何標籤之前，目前 DB 的實例識別與版本指紋要等於回滾清單記的（套用成功過就是套用後的）。
   # 腳本（DB_CONTAINER）與 compose 的 backend（compose 的 DSN）兩邊都要核對：只查一邊的話，另一邊指到別的 DB 時看不出來。
@@ -989,6 +1451,12 @@ do_clear() {
 }
 
 # ── 1. preflight（都在 git pull 之前）────────────────────────
+# T-094：一般部署在 preflight 的第一步就拿部署鎖、整個部署都持有（.deploy-last 不會被同時啟動的另一次部署蓋掉）；--preflight ⛔ 不拿鎖
+if [ "$OP" = deploy ]; then
+  take_lock "停止部署（還沒 pull、還沒 down）"
+  echo "==> 部署鎖：$LOCK_FILE（run_id $RUN_ID）"
+  echo "==> ⚠️ 部署期間⛔ 不從前端或 API 手動觸發排程與回測（工作表的檢查擋不住最後一次檢查之後才開始的工作）"
+fi
 echo "==> preflight"
 # 查回測用的 DB 設定：佔位值或空字串、不允許的字元 → 停下（⛔ 不呼叫 docker；值會拼進 docker 的參數）
 for kv in "DB_CONTAINER=$DB_CONTAINER" "DB_USER=$DB_USER" "DB_NAME=$DB_NAME"; do
@@ -1025,6 +1493,20 @@ if [ "$OP" = deploy ] || [ "$OP" = preflight ]; then
 fi
 if ! { [[ "$DOCKER_CALL_TIMEOUT_SEC" =~ ^[1-9][0-9]*$ ]] && [[ "$PY_READY_TIMEOUT_SEC" =~ ^[1-9][0-9]*$ ]]; }; then
   die "DOCKER_CALL_TIMEOUT_SEC／PY_READY_TIMEOUT_SEC 要是正整數，停止（還沒 pull、還沒 down）"
+fi
+# T-094：狀態檔的上限（所有操作都會用到）
+[[ "$FILE_OP_TIMEOUT_SEC" =~ ^[1-9][0-9]*$ ]] || die "FILE_OP_TIMEOUT_SEC 要是正整數，停止（還沒 pull、還沒 down）"
+[[ "$DEPLOY_TZ" =~ ^[A-Za-z_]+(/[A-Za-z_]+)*$ ]] || die "DEPLOY_TZ 的格式不對（例如 Asia/Taipei），停止（還沒 pull、還沒 down）"
+DEPLOY_PGOPTIONS="$BACKTEST_PGOPTIONS -c timezone=$DEPLOY_TZ"
+# T-094：部署閘門的設定（--rollback 等其他操作⛔ 不查：回滾要在最糟的情況下也能用）
+if [ "$OP" = deploy ] || [ "$OP" = preflight ]; then
+  for kv in "DOWN_TIMEOUT_SEC=$DOWN_TIMEOUT_SEC" "UP_TIMEOUT_SEC=$UP_TIMEOUT_SEC" "SCHED_READY_TIMEOUT_SEC=$SCHED_READY_TIMEOUT_SEC" \
+    "READY_TIMEOUT_SEC=$READY_TIMEOUT_SEC" "BACKUP_TIMEOUT_SEC=$BACKUP_TIMEOUT_SEC" "RESTORE_LIST_TIMEOUT_SEC=$RESTORE_LIST_TIMEOUT_SEC"; do
+    [[ "${kv#*=}" =~ ^[1-9][0-9]*$ ]] || die "${kv%%=*} 要是正整數，停止部署（還沒 pull、還沒 down）"
+  done
+  [[ "$DEPLOY_LOG_LOOKBACK" =~ ^[1-9][0-9]*[smh]$ ]] || die "DEPLOY_LOG_LOOKBACK 的格式不對（例如 2h、90m），停止部署（還沒 pull、還沒 down）"
+  parse_windows || die "DEPLOY_WINDOWS 的格式不對（每段「星期 開始-結束 恢復期限 [after_close]」，例如 1-5 1405-1450 1458），停止部署（還沒 pull、還沒 down）"
+  TZ="$DEPLOY_TZ" date -d "@0" +%F >/dev/null 2>&1 || die "DEPLOY_TZ=$DEPLOY_TZ 用不了，停止部署（還沒 pull、還沒 down）"
 fi
 # readiness 用 timeout 限制每次請求（coreutils；⛔ 不能缺，否則一個卡住的請求就沒有上限）
 command -v timeout >/dev/null 2>&1 || die "找不到 timeout 指令（coreutils），停止部署（還沒 down）"
@@ -1101,8 +1583,31 @@ case "$OP" in
   *) die "內部錯誤：操作模式不明（$OP）" ;;
 esac
 
+# T-092：上一次部署或回滾沒有完成（未完成標記還在）就停下，⛔ 不把沒上線成功的 image 存成回滾目標。
+# T-094：提前到工作表與 log 的檢查之前（上一次在 down 之後失敗時，服務可能是停的，先講清楚要怎麼接手）；
+# 這時⛔ 不寫 .deploy-last——上一輪仍需復原時，最近一次的身分保持是那一輪的（標記有復原優先權）
+mrc=0
+read_marker || mrc=$?
+case "$mrc" in
+  1) die "上一次的 $(marker_desc) 沒有完成（未完成標記 $INCOMPLETE_FILE）：$(marker_hint)；停止部署（還沒 pull、還沒 down，回滾清單⛔ 沒有改）" ;;
+  2) die "未完成標記 $INCOMPLETE_FILE 讀不懂（⛔ 不猜），請人工查明；停止部署（還沒 pull、還沒 down，回滾清單⛔ 沒有改）" ;;
+esac
 # 回測的 pending／running（第一次）：preflight 的最後、JWT 檢查之前，所以 --preflight 也會跑到。最早擋下，什麼都還沒動。
 check_backtests "還沒 pull、還沒 down"
+# T-094：排程與工作表、開始紀錄寫不進去的工作（⛔ 不可略過；--preflight 也會跑到）
+check_jobs "還沒 pull、還沒 down"
+check_start_failed_log "還沒 pull、還沒 down"
+# T-094：可部署時段（開始前：在某一段內；--outside-window 略過；--preflight 只印出、⛔ 不因時段失敗）
+if [ "$OP" = deploy ]; then
+  ac_refresh
+  if [ -n "$OUTSIDE_REASON" ]; then
+    echo "==> ⚠️ 時段外部署（--outside-window）：$OUTSIDE_REASON；停機預算：沒有 migration $(budget_base) 秒、有 migration $(budget_mig) 秒"
+  elif window_check start "$(budget_base)"; then
+    echo "==> 可部署時段：$WIN_MSG"
+  else
+    die "$WIN_MSG；停止部署（還沒 pull、還沒 down）。時段外部署要用 ./deploy.sh --outside-window \"理由\""
+  fi
+fi
 
 # ── 2. 最終設定裡的 JWT（在 git pull 之前就能先擋）──────────
 # 用跟部署相同的參數跑 compose config，**在記憶體裡**用 awk 取出 backend 最終的 AUTH_JWT_SECRET。
@@ -1142,27 +1647,36 @@ esac
 # 用途：換上新的 deploy.sh 之前，先用暫存檔名放在 scripts 目錄試跑（SCRIPT_DIR 由腳本位置決定）。
 if [ "$PREFLIGHT_ONLY" = 1 ]; then
   preflight_rollback
+  ac_refresh
+  window_report
   avail="$(awk '/^MemAvailable:/ { print int($2 / 1024) }' "$MEMINFO_FILE" 2>/dev/null || true)"
   echo "==> preflight 通過（⛔ 沒有 pull、build、down）；MemAvailable ${avail:-?}MiB，build 的下限 ${MIN_MEM_AVAILABLE_MB}MiB"
   exit 0
 fi
 
-# ── 3. 部署鎖、留回滾目標、更新 build 目錄 ──────────────────
-# 部署互斥（T-087 review）：留回滾目標與 pull／build 之前取得同一個部署目標（scripts 目錄）的鎖；拿不到就停下（⛔ 不等）。
-# 鎖跟著程序，結束就放掉
-take_lock "停止部署（還沒 pull、還沒 down）"
-echo "==> 部署鎖：$LOCK_FILE（run_id $RUN_ID）"
-# T-092：上一次部署或回滾沒有完成（未完成標記還在）就停下，⛔ 不把沒上線成功的 image 存成回滾目標
-mrc=0
-read_marker || mrc=$?
-case "$mrc" in
-  1) die "上一次的 $(marker_desc) 沒有完成（未完成標記 $INCOMPLETE_FILE）：$(marker_hint)；停止部署（還沒 pull、還沒 down，回滾清單⛔ 沒有改）" ;;
-  2) die "未完成標記 $INCOMPLETE_FILE 讀不懂（⛔ 不猜），請人工查明；停止部署（還沒 pull、還沒 down，回滾清單⛔ 沒有改）" ;;
-esac
-# 留回滾目標：三個服務都健康才打標籤（rb-<RUN_ID> → 清單原子換上 → previous）
+# ── 3. 未完成標記、最近一次部署的紀錄、留回滾目標、更新 build 目錄 ──────────
+# 部署鎖在 preflight 的第一步就拿了、未完成標記在 preflight 就查過（T-094；部署互斥見 T-087 review）。持有鎖，標記⛔ 不會在這之間出現
 resolve_images || die "推不出三個服務的 image 名稱（docker compose config --images），停止部署（還沒 pull、還沒 down）"
+check_run_id_unused
+write_last started || die "寫不進最近一次部署的紀錄 $LAST_FILE（或寫入逾時），停止部署（還沒 pull、還沒 down）"
+HIST_STARTED=1
+if [ -n "$OUTSIDE_REASON" ]; then
+  # 時段外部署的理由是稽核紀錄：寫入並讀回核對成功才放行
+  history_append "outside-window $OUTSIDE_REASON" || die "寫不進部署紀錄 $HISTORY_FILE（時段外部署的理由要先記下才能部署），停止部署（還沒 pull、還沒 down）"
+  history_append "start outside-window" || echo "==> ⚠️ 寫不進部署紀錄 $HISTORY_FILE（只是紀錄，部署繼續）"
+else
+  history_append "start window=${WIN_MSG%%（*}" || echo "==> ⚠️ 寫不進部署紀錄 $HISTORY_FILE（只是紀錄，部署繼續）"
+fi
+# 留回滾目標：三個服務都健康才打標籤（rb-<RUN_ID> → 清單原子換上 → previous）
 check_live_healthy "停止部署（還沒 pull、還沒 down）"
+# T-094：部署前的設定雜湊（.env 管的鍵；部署後驗證比對）
+CID0="$(backend_cid)" || die "查不到 backend 的容器（記部署前的設定用），停止部署（還沒 pull、還沒 down）"
+ENV0="$(env_hash "$CID0")" || ENV0=""
+[[ "$ENV0" =~ ^[0-9a-f]{64}$ ]] || die "讀不到 backend 部署前的設定（Config.Env），停止部署（還沒 pull、還沒 down）"
+GIT0="$(git -C "$PROJECT_DIR" rev-parse --short HEAD 2>/dev/null || echo ?)"
 save_rollback_target
+write_last manifest || die "寫不進最近一次部署的紀錄 $LAST_FILE（或寫入逾時；回滾清單已經是這一次的，服務⛔ 沒有動過），停止部署（還沒 pull、還沒 down）"
+history_append "manifest $(ids_line CUR_ID)" || echo "==> ⚠️ 寫不進部署紀錄 $HISTORY_FILE（只是紀錄，部署繼續）"
 echo "==> git pull --ff-only origin $DEPLOY_BRANCH"
 if ! git -C "$PROJECT_DIR" pull --ff-only origin "$DEPLOY_BRANCH"; then
   die "git pull 失敗（只允許 fast-forward），停止部署（還沒 down）"
@@ -1228,12 +1742,7 @@ esac
 # （⛔ 不用 latest：回滾改過 latest、up 失敗之後重試時，latest 可能是不認得 -migrate 的舊 image）
 [ "$(image_id "${IMG_REF[backend]}" || true)" = "$DBQ_ID" ] || die "確認 -migrate 期間 ${IMG_REF[backend]} 被改掉了，停止部署（還沒 down）"
 tag_to "$DBQ_ID" "${IMG_REPO[backend]}:dbcheck-$RUN_ID" || die "打 ${IMG_REPO[backend]}:dbcheck-$RUN_ID 失敗，停止部署（還沒 down）"
-if ! { printf '%s %s\n' "$RUN_ID" "$DBQ_ID" > "$DBCHECK_FILE.$RUN_ID.tmp" 2>/dev/null \
-       && mv -f -T -- "$DBCHECK_FILE.$RUN_ID.tmp" "$DBCHECK_FILE" 2>/dev/null \
-       && [ "$(cat "$DBCHECK_FILE" 2>/dev/null)" = "$RUN_ID $DBQ_ID" ]; }; then
-  rm -f -- "$DBCHECK_FILE.$RUN_ID.tmp" 2>/dev/null || true
-  die "寫不進 $DBCHECK_FILE，停止部署（還沒 down）"
-fi
+write_line dbcheck "$DBCHECK_FILE" "$RUN_ID $DBQ_ID" || die "寫不進 $DBCHECK_FILE（或寫入逾時），停止部署（還沒 down）"
 if ! NEW_IMAGE="$(compose config --images backend 2>/dev/null)" || ! [[ "$NEW_IMAGE" =~ ^[A-Za-z0-9_.:/@-]+$ ]]; then
   die "讀不到 backend 的 image 名稱，停止部署（還沒 down）"
 fi
@@ -1270,39 +1779,62 @@ fi
 # 5c 有待套用的 migration：停機前試跑
 if [ "$BASE_PENDING" != "-" ]; then
   echo "==> 待套用的 migration：$BASE_PENDING（基準 ${BASE_FP:0:12}…）"
+  # T-094：有 migration 的停機預算長得多（備份、套用、停止確認都照上限算）；這一段來不及就在試跑之前停下
+  if [ -z "$OUTSIDE_REASON" ]; then
+    ac_refresh
+    window_check mig "$(budget_mig)" \
+      || die "有待套用的 migration，$WIN_MSG；停止部署（還沒試跑、還沒 down，舊服務照常運作）。有 migration 的版本改在來得及的時段（平日 15:12～15:50 或週末）再跑"
+    echo "==> 有 migration 的時段判斷：$WIN_MSG"
+  fi
   run_trial
 else
   echo "==> ⛔ 沒有待套用的 migration"
 fi
 
 # 回測的 pending／running（第二次，down 之前）：build 要好幾分鐘，這段期間舊的 worker 還在跑、會接走新送出的回測。
-check_backtests "還沒 down" "；新 image 已經 build 好、舊服務照常運作，回測結束後重跑 ./deploy.sh"
+again="；新 image 已經 build 好、舊服務照常運作，結束後重跑 ./deploy.sh"
+check_backtests "還沒 down" "$again"
+# T-094：排程與工作表、開始紀錄寫不進去的工作（第二次；⛔ 不可略過）；收盤批次（after_close）在這裡查，最後判斷只讀時鐘
+check_jobs "還沒 down" "$again"
+check_start_failed_log "還沒 down" "$again"
+[ -n "$OUTSIDE_REASON" ] || ac_refresh
 
 # T-092：最終檢查要核對的新 image（compose 用的參照現在指向剛 build 的 image）
 for svc in "${RB_SERVICES[@]}"; do
   NEW_ID[$svc]="$(image_id "${IMG_REF[$svc]}")" || die "讀不到新 image ${IMG_REF[$svc]} 的 ID，停止部署（還沒 down，舊服務照常運作）"
   EXPECT_ID[$svc]="${NEW_ID[$svc]}"
 done
-ROLLBACK_HINT="要退回上一版就 ./deploy.sh --rollback（回滾清單 run_id $RUN_ID）"
+if [ "$BASE_PENDING" != "-" ]; then BUDGET="$(budget_mig)"; else BUDGET="$(budget_base)"; fi
+
+# T-094：時段與停機預算的最後判斷（緊貼 down、在寫標記之前；只讀時鐘、⛔ 沒有外部呼叫）。擋下時還沒有寫標記、服務⛔ 沒有動過
+if [ -n "$OUTSIDE_REASON" ]; then
+  echo "==> ⚠️ 時段外部署：停機預算 ${BUDGET} 秒（服務最晚 $(hms $(( $(now_epoch) + BUDGET ))) 恢復；某一步到上限才失敗時要人接手）"
+elif window_check final "$BUDGET"; then
+  echo "==> 最後判斷：$WIN_MSG"
+else
+  die "$WIN_MSG；停止部署（還沒 down、⛔ 沒有寫標記，舊服務照常運作，新 image 已經 build 好；下一個時段再跑）"
+fi
 
 # ── 6. 換版 ──────────────────────────────────────────────────
 # T-092：down 之前寫未完成標記，最終檢查通過才解除；寫不進去就⛔ 不 down。
 # 有待套用的 migration 時，down 之前先寫會擋住一般回滾的 migrating（實作複審）：down 之後確認 DB 的實例跟基準相同，才改成 stopped。
 # 中斷、實例變了、改寫失敗，標記都停在 migrating，要先核對實際的 DB 與 schema
+# T-094：寫入失敗（含「已換檔、讀回逾時」）時先刪掉這一次可能寫進去的標記，再依實際標記給接手指令
 if [ "$BASE_PENDING" != "-" ]; then
-  write_marker "deploy migrating $RUN_ID" || die "寫不進未完成標記 $INCOMPLETE_FILE，停止部署（還沒 down，舊服務照常運作）"
+  write_marker "deploy migrating $RUN_ID" || die_pre_down_marker "停止部署（還沒 down，舊服務照常運作）"
 else
-  write_marker "deploy stopped $RUN_ID" || die "寫不進未完成標記 $INCOMPLETE_FILE，停止部署（還沒 down，舊服務照常運作）"
+  write_marker "deploy stopped $RUN_ID" || die_pre_down_marker "停止部署（還沒 down，舊服務照常運作）"
 fi
-echo "==> down"
-if ! compose down; then
-  die "down 失敗，⛔ 不進 up；部分服務可能已經停了，先查實際狀態（docker compose -f compose.yml --project-directory \"$PROJECT_DIR\" ps -a）。$ROLLBACK_HINT"
+echo "==> down（最多 ${DOWN_TIMEOUT_SEC} 秒）"
+DOWNED=1
+DOWN_AT="$(now_epoch)"
+if ! timeout -k 10 "$DOWN_TIMEOUT_SEC" "${COMPOSE[@]}" down; then
+  die "down 失敗或逾時，⛔ 不進 up；部分服務可能已經停了，先查實際狀態（docker compose -f compose.yml --project-directory \"$PROJECT_DIR\" ps -a）。$(takeover_hint)"
 fi
 
 # ── 6a～6b. 停機中套用 migration（T-087）──────────────────────
 # 失敗時⛔ 不 up（build 之後 latest 已經指向新 image，自動 up 會啟動新版）、⛔ 不 goose down：印出下一步，照部署手冊的復原分支處理。
 if [ "$BASE_PENDING" != "-" ]; then
-  untouched="⛔ 沒有碰 schema。$ROLLBACK_HINT"
   BACKUP_FILE=""
   now_instance="$(script_instance)" || now_instance=""
   if [ "$now_instance" != "$MIG_INSTANCE" ]; then
@@ -1312,9 +1844,9 @@ if [ "$BASE_PENDING" != "-" ]; then
   # 實例跟基準相同：⛔ 沒有碰 schema，放行一般回滾（改不過去就留在 migrating，照保守的順序處理）
   write_marker "deploy stopped $RUN_ID" \
     || die "DB 的實例跟基準相同，但未完成標記改不成 stopped（停在 deploy migrating $RUN_ID），⛔ 不備份、⛔ 不套用；服務目前是停的。$(migrating_steps "$RUN_ID")"
-  backup_db || die "備份失敗，⛔ 不套用；服務目前是停的。$untouched"
+  backup_db || die "備份失敗，⛔ 不套用；服務目前是停的，⛔ 沒有碰 schema。$(takeover_hint)"
   # T-092：正式套用開始前，標記改成 migrating（停止確認通過、pending 是空的之後才離開）；寫不進去就⛔ 不套用
-  write_marker "deploy migrating $RUN_ID" || die "寫不進未完成標記 $INCOMPLETE_FILE，⛔ 不套用；服務目前是停的。$untouched"
+  write_marker "deploy migrating $RUN_ID" || die "寫不進未完成標記 $INCOMPLETE_FILE（或寫入逾時），⛔ 不套用；服務目前是停的，⛔ 沒有碰 schema。$(takeover_hint)"
   echo "==> 正式套用：run_id $RUN_ID（容器 stock_trading-migrator-$RUN_ID、application_name trading-migrator-$RUN_ID）"
   rc=0
   timeout -k 10 "$MIGRATE_OUTER_TIMEOUT_SEC" "${COMPOSE[@]}" run --rm --no-deps -T --name "stock_trading-migrator-$RUN_ID" backend \
@@ -1334,7 +1866,7 @@ if [ "$BASE_PENDING" != "-" ]; then
   esac
   # 6b 再讀一次狀態：pending 必須是空的
   rc=0
-  out="$(timeout "$CHECK_CONFIG_TIMEOUT_SEC" "${COMPOSE[@]}" run --rm --no-deps -T backend ./trading-backend -migrate=status 2>/dev/null)" || rc=$?
+  out="$(timeout -k 5 "$CHECK_CONFIG_TIMEOUT_SEC" "${COMPOSE[@]}" run --rm --no-deps -T backend ./trading-backend -migrate=status 2>/dev/null)" || rc=$?
   after_pending="$(status_field "$out" pending)" || after_pending=""
   if ! { [ "$rc" = 0 ] && [ "$after_pending" = "-" ]; }; then die "套用之後 pending 不是空的（結束碼 $rc、pending ${after_pending:-?}）。$partial"; fi
   # T-092：套用後的版本指紋（migrator 與腳本一致）記下來，一般 --rollback 之後核對的是它；任何一步不成就留在 migrating。
@@ -1347,30 +1879,37 @@ if [ "$BASE_PENDING" != "-" ]; then
   after_fp="$(status_field "$out" fingerprint)" || after_fp=""
   now_fp="$(script_fingerprint)" || now_fp=""
   if ! { valid_fp "$after_fp" && [ "$now_fp" = "$after_fp" ]; }; then die "套用之後腳本與 migrator 的版本指紋對不上（${now_fp:0:12}…／${after_fp:0:12}…）。$partial"; fi
-  if ! { printf '%s %s\n' "$RUN_ID" "$after_fp" > "$DB_AFTER_FILE.$RUN_ID.tmp" 2>/dev/null \
-         && mv -f -T -- "$DB_AFTER_FILE.$RUN_ID.tmp" "$DB_AFTER_FILE" 2>/dev/null \
-         && [ "$(cat "$DB_AFTER_FILE" 2>/dev/null)" = "$RUN_ID $after_fp" ]; }; then
-    rm -f -- "$DB_AFTER_FILE.$RUN_ID.tmp" 2>/dev/null || true
-    die "寫不進套用後的版本指紋 $DB_AFTER_FILE。$partial"
-  fi
+  write_line db-after "$DB_AFTER_FILE" "$RUN_ID $after_fp" || die "寫不進套用後的版本指紋 $DB_AFTER_FILE（或寫入逾時）。$partial"
   echo "==> migration 套用完成：$BASE_PENDING"
 fi
 
 # T-092：up 之前標記改成 starting（有 migration 時，這一步才離開 migrating）
 if ! write_marker "deploy starting $RUN_ID"; then
-  if [ "$BASE_PENDING" != "-" ]; then
-    die "migration 已套用完成，但寫不進未完成標記 $INCOMPLETE_FILE（停在 migrating），⛔ 不 up；服務目前是停的。$partial"
-  fi
-  die "寫不進未完成標記 $INCOMPLETE_FILE，⛔ 不 up；服務目前是停的。$ROLLBACK_HINT"
+  die "寫不進未完成標記 $INCOMPLETE_FILE（或寫入逾時），⛔ 不 up；服務目前是停的。$(takeover_hint)"
 fi
-echo "==> up -d --no-build"
-if ! compose up -d --no-build; then
-  die "up 失敗；服務可能有部分是停的（⛔ 沒有自動回滾）。$ROLLBACK_HINT"
+echo "==> up -d --no-build（最多 ${UP_TIMEOUT_SEC} 秒）"
+if ! timeout -k 10 "$UP_TIMEOUT_SEC" "${COMPOSE[@]}" up -d --no-build; then
+  die "up 失敗或逾時；服務可能有部分是停的（⛔ 沒有自動回滾）。$(takeover_hint)"
 fi
 
-# ── 7. 最終檢查（T-092：backend readiness、python-server /health、三個容器的 image 與 RestartCount）──
+# ── 7. 最終檢查（T-092：backend readiness、python-server /health、三個容器的 image 與 RestartCount；T-094：排程器已啟動）──
 # up -d 成功只代表 Docker 收下了啟動要求，⛔ 不代表三個服務都起來了。
-final_check "部署" "$ROLLBACK_HINT"
+final_check "部署" "$(takeover_hint)"
 clear_marker || die "部署的最終檢查通過，但刪不掉未完成標記 $INCOMPLETE_FILE；確認後 ./deploy.sh --clear-incomplete $RUN_ID"
 echo "==> 部署完成：$(ids_line NEW_ID)"
 echo "==> 回滾清單 run_id $RUN_ID（$(ids_line CUR_ID)）；出問題時 ./deploy.sh --rollback"
+write_last "done" || echo "==> ⚠️ 寫不進最近一次部署的紀錄 $LAST_FILE（停在 manifest；一般 --rollback 照樣可以用）"
+HIST_STARTED=0
+
+# ── 8. 部署後驗證與摘要（T-094 計畫書 3.5；服務已經恢復，⛔ 不算在停機預算裡）──
+post_verify
+print_summary
+if [ "${#VFAIL[@]}" -gt 0 ]; then
+  history_append "done verify=failed ${#VFAIL[@]}" || echo "==> ⚠️ 寫不進部署紀錄 $HISTORY_FILE"
+  echo "deploy.sh: 部署後驗證有 ${#VFAIL[@]} 項不成立（服務本身已通過最終檢查；⛔ 沒有自動回滾，由人判斷）：" >&2
+  for v in "${VFAIL[@]}"; do echo "  ✗ $v" >&2; done
+  echo "deploy.sh: 要退回上一版就 ./deploy.sh --rollback（回滾清單 run_id $RUN_ID）" >&2
+  exit 3
+fi
+history_append "done verify=ok" || echo "==> ⚠️ 寫不進部署紀錄 $HISTORY_FILE（只是紀錄）"
+echo "==> 部署後驗證通過"

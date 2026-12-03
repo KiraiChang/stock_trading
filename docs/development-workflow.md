@@ -985,6 +985,7 @@ Redis 卻從 11-02 17:39 停用到 11-03 10:58 才在下一次重啟時恢復。
     最晚起跑時刻＝截止時刻－該 job 的整輪預算－保留時間，所以過了截止時刻就⛔ 不會有待跑的重跑。
   - 這段時間內⛔ 不能用 log 判斷還有沒有待跑的重跑：排定之後同一個 job 先成功（例如手動補跑），計時器會被靜默取消、⛔ 不記 log，
     最後一則重跑訊息仍是 `自動重跑已排定`。
+- **改排程時刻（`*_CRON`）之後要同步 `deploy.sh` 的 `DEPLOY_WINDOWS`**（T-094）：可部署時段與恢復期限要避開新的觸發時刻（下一個排程之前），⛔ 不然部署閘門會放行到排程中間。
 - **改排程時刻（`*_CRON`）時的切換窗口與漏跑**（T-093）：
   - **可以切換或還原的時刻**（同時滿足上面的條件）：平日 14:05～14:50、15:12～15:50（後者要當天的 `daily_close`、`sr_zone_verify` 已成功）——當天的舊時刻還沒觸發，
     改完只照新時刻跑一次；或平日 23:20 之後到隔天 06:20、週末——隔天才照新時刻。⛔ 不在平日 15:50～20:05 之間改（舊時刻可能已經跑過、新時刻又會再跑，或當天整輪漏掉）。
@@ -993,9 +994,11 @@ Redis 卻從 11-02 17:39 停用到 11-03 10:58 才在下一次重啟時恢復。
     t ≥ T：看當天這一支的 `job_runs`——沒有紀錄、`partial`、`failed`、`aborted` → 手動補跑一次（兩支都會跳過已完成的部分；補跑仍不成就停下查明，⛔ 不再重試）；
     `success` → ⛔ 不用補，但 `sr_analysis` 要看 log 的 `sr analysis done` 的 `analyzed` 與每一筆 `sr analysis skipped` 的原因（全部跳過也會記 `success`）。
     `candle_gap_detection` 只有已知的 `2867` `partial`（`issue.md` I-113）⛔ 不用補；其他異常就手動補跑 `evaluation_universe_sync`（尾端會接著跑缺漏偵測）。
-  - 補跑的端點：`POST /scheduler/sr-analysis/run`（不帶 `with_chip`）、`POST /scheduler/evaluation-universe-sync/run`。後者要在 22:00 籌碼採集前結束；前者要在 23:00 含籌碼那輪之前結束（兩輪共用執行所有權）。
+  - 補跑的端點：`POST /scheduler/sr-analysis/run`（不帶 `with_chip`）、`POST /scheduler/evaluation-universe-sync/run`；部署或回滾越過恢復期限、漏了 15:00 收盤批次時用
+    `POST /scheduler/daily-close/run`（完整的 `RunDailyClose`，尾端照樣跑 `sr_zone_verify`；T-094）。後者要在 22:00 籌碼採集前結束；前者要在 23:00 含籌碼那輪之前結束（兩輪共用執行所有權）。
   - 跟新 image 一起上時：**先**只切 `.env`（只重建 backend，⛔ 不 build；時段與 `running` 的檢查緊接在重建之前），**之後**才用一般部署上新 image。
-    ⛔ 不在同一個部署窗口「先改 `.env` 再跑 `./deploy.sh`」：`deploy.sh` 在 `down` 之前只複查回測，⛔ 不複查時段與排程，build 的耗時沒有上限。
+    ⛔ 不在同一個部署窗口「先改 `.env` 再跑 `./deploy.sh`」：T-094 版之前的 `deploy.sh` 在 `down` 之前只複查回測，⛔ 不複查時段與排程，build 的耗時沒有上限
+    （T-094 版會在 `down` 之前複查，但閘門的時段是照改之前的 `DEPLOY_WINDOWS`，仍要先切 `.env`、再同步時段、最後才部署）。
 - ⚠️ **2026-10-28 的載入指令已經作廢**：當時從 live 的 `deploy.sh` 用 `eval "$(LC_ALL=C grep -aE '^(export [A-Z_]+|PROJECT_DIR)=' deploy.sh)"`
   載入 `export` 的設定；2026-11-03 起 `REDIS_PASSWORD` ⛔ 不是 `export X=` 的寫法，照抄會讓它變成空的，2026-11-13 起設定也都不在 `deploy.sh` 了。
   ⛔ 不要再用。（當時另一個坑：live 的 `deploy.sh` ⛔ 不是有效的 UTF-8，GNU grep 要 `LC_ALL=C grep -a` 才會輸出。）
@@ -1016,20 +1019,24 @@ repo 的 `deploy.sh` 是範本（I-132 的 A3，2026-11-16）：複製到 script
 * 舊檔備份在同目錄的 `deploy.sh.bak-202612021612`（`abcf1c019b25`）。⚠️ 舊檔⛔ 沒有 migration 的步驟：換回去之後只能在⛔ 沒有待套用的 migration 時拿它部署。
 * 備份目錄 `/opt/stacks/deploy/db-backups`（`app`、700）。scripts 目錄的狀態檔：`.deploy.lock`（部署鎖）、`.deploy-rollback`（回滾清單）、`.deploy-dbcheck`；
   套用過 migration 才有 `.deploy-db-after`；出現 `.deploy-incomplete` 表示上一次部署或回滾沒有完成（見下方「回滾」）。
+  T-094 版起另有 `.deploy-last`（最近一次部署進行到哪一步）與 `.deploy-history`（部署紀錄，追加）；見下方「部署閘門、回滾清單的歸屬與部署後驗證」。
+  ⚠️ T-094 版還沒換上 live 時，live 的 `deploy.sh` 仍是上面這一版，部署前後的人工檢查照舊。
 * 範本改版之後，live 的檔照同一個程序重做：範本與新檔的 SHA-256 重算、6 行逐一替換（每行剛好 1 行）、先用暫存檔試跑 `--preflight` 再換檔，換之前先備份。
 * ⚠️ **已知限制**（T-092 實作複審時發現，⛔ 沒有改）：`deploy.sh` 會繼承操作者 shell 的 `COMPOSE_PROJECT_NAME`（compose 讓它優先於資料夾名稱），⛔ 沒有擋。
   live 的 project 名稱來自 build 目錄的資料夾名（`stock_trading`），在 live 執行 `deploy.sh` 之前⛔ 不要設這個變數。
 
 流程（任何一步失敗都回傳非 0，而且在 `down` 之前就停下；錯誤訊息⛔ 不帶機密）：
 
-1. **preflight**（都在 `git pull` 之前）：build 目錄是 git checkout、在 `DEPLOY_BRANCH`、追蹤中的檔案沒有本機修改；`compose.yml` 存在；
+1. **preflight**（都在 `git pull` 之前；T-094：一般部署在這之前就拿部署鎖、查未完成標記）：build 目錄是 git checkout、在 `DEPLOY_BRANCH`、追蹤中的檔案沒有本機修改；`compose.yml` 存在；
    `.env` 可讀、權限 `600`；`compose.yml` 裡 backend 的兩個 `env_file` 路徑跟 `deploy.sh` 的 `APP_ENV_FILE`、`REDIS_ENV_FILE` 相同；Redis 的 `.env` 符合白名單；
-   最後查一次**回測的 `pending`／`running`**（見下方「部署前的回測雙零檢查」）。一開始先檢查 `DB_CONTAINER`、`DB_USER`、`DB_NAME`：還是佔位值、空的、
+   最後查一次**回測的 `pending`／`running`**（見下方「部署前的回測雙零檢查」），T-094 起接著查**排程與工作表**、舊 backend 最近的 log、**可部署時段**
+   （見下方「部署閘門、回滾清單的歸屬與部署後驗證」）。一開始先檢查 `DB_CONTAINER`、`DB_USER`、`DB_NAME`：還是佔位值、空的、
    或有英數與 `_.-` 以外的字元就停下（⛔ 不呼叫 docker）。
 2. **最終設定的 JWT**：跑 `docker compose … config`，在記憶體裡用 awk 取出 backend 最終的 `AUTH_JWT_SECRET`，空值或公開範例值就停下。
    ⛔ 不把 config 寫到檔案或印到畫面，`config` 的錯誤訊息也⛔ 不顯示（可能帶出 `env_file` 的內容）。設定都在 scripts 目錄，跟 build 目錄 pull 到什麼無關，
    所以放在 pull 之前。
 3. **部署鎖**（T-087）：`flock -n` 取得 scripts 目錄的 `.deploy.lock`，拿不到（另一個 `deploy.sh` 正在部署或回滾同一個目標）就停下、⛔ 不等；鎖跟著程序，結束就放掉。
+   T-094 起一般部署在第 1 步之前就拿鎖、整個部署都持有；這一步先做 `run_id` 重用檢查、寫 `.deploy-last` 的 `started`，留完回滾目標改成 `manifest`。
    **留回滾目標**（T-092，都在 pull 之前；規格見下方「回滾」）：未完成標記存在就停下；三個服務都健康才替正在跑的 image 打 `rb-<run_id>`、
    原子換上回滾清單、再改 `previous`。接著 `git -C "$PROJECT_DIR" pull --ff-only origin "$DEPLOY_BRANCH"`：只允許 fast-forward。
 4. **build（舊的服務還在跑）**：一次 build 一個服務，每次 build 之前 `MemAvailable` 要 ≥ `MIN_MEM_AVAILABLE_MB`（1536），不夠就停下、⛔ 不 build、⛔ 不 down，
@@ -1056,10 +1063,11 @@ repo 的 `deploy.sh` 是範本（I-132 的 A3，2026-11-16）：複製到 script
      ⚠️ 試跑只驗 SQL、物件依賴與套用順序：空表⛔ 沒有辦法驗證既有資料符不符合新的約束，也量不出大表改寫的耗時。
 
    設定檢查通過之後，`down` 之前**再查一次回測**：build 要好幾分鐘，這段期間舊的 worker 還在跑、會接走新送出的回測。這次擋下時新 image 已經 build 好、
-   舊服務照常運作，回測結束後重跑 `./deploy.sh`。
+   舊服務照常運作，回測結束後重跑 `./deploy.sh`。T-094 起同一個位置也再查排程與工作表、舊 backend 的 log、收盤批次，讀完新 image 的 ID 之後做**時段與停機預算的最後判斷**
+   （只讀時鐘），通過才寫標記、`down`。
 6. 寫未完成標記（T-092；寫不進去就⛔ 不 down）：⛔ 沒有待套用的 migration 時是 `deploy stopped <run_id>`；有的時候先寫會擋住一般回滾的 `deploy migrating <run_id>`，
-   `down` 之後確認 DB 實例跟基準相同才改成 `stopped`（中斷、實例變了、改寫失敗都停在 `migrating`，實作複審第二輪）→ `down`（失敗就⛔ 不進 `up`；部分服務可能已經停了，訊息提示查實際狀態與 `--rollback`）
-   → **migration（T-087，停機中；pending 空就跳過）** → 標記改成 `deploy starting <run_id>` → `up -d --no-build`（用第 4 步 build 好的 image，⛔ 不在停機之後才 build）。
+   `down` 之後確認 DB 實例跟基準相同才改成 `stopped`（中斷、實例變了、改寫失敗都停在 `migrating`，實作複審第二輪）→ `down`（T-094 起上限 `DOWN_TIMEOUT_SEC` 120 秒；失敗或逾時就⛔ 不進 `up`；部分服務可能已經停了，訊息提示查實際狀態與依標記的接手指令）
+   → **migration（T-087，停機中；pending 空就跳過）** → 標記改成 `deploy starting <run_id>` → `up -d --no-build`（用第 4 步 build 好的 image，⛔ 不在停機之後才 build；T-094 起上限 `UP_TIMEOUT_SEC` 180 秒）。
    備份之後、正式套用開始前標記再改成 `deploy migrating <run_id>`，要等停止確認通過、6b 的 pending 是空的才離開。`down` 之後 DB 的實例變了、或 `-migrate=up` 結束碼 5
    （`-expect-fingerprint`／`-expect-instance` 不符）時⛔ 沒有套用任何一支，但 DB 已經跟停機前看到的不同，標記同樣停在 `deploy migrating`，要先核對實際的 DB 與 schema（T-092 複審）。
    * 6a **備份**：先用 `DB_CONTAINER` 再查一次實例識別（down 之後實例變了就⛔ 不備份、⛔ 不套用）；`pg_dump -Fc` 到 `BACKUP_DIR`（檔名 `trading_<run_id>_<基準指紋前 12 碼>.dump`，
@@ -1084,7 +1092,8 @@ repo 的 `deploy.sh` 是範本（I-132 的 A3，2026-11-16）：複製到 script
    | 全部套用成功、新服務的最終檢查失敗 | 優先換回已驗證相容的舊 image、保留新 schema（回滾窗口內舊版必須能讀寫新 schema）：`./deploy.sh --rollback`（`--force-recreate`，見下方「回滾」） |
 
    ⚠️ 有 migration 的部署窗口＝備份＋套用上限（15 分鐘）＋停止確認＋可能的還原，⛔ 不能只算套用的時間。完整的還原程序與演練結果見 `docs/plans/t087-migration-in-deploy.md` 第五、六節。
-7. **最終檢查**（T-092 起；部署與回滾共用）：先等 backend readiness，再等 python-server 的 `/health`（從 backend 容器打 `http://python-server:8001/health`，
+7. **最終檢查**（T-092 起；部署與回滾共用）：先等 backend readiness，T-094 起接著等**排程器已啟動**（新容器的 log 出現 `scheduler started`、`cron register failed` 是 0，
+   上限 `SCHED_READY_TIMEOUT_SEC` 30 秒），再等 python-server 的 `/health`（從 backend 容器打 `http://python-server:8001/health`，
    總上限 `PY_READY_TIMEOUT_SEC` 60 秒，從 backend ready 之後開始算；dev 實測 python-server 從容器啟動到可以接請求約 14 秒，2026-11-30），
    最後三個容器都要 `running`、`RestartCount` 0、image 等於剛 build 的 ID。通過才解除未完成標記、回傳 0。
    ⚠️ 啟動之後才慢慢壞掉的服務（例如 python-worker 跑了幾分鐘才崩潰）最終檢查看不到，部署後的人工確認照做。
@@ -1093,11 +1102,47 @@ repo 的 `deploy.sh` 是範本（I-132 的 A3，2026-11-16）：複製到 script
    單次上限取 `READY_REQUEST_TIMEOUT_SEC`（5 秒）與剩餘時間較小的那個，`wget` 也帶 `-T`。請求卡住或回應緩慢時最多超過約 1 秒（`SECONDS` 的精度），
    ⛔ 不會在截止之後才回報成功（review 2026-11-16：原本只限制次數、`wget` 沒有逾時，請求一慢就超過 90 秒，還可能在逾時之後回報成功）。
    `up -d` 成功只代表 Docker 收下了啟動要求，⛔ 不代表 backend 通過了設定契約和 Redis 的探測。
+8. **部署後驗證與摘要**（T-094）：最終檢查通過、解除標記、`.deploy-last` 改成 `done` 之後才做（服務已經恢復）；不成立就 rc 3、印出不成立的項目與 `--rollback`，⛔ 不自動回滾。見下方。
 
 ⚠️ **腳本一開始就把 stdin 換成 `/dev/null`**（`exec </dev/null`；整支腳本都不需要輸入）。在終端機直接執行時，`timeout` 會把底下的 docker
 放進新的程序群組（對終端機來說是背景），而 `compose run`／`compose exec` 預設會讀 stdin，一讀終端機就被 `SIGTTIN` 停住，等到逾時才結束。
 2026-11-16 live 第一次用新版部署就因此停在第 5 步的探測（120 秒後被 `timeout` 砍掉，當時的訊息誤報成「不認得 `-check-config`」；
 ⛔ 還沒 down）；readiness 的 `compose exec` 也會卡住，而且是在 down 之後。測試在偽終端機（`script`）裡執行 `deploy.sh` 重現這個情況。
+
+**部署閘門、回滾清單的歸屬與部署後驗證**（T-094；計畫書 `docs/plans/t094-deploy-gates-and-post-checks.md`）：取代每次上版手寫的部署前盤點、閘門、回滾前核對與部署後確認。
+之後的上版只要「業務前提的確認（例如前一案的觀察通過）＋`./deploy.sh`＋功能面的判讀」；功能面（訊號量級、排程實際觸發）仍由人查。
+
+* **可部署時段** `DEPLOY_WINDOWS`（預設 `1-5 1405-1450 1458;1-5 1512-1550 1850 after_close;6-7 0845-2350 2359`，`DEPLOY_TZ=Asia/Taipei`）：每段「星期 開始-結束 恢復期限 [after_close]」。
+  開始-結束是可以開始、也可以實際 `down` 的時段（開始的 HH:MM:00 到結束的 HH:MM:59）；恢復期限是服務（含排程器）最晚要恢復的時刻。平日的休市日照平日的時段。
+  ⚠️ **改了 live 的排程時刻就要一起改**（見「只改 live 的環境變數」）；`./deploy.sh --preflight` 會印出目前的判斷與兩條路徑最晚可停機的時點，⛔ 不因時段失敗。
+  * `after_close`：當天 14:55 之後**最新一輪** `daily_close` 是 `success`（休市日是 `skipped`）而且已結束、**開始時刻不早於它結束**的第一筆 `sr_zone_verify` 是 `success` 而且已結束、
+    當天其他收盤與尾端紀錄都在這一輪開始之前就已結束（重疊或在它之後就無法確認歸屬，⛔ 不放行）。同一天手動補跑過收盤而且重疊時，改用 14:05～14:50 或 `--outside-window`。
+  * **停機預算**（實際 `down` 到最終檢查通過的每一步硬上限加總，由程式從同一組常數算出）：沒有 migration 664 秒、有 migration 4674 秒（備份 1800＋10、`pg_restore -l` 300＋5、
+    正式套用 960＋10、停止確認約 705——每段等待照 ⌈等待／輪詢間隔⌉ 輪向上取整——等）。**最晚可停機的時點**＝ min（結束的 :59 − 寫標記的上限 7 秒、恢復期限 − 預算）：
+    平日第一段 14:46:56（有 migration ⛔ 不能部署）、第二段 15:50:52、週末 23:47:56（有 migration 22:41:06）。
+  * 判斷三次：開始前（在某一段內、`after_close` 成立）；5b 讀到待套用的 migration 而這一段來不及時，在試跑之前停下；`down` 之前的最後判斷（只讀時鐘，在寫標記之前，擋下時⛔ 沒有標記）。
+  * `./deploy.sh --outside-window "理由"`：只略過時段的判斷（理由 1～200 字、一行），理由**寫進 `.deploy-history` 並讀回核對成功才放行**；停機預算照樣印出。
+* **排程與工作表**（⛔ 不可略過，`--outside-window` 也不行）：開始前與 `down` 之前各查一次——`job_runs` ⛔ 沒有 `running`（有就列出 `job_name@開始時刻`）、
+  `chip_sync_jobs`／`market_backfill_jobs`／`sr_scoring_train_jobs`／`sr_evaluation_jobs` ⛔ 沒有 `pending`／`running`；正在跑的 backend 最近 `DEPLOY_LOG_LOOKBACK`（2h）的 log
+  ⛔ 沒有 `job_runs start failed`（開始紀錄寫不進去時工作照跑、工作表看不到）。查不到、逾時、格式不對都停下。
+  ⚠️ 擋不住「最後一次檢查之後才開始」的工作：**部署期間⛔ 不從前端或 API 手動觸發排程與回測**（`deploy.sh` 開始時印出這條提醒）；漏網的由部署後驗證抓出來。
+* **回滾清單的歸屬**：`.deploy-last` 一行 `run_id <run_id> started|manifest|done`（寫入有上限、原子換上、讀回核對）。寫的順序：拿鎖 → 未完成標記（有就停下、⛔ 不寫）
+  → `run_id` 重用檢查（`rb-<run_id>` 已存在、清單或 `.deploy-last` 已經是它，都⛔ 不寫）→ `started` → 清單換上之後 `manifest` → 最終檢查通過之後 `done`。
+  一般 `--rollback`：**有未完成標記時以標記為準**（標記的 `run_id` 要等於清單；上一輪在 `down` 之後失敗、新的嘗試被標記擋下時，`.deploy-last` 仍是上一輪的）；
+  沒有標記時只接受 `.deploy-last` 是清單的 `run_id` 而且停在 `manifest`／`done`，其他情況（停在 `started`、別的 `run_id`、不存在、讀不懂）停下，
+  只陳述事實並印出清單的目標與三個服務目前的狀態，要用 `./deploy.sh --rollback --run-id <清單的 run_id>` 明確指定才退回；`--schema-checked` 視同明確指定。
+* **接手指令依當下實際的未完成標記**（⛔ 不依停在哪一步推定）：⛔ 沒有標記＝還沒 `down`、不用恢復；`deploy stopped`＝`down` 之後用 `./deploy.sh --rollback`，`down` 之前用 `--clear-incomplete`；
+  `deploy migrating`＝T-087 的三步（`--confirm-migrator-stopped` → 核對 schema → `--rollback --schema-checked`；⛔ 不能 `--clear-incomplete`）——**有 migration 時 `down` 失敗留下的就是它**；
+  `deploy starting`＝`./deploy.sh --rollback`。`down` 之前寫標記失敗（含已換檔、讀回逾時）時先刪掉這一次的標記（只刪內容是這個 `run_id` 的），再依實際標記提示。
+* **硬上限**：狀態檔（標記、`.deploy-last`、`.deploy-db-after`、備份前檢查與收尾、`.deploy-history`）每次操作 `FILE_OP_TIMEOUT_SEC` 5 秒；
+  備份的建檔與 `pg_dump` 輸出、`pg_restore -l`（`RESTORE_LIST_TIMEOUT_SEC` 300 秒）的輸入，開檔都在受限的子程序裡；`down` 之後與回滾路徑上的 docker 呼叫都是 `timeout -k`。
+* **部署後驗證**（不成立 rc 3，history 記 `verify=failed`；⛔ 不保留標記，下一次部署⛔ 不會被擋）：新 backend 的 log ⛔ 沒有設定錯誤與 `panic`、有 `redis connected`
+  （只有 `redis disabled` 時警告）、`schema check passed (read only)` 的 `fingerprint` 等於這次部署後的版本指紋、⛔ 沒有「回收孤兒 job_runs 失敗」「回收上次未跑完的排程紀錄」；
+  `.env` 裡出現的鍵在容器的值跟部署前相同（雜湊比對，image 本身的 `ENV` 不算）；backend 回的前端入口等於 build 目錄 `backend/internal/ui/dist/index.html` 的；
+  這次 `down` 之後被啟動回收成 `aborted` 的 `job_runs` 是 0；回滾清單是這一次、目標等於部署前在跑的 image。工作表不是全零只警告（服務已經在跑，排程可能剛好觸發）。
+  最後印一段固定格式的摘要（git、三個 image、migration、`.env` 鍵的雜湊、前端入口、回滾清單、時段、驗證結果），可以直接貼回計畫書。
+* 測試：`scripts/test-deploy-sh.sh` 的「一之二」（時段邊界到秒、`after_close`、`--outside-window`、工作表、歸屬、接手、讀回逾時、忽略 TERM、備份開檔卡住、部署後驗證、排程器）
+  與「五」（`AFTER_CLOSE_SQL`、`JOBS_CHECK_SQL`、aborted 的查詢在拋棄式 PostgreSQL 上實測，含 review 的跨輪與交錯反例）；實機演練第 13～15 步。
 
 **回滾**（T-092，2026-12-02 上 live、已收斂；計畫書原文 `git show 79f6ef0:docs/plans/t092-deploy-rollback.md`）：⚠️ 部署失敗時⛔ 沒有自動回滾，只會回報失敗並印出 `./deploy.sh --rollback`，由人判斷要不要退回。
 

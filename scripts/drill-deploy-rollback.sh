@@ -8,7 +8,9 @@
 # 流程：啟動 v1 → --preflight → 部署 v2 → --rollback（完整路徑）→ 再 --rollback（快速路徑）→ 部署 v3（python-server 起不來）
 #   → 重跑部署被擋 → --rollback → 部署 v4（python-worker 一直重啟）→ --rollback → 標記、--clear-incomplete、--preflight
 #   → DB 的版本紀錄變了（一般回滾被擋、--schema-checked 通過）→ compose 的 DSN 指到別的 DB（一般回滾被擋、改回來之後通過）
-#   → latest 是不認得 -migrate 的 image（一般回滾用 dbcheck 標籤查 DB、通過）。
+#   → latest 是不認得 -migrate 的 image（一般回滾用 dbcheck 標籤查 DB、通過）
+#   → T-094：部署停在留回滾目標之前（一般回滾被擋、--run-id 通過）→ 前端入口不符（部署後驗證 rc 3）→ 排程器沒有啟動（最終檢查失敗）。
+# ⚠️ 時段設成每天 00:00～23:59（恢復期限 23:59）：23:40 之後跑，停機預算會超過恢復期限而被擋下。
 # 結束時（成功、失敗、中斷）一律清掉容器、image、網路與暫存目錄，並確認⛔ 沒有殘留。
 #
 # 用法：scripts/drill-deploy-rollback.sh [deploy.sh 範本（預設 repo 的 deploy.sh）]；約 1～2 分鐘。結束碼：0 全部通過、1 有失敗。
@@ -62,6 +64,10 @@ cat > "$D/fakedb/psql" <<EOF
 #!/bin/sh
 for a; do sql="\$a"; done
 case "\$sql" in
+  *"status = 'aborted'"*) echo '0|-' ;;
+  *"string_agg(job_name"*) echo '-' ;;
+  *chip_sync_jobs*) echo '0|0|0|0|0' ;;
+  *sr_zone_verify*) echo 'success|true|success|true|0' ;;
   *backtest_jobs*) echo '0|0' ;;
   *pg_control_system*) echo '$INST' ;;
   *pg_stat_activity*) echo 0 ;;
@@ -85,7 +91,8 @@ FROM busybox:latest
 LABEL t092drill=@P@
 WORKDIR /app
 COPY . /src/
-RUN cp /src/trading-backend /app/ && chmod 755 /app/trading-backend && mkdir -p /www && cp /src/VERSION /www/health
+RUN cp /src/trading-backend /app/ && chmod 755 /app/trading-backend && mkdir -p /www && cp /src/VERSION /www/health && cp /src/served.html /www/index.html \
+  && if [ -e /src/NOSCHED ]; then touch /app/NOSCHED; fi
 CMD ["./trading-backend"]
 EOF
 cat > "$W/backend/trading-backend" <<'EOF'
@@ -95,6 +102,10 @@ case "${1:-}" in
   -check-config) exit 0 ;;
   -migrate=status) printf 'migrate: pending -\nmigrate: fingerprint %s\nmigrate: instance %s\n' "$FP" "$INST"; exit 0 ;;
 esac
+# T-094：backend 的 log（部署後驗證與最終檢查會看）
+echo '{"msg":"redis connected"}'
+echo "{\"msg\":\"schema check passed (read only)\",\"required\":3,\"fingerprint\":\"$FP\"}"
+[ -e /app/NOSCHED ] || echo '{"msg":"scheduler started"}'
 exec httpd -f -p 8080 -h /www
 EOF
 cat > "$W/pyserver/Dockerfile" <<'EOF'
@@ -112,6 +123,13 @@ CMD ["sh", "-c", "if [ -e /src/CRASH ]; then exit 1; fi; trap 'exit 0' TERM; whi
 EOF
 sed -i "s/@P@/$P/" "$W"/*/Dockerfile   # image 的 label 帶這一輪的 project 名稱，清理只 prune 本輪的
 setver() { local s; for s in backend pyserver pyworker; do echo "$1" > "$W/$s/VERSION"; done; }
+# T-094：前端入口（build 目錄的 dist 與 image 裡實際回的，正常時相同）
+setui() {
+  mkdir -p "$W/backend/internal/ui/dist"
+  printf '<html><script type="module" src="/assets/%s"></script></html>\n' "$1" > "$W/backend/internal/ui/dist/index.html"
+  printf '<html><script type="module" src="/assets/%s"></script></html>\n' "${2:-$1}" > "$W/backend/served.html"
+}
+setui index-v1.js
 push() { G -C "$W" add -A && G -C "$W" commit -qm "$1" && G -C "$W" push -q origin main; }
 setver v1
 G init -q --bare -b main "$D/origin.git"
@@ -151,9 +169,11 @@ sed -e "s#^PROJECT_DIR=\"/path/to/trading\"#PROJECT_DIR=\"$B\"#" \
     -e "s#^BACKUP_DIR=\"/path/to/db-backups\"#BACKUP_DIR=\"$D/backup\"#" \
     -e "s#^MIN_MEM_AVAILABLE_MB=1536\$#MIN_MEM_AVAILABLE_MB=256#" \
     -e "s#^PY_READY_TIMEOUT_SEC=60\$#PY_READY_TIMEOUT_SEC=15#" \
+    -e "s#^DEPLOY_WINDOWS=\".*\"\$#DEPLOY_WINDOWS=\"1-7 0000-2359 2359\"#" \
+    -e "s#^SCHED_READY_TIMEOUT_SEC=30\$#SCHED_READY_TIMEOUT_SEC=10#" \
     "$TPL" > "$S/deploy.sh"
 chmod 755 "$S/deploy.sh"
-[ "$(diff "$TPL" "$S/deploy.sh" | grep -c '^>')" = 7 ] || { ng "（前置）deploy.sh 的代換不是 7 行"; exit 1; }
+[ "$(diff "$TPL" "$S/deploy.sh" | grep -c '^>')" = 9 ] || { ng "（前置）deploy.sh 的代換不是 9 行"; exit 1; }
 
 DC=(docker compose -f "$S/compose.yml" --project-directory "$B")
 LOG="$D/log"
@@ -284,3 +304,37 @@ if [ "$RC" = 0 ] && all_on "$V1" && lgrep "腳本與 compose 的 backend 看到�
 else
   ng "latest 不認得 -migrate 的一般 --rollback：rc $RC"
 fi
+
+echo "== 13. 部署停在留回滾目標之前（T-094：回滾清單的歸屬）"
+RIDM="$(sed -n 's/^run_id //p' "$S/.deploy-rollback")"
+rm -f "$W/pyworker/CRASH"; setver v5; push v5   # 第 8 步留下的 CRASH 拿掉
+docker stop -t 2 "$P-python-worker-1" >/dev/null 2>&1 || ng "（前置）停不了 python-worker"
+dep
+RID5="$(sed -n 's/^run_id \([^ ]*\) started$/\1/p' "$S/.deploy-last" 2>/dev/null)"
+if [ "$RC" != 0 ] && lgrep "python-worker 的容器是 exited" && [ -n "$RID5" ] && [ "$RID5" != "$RIDM" ] && [ "$(sed -n 's/^run_id //p' "$S/.deploy-rollback")" = "$RIDM" ]; then
+  ok "部署停在留回滾目標之前：.deploy-last 是 $RID5 started、回滾清單仍是 $RIDM"
+else ng "部署停在留回滾目標之前：rc $RC"; fi
+dep --rollback
+if [ "$RC" != 0 ] && lgrep "停在留回滾目標之前" && lgrep "--rollback --run-id $RIDM" && ! lgrep "latest 已改回"; then ok "一般 --rollback 停下、提示 --run-id $RIDM、⛔ 沒有改標籤"; else ng "一般 --rollback 應停下：rc $RC"; fi
+TAILN=3 dep --rollback --run-id "$RIDM"
+if [ "$RC" = 0 ] && all_on "$V1" && [ "$(docker inspect -f '{{.State.Status}}' "$P-python-worker-1")" = running ]; then ok "--rollback --run-id $RIDM 回到 v1（停掉的 python-worker 也重建起來）"; else ng "--rollback --run-id：rc $RC，現在 $(snap_ids)"; fi
+
+echo "== 14. 部署 v6（前端入口不符：部署後驗證 rc 3）"
+setver v6; setui index-v6.js index-v1.js; push v6
+TAILN=8 dep
+if [ "$RC" = 3 ] && lgrep "不是這一版的 index-v6.js" && [ ! -e "$S/.deploy-incomplete" ] && grep -q ' done$' "$S/.deploy-last" \
+   && grep -q "done verify=failed" "$S/.deploy-history" && lgrep "摘要（T-094）" && ! all_on "$V1"; then
+  ok "部署 v6：服務起來了、部署後驗證不成立 → rc 3、⛔ 沒有回滾、標記已解除、history 記 verify=failed"
+else ng "部署 v6：rc $RC"; fi
+TAILN=3 dep --rollback
+if [ "$RC" = 0 ] && all_on "$V1"; then ok "v6 之後一般 --rollback 回到 v1（清單是這一次的）"; else ng "v6 之後 --rollback：rc $RC"; fi
+
+echo "== 15. 部署 v7（排程器沒有啟動：最終檢查失敗）"
+setver v7; setui index-v7.js; touch "$W/backend/NOSCHED"; push v7
+TAILN=3 dep
+RID7="$(sed -n 's/^run_id //p' "$S/.deploy-rollback" 2>/dev/null)"
+if [ "$RC" = 1 ] && lgrep "排程器沒有啟動" && [ "$(cat "$S/.deploy-incomplete" 2>/dev/null)" = "deploy starting $RID7" ] && lgrep "./deploy.sh --rollback"; then
+  ok "部署 v7：/health 正常但 log 沒有 scheduler started → 最終檢查失敗、標記 deploy starting"
+else ng "部署 v7：rc $RC"; fi
+TAILN=3 dep --rollback
+if [ "$RC" = 0 ] && all_on "$V1" && [ ! -e "$S/.deploy-incomplete" ]; then ok "--rollback 救回 v1"; else ng "v7 之後 --rollback：rc $RC"; fi

@@ -1131,7 +1131,7 @@ repo 的 `deploy.sh` 是範本（I-132 的 A3，2026-11-16）：複製到 script
       其他任何差異 → 停下，先決定：保留新 schema、⛔ 不還原（只換回舊 image），或還原之後把這些變更補回（補回的程序在切換之前寫好）。
       有一項無法證明（B 分支、表沒有主鍵、比對失敗、回填重算不了）→ 同樣停在切換之前，由使用者裁決，報告寫明可能遺失的範圍是「備份之後到故障之間」。
       **時間的來源**（只用於報告，⛔ 不當成判斷依據）：備份檔的 mtime（`stat -c %y`，pg_dump 結束的時刻；新版的 `up` 一定在它之後）與檔名裡的 `run_id`、部署的輸出。
-      ⚠️ 已知限制：`deploy.sh` ⛔ 不把 `down` 的時刻寫進任何檔（只在執行中的程序裡），`.deploy-history` 只記 start／manifest／done／stopped。
+      ⚠️ 已知限制：`deploy.sh` ⛔ 不把 `down` 的時刻寫進任何檔（只在執行中的程序裡），`.deploy-history` 只記 start／manifest／done／stopped（改善排在 `todo.md` T-096）。
    8. **切換**：確認兩個 database 都⛔ 沒有連線後，用管理帳號把 `trading` 改名成 `trading_failed_<時間戳>`、`trading_restore_<時間戳>` 改名成 `trading`
       （改名要 owner 加上 CREATEDB；改名⛔ 不影響 owner 與 ACL）。
    9. 確認舊 image 相容後 `./deploy.sh --rollback --schema-checked <run_id>`，再做部署後確認；`trading_failed_<時間戳>` 留到原因查清楚、確認不需要之後才刪。

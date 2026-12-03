@@ -95,8 +95,8 @@ if [ "${1:-}" = "inspect" ]; then
       [ -e "$WORK_STATE/svc_$svc" ] || exit 1
       read -r _ r _ < "$WORK_STATE/svc_$svc"; echo "$r"; exit 0 ;;
     # T-094：容器的環境變數（部署前 FAKE_ENV_BEFORE、up 之後 FAKE_ENV_AFTER；預設兩者相同）。
-    # 照 Go 的 %q 印：一個項目一行、加雙引號，項目內的「⏎」（值裡的換行）印成 \n
-    '{{range .Config.Env}}{{printf "%q\n" .}}{{end}}')
+    # 照 docker 的 {{json .}} 印：一個項目一行、加雙引號，項目內的「⏎」（值裡的換行）印成 \n
+    '{{range .Config.Env}}{{json .}}{{println}}{{end}}')
       [ -e "$WORK_STATE/svc_$svc" ] || exit 1
       if [ -e "$WORK_STATE/upped" ]; then e="${FAKE_ENV_AFTER-AUTH_JWT_SECRET=x\nPATH=/usr/bin\nTZ=Asia/Taipei\n}"
       else e="${FAKE_ENV_BEFORE-AUTH_JWT_SECRET=x\nPATH=/usr/bin\nTZ=Asia/Taipei\n}"; fi
@@ -365,6 +365,15 @@ case "$1" in
       echo "stock_trading-${3:-backend}"
       exit 0
     fi
+    # T-094：config --format json（部署後驗證的鍵名）。照 compose 的縮排：services 2 格、backend 4 格、environment 6 格、鍵 8 格；
+    # FAKE_CONFIG_JSON_EXTRA：backend 多出來的鍵（一行一個，照 compose 的 JSON 跳脫）
+    if [ "${2:-}" = "--format" ] && [ "${3:-}" = json ]; then
+      printf '{\n  "name": "stock_trading",\n  "services": {\n    "backend": {\n      "environment": {\n'
+      printf '%b' "${FAKE_CONFIG_JSON_EXTRA-}"
+      printf '        "A_KEY": "x",\n        "AUTH_JWT_SECRET": "%s",\n        "REDIS_ADDR": "redis:6379"\n      },\n' "$FAKE_JWT_MARKER"
+      printf '      "image": "x",\n      "labels": {\n        "PATH": "label"\n      }\n    },\n    "python-server": {\n      "environment": {\n        "PY_ONLY": "p"\n      }\n    }\n  }\n}\n'
+      exit 0
+    fi
     if [ "${2:-}" = "--services" ]; then
       printf 'backend\npython-server\npython-worker\n'
       exit 0
@@ -376,7 +385,8 @@ case "$1" in
     else
       printf '      AUTH_JWT_SECRET: %s\n' "$FAKE_JWT_MARKER"
     fi
-    printf '      REDIS_ADDR: redis:6379\n    image: x\n  python-server:\n    environment:\n'
+    printf '      REDIS_ADDR: redis:6379\n'
+    printf '    image: x\n  python-server:\n    environment:\n'
     printf '      AUTH_JWT_SECRET: change-me\n'
     ;;
   build)
@@ -630,8 +640,6 @@ setup_case() {
       -e "s#/path/to/redis-stack/.env#$CASE/redis/.env#" \
       "$REPO/docker-compose.yml" > "$CASE/scripts/compose.yml"
   printf 'AUTH_JWT_SECRET=%s\n' "$FAKE_JWT_MARKER" > "$CASE/scripts/.env"
-  # T-094：EXTRA_ENV 有值時接在 .env 後面（printf %b；dotenv 寫法的案例用）
-  [ -z "${EXTRA_ENV:-}" ] || printf '%b' "$EXTRA_ENV" >> "$CASE/scripts/.env"
   chmod 600 "$CASE/scripts/.env"
   printf '# redis\nREDIS_PASSWORD=fake-redis-pw\n' > "$CASE/redis/.env"
   printf 'MemTotal:        8000000 kB\nMemAvailable:    4000000 kB\n' > "$CASE/meminfo"
@@ -1978,7 +1986,7 @@ pv_fail "設定錯誤" "設定錯誤" 'FAKE_NEW_LOG_EXTRA={"msg":"config contrac
 pv_fail "panic" "panic" 'FAKE_NEW_LOG_EXTRA={"msg":"panic: boom"}\n'
 pv_fail "沒有 redis connected" "沒有 redis connected" "FAKE_NEW_LOG={\"msg\":\"schema check passed (read only)\",\"fingerprint\":\"$FPA\"}\n{\"msg\":\"scheduler started\"}\n"
 pv_fail "schema 檢查的指紋不同" "schema 檢查的版本指紋" "FAKE_NEW_LOG={\"msg\":\"redis connected\"}\n{\"msg\":\"schema check passed (read only)\",\"fingerprint\":\"$(printf '%064d' 0)\"}\n{\"msg\":\"scheduler started\"}\n"
-pv_fail ".env 管的鍵被改到" ".env 管的鍵" 'FAKE_ENV_AFTER=AUTH_JWT_SECRET=y\nPATH=/usr/bin\n'
+pv_fail ".env 管的鍵被改到" "compose 交給 backend 的設定" 'FAKE_ENV_AFTER=AUTH_JWT_SECRET=y\nPATH=/usr/bin\n'
 pv_fail "前端入口不是這一版" "不是這一版的 index-AbC123.js" FAKE_UI_ENTRY=index-Other.js
 pv_fail "這次重啟中斷了排程" "這次重啟中斷了 1 筆排程" 'FAKE_ABORTED_OUT=1|sr_analysis@12-05 09:59\n'
 if grep -qF "$(sed -n 's/^JOB_ABORTED_ERROR="\(.*\)"$/\1/p' "$REPO/deploy.sh")" "$CASE/state/aborted_sql" && grep -q "to_timestamp(" "$CASE/state/aborted_sql"; then ok "部署後驗證：aborted 的查詢帶回收的固定文字與 down 的時刻"; else ng "部署後驗證：aborted 的查詢不對"; fi
@@ -1989,15 +1997,19 @@ UI_BUILT=index-Zz9.js pv_fail "build 目錄的入口跟 image 不同" "不是這
 setup_case pvredisoff; run_deploy "FAKE_NEW_LOG={\"msg\":\"redis disabled (no addr configured)\"}\n{\"msg\":\"schema check passed (read only)\",\"fingerprint\":\"$FPA\"}\n{\"msg\":\"scheduler started\"}\n"
 if [ "$RC" -eq 0 ] && grep_out "⚠️ Redis 停用"; then ok "部署後驗證：Redis 停用 → 只警告"; else ng "Redis 停用：rc $RC"; fi
 # 多行值（Docker Compose 接受）：只改後續行也要算成不同（T-094 實作複審 P3）
-pv_fail ".env 多行值只改了後續行" ".env 管的鍵" 'FAKE_ENV_BEFORE=AUTH_JWT_SECRET=x⏎line2a\nPATH=/usr/bin\n' 'FAKE_ENV_AFTER=AUTH_JWT_SECRET=x⏎line2b\nPATH=/usr/bin\n'
+pv_fail ".env 多行值只改了後續行" "compose 交給 backend 的設定" 'FAKE_ENV_BEFORE=AUTH_JWT_SECRET=x⏎line2a\nPATH=/usr/bin\n' 'FAKE_ENV_AFTER=AUTH_JWT_SECRET=x⏎line2b\nPATH=/usr/bin\n'
 setup_case pvenvml; run_deploy 'FAKE_ENV_BEFORE=AUTH_JWT_SECRET=x⏎line2\nPATH=/usr/bin\n' 'FAKE_ENV_AFTER=AUTH_JWT_SECRET=x⏎line2\nPATH=/usr/bin\n'
 if [ "$RC" -eq 0 ]; then ok "部署後驗證：多行值前後相同 → 通過"; else ng "多行值相同：rc $RC：$(grep '✗' "$CASE/out" | head -1)"; fi
-# .env 的鍵依 compose 的 dotenv 規則辨識（T-094 複審 P3）：引號裡跨行的值，續行的 PATH=… ⛔ 不是鍵；KEY: value（YAML 寫法）是鍵
-EXTRA_ENV='ML="line1\nPATH=/a"\nSQ=\047x\nHOME=/q\047\n' setup_case pvenvmlkey
-run_deploy 'FAKE_ENV_BEFORE=AUTH_JWT_SECRET=x\nML=line1⏎PATH=/a\nSQ=x⏎HOME=/q\nPATH=/usr/bin\nHOME=/root\n' 'FAKE_ENV_AFTER=AUTH_JWT_SECRET=x\nML=line1⏎PATH=/a\nSQ=x⏎HOME=/q\nPATH=/other\nHOME=/home/app\n'
-if [ "$RC" -eq 0 ]; then ok "部署後驗證：引號裡跨行的值，續行像 PATH=…、HOME=… 的⛔ 不當成鍵 → 只有 image 的 PATH、HOME 變了照樣通過"; else ng "跨行值的續行被當成鍵：rc $RC：$(grep '✗' "$CASE/out" | head -1)"; fi
-EXTRA_ENV='COLON_KEY: v1\nexport EXP_KEY = e1\n' pv_fail "KEY: value 寫法的鍵被改到" ".env 管的鍵" 'FAKE_ENV_BEFORE=AUTH_JWT_SECRET=x\nCOLON_KEY=v1\nEXP_KEY=e1\n' 'FAKE_ENV_AFTER=AUTH_JWT_SECRET=x\nCOLON_KEY=v2\nEXP_KEY=e1\n'
-EXTRA_ENV='COLON_KEY: v1\nexport EXP_KEY = e1\n' pv_fail "export 前綴、= 前後有空白的鍵被改到" ".env 管的鍵" 'FAKE_ENV_BEFORE=AUTH_JWT_SECRET=x\nCOLON_KEY=v1\nEXP_KEY=e1\n' 'FAKE_ENV_AFTER=AUTH_JWT_SECRET=x\nCOLON_KEY=v1\nEXP_KEY=e2\n'
+# 鍵名取自 compose 解析後的設定（config --format json；T-094 第二～四輪複審 P3；.env 的各種寫法由「二」用真的 compose 驗）：
+# 多行值的續行（PATH=…、HOME=…）⛔ 不是鍵；labels 與其他服務的鍵⛔ 不算；繼承 shell 的鍵、含冒號的鍵、compose 跳脫過的鍵（<）都是鍵
+setup_case pvcfgml
+run_deploy 'FAKE_CONFIG_JSON_EXTRA=        "ML": "line1\\nPATH=/a",\n        "SQ": "x\047\\nHOME=/q",\n' \
+  'FAKE_ENV_BEFORE=AUTH_JWT_SECRET=x\nML=line1⏎PATH=/a\nSQ=x\047⏎HOME=/q\nPATH=/usr/bin\nHOME=/root\nPY_ONLY=1\n' 'FAKE_ENV_AFTER=AUTH_JWT_SECRET=x\nML=line1⏎PATH=/a\nSQ=x\047⏎HOME=/q\nPATH=/other\nHOME=/home/app\nPY_ONLY=2\n'
+if [ "$RC" -eq 0 ] && grep_out "compose 交給 backend 的設定鍵：5 個"; then ok "部署後驗證：多行值的續行、labels、其他服務的鍵⛔ 不當成鍵 → 只有 image 的 PATH、HOME 變了照樣通過"; else ng "鍵名的範圍不對：rc $RC：$(grep -E '✗|設定鍵' "$CASE/out" | head -2 | tr '\n' ' ')"; fi
+pv_fail "繼承 shell 的鍵（FROM_HOST）被改到" "compose 交給 backend 的設定" 'FAKE_CONFIG_JSON_EXTRA=        "FROM_HOST": "hv",\n' 'FAKE_ENV_BEFORE=AUTH_JWT_SECRET=x\nFROM_HOST=hv\n' 'FAKE_ENV_AFTER=AUTH_JWT_SECRET=x\nFROM_HOST=other\n'
+pv_fail "含冒號的鍵（flag:mode）被改到" "compose 交給 backend 的設定" 'FAKE_CONFIG_JSON_EXTRA=        "flag:mode": "alpha",\n' 'FAKE_ENV_BEFORE=AUTH_JWT_SECRET=x\nflag:mode=alpha\nflag=z\n' 'FAKE_ENV_AFTER=AUTH_JWT_SECRET=x\nflag:mode=beta\nflag=z\n'
+pv_fail "compose 跳脫過的鍵（a\\u003cb，容器裡是 a<b）被改到" "compose 交給 backend 的設定" 'FAKE_CONFIG_JSON_EXTRA=        "a\\u003cb\\u0026c": "x",\n' 'FAKE_ENV_BEFORE=AUTH_JWT_SECRET=x\na<b&c=x\n' 'FAKE_ENV_AFTER=AUTH_JWT_SECRET=x\na<b&c=y\n'
+pv_fail "compose.yml 的 environment 的鍵（REDIS_ADDR）被改到" "compose 交給 backend 的設定" 'FAKE_ENV_BEFORE=AUTH_JWT_SECRET=x\nREDIS_ADDR=redis:6379\n' 'FAKE_ENV_AFTER=AUTH_JWT_SECRET=x\nREDIS_ADDR=other:6379\n'
 setup_case pvenvok; run_deploy 'FAKE_ENV_AFTER=AUTH_JWT_SECRET=x\nPATH=/other\nNEW_IMAGE_ENV=1\n'
 if [ "$RC" -eq 0 ]; then ok "部署後驗證：只有 image 的 ENV 變了（.env 沒有的鍵）→ 通過"; else ng "image ENV 變了：rc $RC"; fi
 setup_case pvjobs; run_deploy 'FAKE_JOBS3_OUT=1|0|0|0|0\n'
@@ -2127,6 +2139,41 @@ EOF
       --project-directory "$REPO" config --format json 2>/dev/null) \
       | python3 -I -c 'import json,sys; e=json.load(sys.stdin)["services"]["backend"]["environment"]; print(json.dumps(e, sort_keys=True))'
   }
+  # T-094 第二～四輪複審 P3：deploy.sh 的鍵名取自 compose config --format json（JSON_AWK＋CFG_KEYS_AWK）。.env 放各種寫法——
+  # 雙引號與單引號跨行（續行像 PATH=…）、單引號裡的 \'、KEY: value、export 與空白、只寫鍵名（有設定與沒設定的 shell 變數）、空值、帶點的鍵；
+  # compose.yml 的 environment 另加含冒號、空白、< &、非 ASCII 的鍵（YAML 輸出會省略冒號鍵的引號，JSON 會把 < & 跳脫成 <）
+  L2="$WORK/layout_keys"
+  mkdir -p "$L2"
+  cp "$L/scripts/compose.yml" "$L2/compose.yml"
+  { cat "$L/scripts/.env"
+    printf 'K_ML="l1\nPATH=/a"\n'
+    printf "K_SQ='x\\\\'\nPATH=/b'\n"
+    printf 'K_COLON: v1\nexport K_EXP = e1\nK_FROM_HOST\nK_UNSET_HOST\nK_EMPTY=\nK.DOT=d\n'
+  } > "$L2/.env"
+  sed -i "s#$L/scripts/.env#$L2/.env#" "$L2/compose.yml"
+  printf 'services:\n  backend:\n    environment:\n      "flag:mode": alpha\n      "colon: sp": v\n      "a<b&c": x\n      "u\\u00e9": w\n' > "$L2/extra.yml"
+  eval "$(sed -n "/^JSON_AWK='/,/^'\$/p;/^CFG_KEYS_AWK='/,/^'\$/p;/^ENV_PICK_AWK='/,/^'\$/p;/^ENV_TEMPLATE=/p" "$REPO/deploy.sh")"
+  kc() { (cd "$L/other" && env -u REDIS_PASSWORD -u AUTH_JWT_SECRET -u K_UNSET_HOST K_FROM_HOST=hv docker compose -f "$L2/compose.yml" -f "$L2/extra.yml" --project-directory "$REPO" config "$@" 2>/dev/null); }
+  keys_sh="$(kc --format json | LC_ALL=C awk "$JSON_AWK$CFG_KEYS_AWK" | LC_ALL=C sort)"
+  keys_js="$(kc --format json | python3 -I -c 'import json,sys; print("\n".join(json.load(sys.stdin)["services"]["backend"]["environment"]))' | LC_ALL=C sort)"
+  if [ -n "$keys_sh" ] && [ "$keys_sh" = "$keys_js" ] && grep -qx K_FROM_HOST <<<"$keys_sh" && grep -qx K_COLON <<<"$keys_sh" && grep -qx K_SQ <<<"$keys_sh" \
+     && grep -qxF 'flag:mode' <<<"$keys_sh" && grep -qxF 'a<b&c' <<<"$keys_sh" && grep -qxF 'colon: sp' <<<"$keys_sh" \
+     && ! grep -qx PATH <<<"$keys_sh" && ! grep -qx K_UNSET_HOST <<<"$keys_sh"; then
+    ok "設定雜湊的鍵名：deploy.sh 從真的 compose config 取出的鍵跟 compose 的 JSON 完全相同（$(grep -c . <<<"$keys_sh") 個；跨行值、\\' 跳脫、KEY: value、export、繼承 shell、含冒號／空白／< & 與非 ASCII 的鍵都對）"
+  else
+    ng "設定雜湊的鍵名跟 compose 不同：只在 deploy.sh：$(comm -23 <(echo "$keys_sh") <(echo "$keys_js") | tr '\n' ' ')；只在 compose：$(comm -13 <(echo "$keys_sh") <(echo "$keys_js") | tr '\n' ' ')"
+  fi
+  # 同一組鍵拿去挑真的 docker 容器的 Config.Env（{{json .}}，⛔ 不跳脫 < &）：上面特殊的鍵都要挑得到、image 的 PATH ⛔ 不挑
+  pcid="$(docker create --network none -e 'flag:mode=alpha' -e 'colon: sp=v' -e 'a<b&c=x' -e 'ué=w' -e 'K_ML=l1
+PATH=/a' -e 'flag=z' postgres:16-alpine true 2>/dev/null)"
+  if [ -n "$pcid" ]; then
+    picked="$(docker inspect -f "$ENV_TEMPLATE" "$pcid" | LC_ALL=C awk "$JSON_AWK$ENV_PICK_AWK" <(printf '%s\n' "$keys_sh") - | LC_ALL=C sort | tr '\n' ' ')"
+    docker rm -f "$pcid" >/dev/null 2>&1
+    want_picked='"K_ML=l1\nPATH=/a" "a<b&c=x" "colon: sp=v" "flag:mode=alpha" "ué=w" '
+    if [ "$picked" = "$want_picked" ]; then ok "設定雜湊的鍵名：真的 docker 容器的 Config.Env 依同一組鍵挑出 5 項（含冒號、< &、非 ASCII、多行值；flag 與 PATH ⛔ 不挑）"; else ng "挑容器的設定不對：$picked"; fi
+  else
+    ng "docker create 失敗，無法用真的容器驗設定的挑選"
+  fi
   e_repo="$(benv "$REPO")"; e_scripts="$(benv "$L/scripts")"; e_other="$(benv "$L/other")"
   if [ -n "$e_repo" ] && [ "$e_repo" = "$e_scripts" ] && [ "$e_repo" = "$e_other" ]; then
     ok "從 repo、scripts、其他目錄執行，backend 最終的設定都相同"

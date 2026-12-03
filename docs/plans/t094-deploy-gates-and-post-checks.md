@@ -252,7 +252,7 @@ PGOPTIONS 帶 `default_transaction_read_only=on`、`statement_timeout`、`timezo
 
 **部署前先記下**（拿到鎖、三個服務健康之後；跟留回滾目標同一段）：
 
-* backend 容器的 `Config.Env` 中，**`.env` 裡出現的鍵**的 `鍵=值` 排序後的 SHA-256（只比對 `.env` 管的鍵：image 本身的 `ENV` 換版時可能合法地改變）。⛔ 不印出值。
+* backend 容器的 `Config.Env` 中，**`.env` 裡出現的鍵**的 `鍵=值` 排序後的 SHA-256（只比對 `.env` 管的鍵：image 本身的 `ENV` 換版時可能合法地改變）。⛔ 不印出值。（實作複審後：鍵名改取 `docker compose config --format json` 解析後 backend 的 `environment`，範圍是兩個 `env_file` 加上 `compose.yml` 的 `environment`，見第八節。）
 * 部署前在跑的三個 image（已有：`CUR_ID`）。
 
 **final_check 通過之後**（未完成標記照現行在 final_check 通過後解除）依序檢查，全部列出結果、不在第一項就停：
@@ -428,7 +428,20 @@ v1.4：`cron register failed` 在 v1.3 已移進 final_check，用它觸發會�
 * 第二輪複審（P1、P2 解除，剩 1 個 P3）：`.env` 的鍵仍逐行用 regex 擷取——引號裡跨行的值，續行的 `PATH=…` 被當成鍵（只有 image 的 `PATH` 變了也 rc 3），
   `KEY: value`（YAML 寫法，compose 接受）的鍵被略過（值變了仍 rc 0）。改成依 compose 的 dotenv 規則辨識鍵（`env_keys`：略過空行與註解、可有 `export`、鍵後接 `=` 或 `:`、
   引號開頭的值讀到對應的結尾引號為止，雙引號裡 `\` 跳脫、單引號照字面），在 dev 用 `docker compose config` 對照同一份檔的鍵集合相同；補兩個案例與 `export`／空白的案例。
-* 修正後的驗證（dev）：`scripts/test-deploy-sh.sh` 通過 403、失敗 0（兩輪複審共新增 13 項）；實機演練通過 30、失敗 0；`shellcheck` 0 則；`deploy.sh` 範本的 sha 改變，live 換檔時照新的範本重算。
+* 第三輪複審（`b569d0f`，P3 暫不關閉）：自寫的 dotenv 解析仍跟 compose 不同——單引號跨行值裡有 `\'` 時提早判定引號結束（下一行的 `PATH=` 被當成鍵），
+  只寫鍵名的一行（compose 繼承 shell 的同名變數）被漏掉。改成**直接取 compose 解析後的鍵**：部署前跑一次 `docker compose config`（有上限、輸出只在記憶體、只取鍵名），
+  backend 的 `environment` 底下 6 格縮排的就是鍵（多行的值是更深縮排的 `|-`），部署前後的雜湊都用這一組鍵；範圍因此是 compose 交給 backend 的全部設定
+  （兩個 `env_file` 加上 `compose.yml` 的 `environment`，部署期間都⛔ 不會變）。自寫的 `env_keys` 刪除。
+  「二」用真的 compose 驗：`.env` 放雙引號與單引號跨行（含 `\'`）、`KEY: value`、`export` 與空白、只寫鍵名（有設定／沒設定的 shell 變數）、空值、帶點的鍵，
+  `deploy.sh` 取出的鍵要跟 compose 的 JSON 完全相同；假 docker 的單元測試改成用 config 輸出的鍵（多行值的續行、繼承 shell 的鍵、`compose.yml` 的 `environment` 的鍵）。
+* 第四輪複審（P3）：YAML 輸出會省略含冒號的鍵的引號（`"flag:mode": alpha` 印成 `flag:mode: alpha`），腳本把鍵截成 `flag`，值變了仍 rc 0。
+  改讀 `config --format json`（縮排固定：services 2 格、backend 4 格、environment 6 格、鍵 8 格，一個鍵一行）。容器那邊的 `Config.Env` 改用 `{{json .}}` 印；
+  兩邊都是 Go 的 JSON，但 compose 會把 `<`、`>`、`&` 跳脫成 `\u003c` 等、docker 的 `{{json}}` 照原字，所以鍵名一律先解碼（含 `\uXXXX` 與代理對，輸出 UTF-8 位元組）再比對；
+  compose 的 `null`（只寫鍵名、shell 沒設定）在容器裡是沒有 `=` 的項目，也照鍵名處理。解碼在 mawk、busybox awk 都驗過（`LC_ALL=C`）。
+  鍵名改在 JWT 檢查之後讀（`--preflight` 也讀、印出個數），live 的 compose 不支援 `--format json` 時換檔前就會發現。
+  「二」的真的 compose 對照加上 `compose.yml` 的 `environment` 裡含冒號、空白、`< &`、非 ASCII 的鍵，並用 `docker create` 的真容器驗「同一組鍵挑得到容器裡的這些項目」；
+  假 docker 補含冒號的鍵與 compose 跳脫過的鍵被改到 → rc 3，labels 與其他服務的鍵⛔ 不算。
+* 修正後的驗證（dev）：`scripts/test-deploy-sh.sh` 通過 407、失敗 0（四輪複審後；第四輪另加含冒號、compose 跳脫過的鍵與真容器挑選的案例）；實機演練通過 30、失敗 0；`shellcheck` 0 則；`deploy.sh` 範本的 sha 改變，live 換檔時照新的範本重算。
 
 **還沒做**：review；之後照「live 的 `deploy.sh` 現況」的程序重做 live 的檔（6 行替換、`--preflight` 試跑再換檔），下一次一般部署直接用 `./deploy.sh`，跟手寫的部署後確認對照一次。
 

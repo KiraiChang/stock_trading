@@ -1112,39 +1112,77 @@ check_start_failed_log() {
 }
 
 # ── 部署後驗證用的讀取（T-094 計畫書 3.5）──
-# env_hash 容器ID：容器 Config.Env 裡「.env 出現的鍵」的完整項目排序後的 SHA-256（⛔ 不印出值）。
-# T-094 複審：每個項目用 %q 印成一行（值內的換行變成 \n），多行值的後續行⛔ 不會被略過
-ENV_TEMPLATE='{{range .Config.Env}}{{printf "%q\n" .}}{{end}}'
-# env_keys 檔案：依 compose 的 dotenv 規則列出 .env 定義的鍵（T-094 複審 P3：⛔ 不逐行用 regex 猜）。
-#   略過空行與 # 開頭的註解；可以有 export 前綴；鍵後面接 = 或 :（YAML 寫法，compose 也接受），鍵與符號之間可以有空白；
-#   值以單引號或雙引號開頭時，一直讀到對應的結尾引號（可以跨行；雙引號裡 \ 跳脫下一個字元，單引號照字面），中間的行⛔ 不是新的鍵
-env_keys() {
-  awk '
-    function closes(t, q,   i, c) {
-      for (i = 1; i <= length(t); i++) {
-        c = substr(t, i, 1)
-        if (q == "\"" && c == "\\") { i++; continue }
-        if (c == q) return 1
-      }
-      return 0
-    }
-    inq { if (closes($0, q)) inq = 0; next }
-    /^[ \t]*(#|$)/ { next }
-    {
-      l = $0; sub(/^[ \t]+/, "", l); sub(/^export[ \t]+/, "", l)
-      if (!match(l, /^[A-Za-z_][A-Za-z0-9_.-]*[ \t]*[=:]/)) next
-      k = substr(l, 1, RLENGTH - 1); sub(/[ \t]+$/, "", k); print k
-      v = substr(l, RLENGTH + 1); sub(/^[ \t]+/, "", v)
-      c = substr(v, 1, 1)
-      if (c == "\"" || c == "\047") { q = c; if (!closes(substr(v, 2), q)) inq = 1 }
-    }' "$1"
+# env_hash 容器ID：容器 Config.Env 裡「compose 交給 backend 的鍵」（ENV_KEYS，preflight 用 config_env_keys 讀一次）的完整項目排序後的 SHA-256（⛔ 不印出值）。
+# T-094 複審：每個項目用 {{json .}} 印成一行（值內的換行是 \n），多行值的後續行⛔ 不會被略過；compose 的 null（只寫鍵名、shell 沒設定）在容器裡是沒有 = 的項目
+ENV_TEMPLATE='{{range .Config.Env}}{{json .}}{{println}}{{end}}'
+# 兩邊都是 JSON 字串，但跳脫方式不同（compose 把 < > & 寫成 \u003c 等，docker 的 {{json}} 照原字），所以鍵名一律先解碼再比對（T-094 第四輪複審）。
+# JSON_AWK：jstr（取出開頭那個 JSON 字串的原始內容）、jdec（解碼，含 \uXXXX 與代理對，輸出 UTF-8 位元組；awk 要用 LC_ALL=C 跑）、
+# canon（把解碼後的 \ 與換行再寫成 \\、\n，一個鍵一行）
+JSON_AWK='
+function hexv(h,   i, v) { v = 0; h = tolower(h); for (i = 1; i <= 4; i++) v = v * 16 + index("0123456789abcdef", substr(h, i, 1)) - 1; return v }
+function u8(c) {
+  if (c < 128) return sprintf("%c", c)
+  if (c < 2048) return sprintf("%c%c", 192 + int(c / 64), 128 + c % 64)
+  if (c < 65536) return sprintf("%c%c%c", 224 + int(c / 4096), 128 + int(c / 64) % 64, 128 + c % 64)
+  return sprintf("%c%c%c%c", 240 + int(c / 262144), 128 + int(c / 4096) % 64, 128 + int(c / 64) % 64, 128 + c % 64)
 }
+function jstr(s,   i, n, c) {
+  n = length(s)
+  for (i = 2; i <= n; i++) { c = substr(s, i, 1); if (c == "\\") { i++; continue }; if (c == "\"") return substr(s, 2, i - 2) }
+  return ""
+}
+function jdec(s,   o, i, n, c, cp, lo) {
+  o = ""; n = length(s)
+  for (i = 1; i <= n; i++) {
+    c = substr(s, i, 1)
+    if (c != "\\") { o = o c; continue }
+    i++; c = substr(s, i, 1)
+    if (c == "n") o = o "\n"; else if (c == "t") o = o "\t"; else if (c == "r") o = o "\r"
+    else if (c == "b") o = o "\b"; else if (c == "f") o = o "\f"
+    else if (c == "u") {
+      cp = hexv(substr(s, i + 1, 4)); i += 4
+      if (cp >= 55296 && cp < 56320 && substr(s, i + 1, 2) == "\\u") {
+        lo = hexv(substr(s, i + 3, 4))
+        if (lo >= 56320 && lo < 57344) { cp = 65536 + (cp - 55296) * 1024 + (lo - 56320); i += 6 }
+      }
+      o = o u8(cp)
+    } else o = o c
+  }
+  return o
+}
+function canon(s,   o, i, c) {
+  o = ""
+  for (i = 1; i <= length(s); i++) { c = substr(s, i, 1); if (c == "\\") o = o "\\\\"; else if (c == "\n") o = o "\\n"; else o = o c }
+  return o
+}
+'
+# config_env_keys：compose 解析後 backend 的 environment 有哪些鍵（T-094 第二輪複審 P3：⛔ 不自己解析 .env——
+#   dotenv 的寫法很多（引號跨行、\' 跳脫、KEY: value、export、只寫鍵名時繼承 shell 的同名變數），只有 compose 自己的解析算數）。
+#   範圍是 compose 交給容器的全部設定：兩個 env_file 加上 compose.yml 的 environment（部署期間都⛔ 不會變）；image 本身的 ENV 不算。
+#   第四輪複審：讀 config --format json（YAML 會省略含冒號的鍵的引號，flag:mode 會被截成 flag）。JSON 的縮排固定：
+#   services 2 格、backend 4 格、environment 6 格、鍵 8 格；值都是字串或 null，一個鍵一行。輸出在記憶體裡處理，只取鍵名（⛔ 不印、⛔ 不存值）
+CFG_KEYS_AWK='
+/^  "/ { sv = ($0 ~ /^  "services": [{]/); be = 0; env = 0; next }
+sv && /^    "/ { be = ($0 ~ /^    "backend": [{]/); env = 0; next }
+sv && be && /^      "/ { env = ($0 ~ /^      "environment": [{][ \t]*$/); next }
+sv && be && env && /^        "/ { k = canon(jdec(jstr(substr($0, 9)))); if (k != "") print k }
+'
+config_env_keys() {
+  local out
+  out="$(timeout -k 5 "$CHECK_CONFIG_TIMEOUT_SEC" "${COMPOSE[@]}" config --format json 2>/dev/null)" || return 1
+  printf '%s\n' "$out" | LC_ALL=C awk "$JSON_AWK$CFG_KEYS_AWK"
+}
+# ENV_PICK_AWK：第一個輸入是鍵（canon 過），第二個是 docker 的 {{json .}} 項目；印出鍵在清單裡的項目（照原樣，給雜湊用）
+ENV_PICK_AWK='
+NR == FNR { k[$0] = 1; next }
+/^"/ { d = jdec(jstr($0)); i = index(d, "="); if (i) d = substr(d, 1, i - 1); if (canon(d) in k) print }
+'
+ENV_KEYS=""
 env_hash() {
-  local keys out
-  keys="$(env_keys "$APP_ENV_FILE" | LC_ALL=C sort -u)" || return 1
+  local keys="$ENV_KEYS" out
+  [ -n "$keys" ] || return 1
   out="$(timeout -k 5 "$DOCKER_CALL_TIMEOUT_SEC" docker inspect -f "$ENV_TEMPLATE" "$1" 2>/dev/null)" || return 1
-  printf '%s\n' "$out" | awk 'NR == FNR { k[$0] = 1; next }
-    /^"/ { i = index($0, "="); if (i > 2 && (substr($0, 2, i - 2) in k)) print }' <(printf '%s\n' "$keys") - | LC_ALL=C sort | sha256sum | cut -c1-64
+  printf '%s\n' "$out" | LC_ALL=C awk "$JSON_AWK$ENV_PICK_AWK" <(printf '%s\n' "$keys") - | LC_ALL=C sort | sha256sum | cut -c1-64
 }
 UI_ENTRY_RE='index-[A-Za-z0-9_-]*\.js'
 # ui_entry_served：backend 回的 / 引用的入口檔名；ui_entry_built：build 目錄的 dist/index.html 引用的入口檔名
@@ -1189,7 +1227,7 @@ post_verify() {
     has_str "$out" "$LOG_ORPHAN_ABORTED" && VFAIL+=("backend 的 log 有「$LOG_ORPHAN_ABORTED」：這次重啟回收了殘留的 running")
     ENV1="$(env_hash "$cid")" || ENV1=""
     if [ -z "$ENV1" ]; then VFAIL+=("讀不到新 backend 的設定（Config.Env）")
-    elif [ "$ENV1" != "$ENV0" ]; then VFAIL+=(".env 管的鍵在容器裡的值跟部署前不同（雜湊 ${ENV0:0:12}… → ${ENV1:0:12}…）"); fi
+    elif [ "$ENV1" != "$ENV0" ]; then VFAIL+=("compose 交給 backend 的設定（.env 等）在容器裡的值跟部署前不同（雜湊 ${ENV0:0:12}… → ${ENV1:0:12}…）"); fi
   fi
   UI_B="$(ui_entry_built)" || UI_B=""
   UI_S="$(ui_entry_served)" || UI_S=""
@@ -1226,7 +1264,7 @@ print_summary() {
   echo "  git：$GIT0 → $(git -C "$PROJECT_DIR" rev-parse --short HEAD 2>/dev/null || echo '?')"
   for svc in "${RB_SERVICES[@]}"; do echo "  $svc：$(short_id "${CUR_ID[$svc]}") → $(short_id "${NEW_ID[$svc]}")"; done
   echo "  migration：$mig"
-  echo "  .env 管的鍵的雜湊：${ENV0:0:12} → ${ENV1:0:12}"
+  echo "  compose 設定鍵的雜湊：${ENV0:0:12} → ${ENV1:0:12}"
   echo "  前端入口：${UI_S:-?}（build 目錄 ${UI_B:-?}）"
   echo "  回滾清單：run_id $RUN_ID（$(ids_line CUR_ID)）"
   echo "  時段：${OUTSIDE_REASON:+時段外部署（$OUTSIDE_REASON）}${OUTSIDE_REASON:-$WIN_MSG}"
@@ -1691,6 +1729,10 @@ case "${st[1]}" in
   4) die "backend 最終的 AUTH_JWT_SECRET 是公開的範例值，停止部署（還沒 down）" ;;
   *) die "檢查 AUTH_JWT_SECRET 時發生錯誤，停止部署（還沒 down）" ;;
 esac
+# T-094：部署後驗證要比對的設定鍵（compose 解析後交給 backend 的全部鍵；config --format json）。preflight 也讀，換檔前就知道 live 的 compose 支援
+ENV_KEYS="$(config_env_keys | LC_ALL=C sort -u)" || ENV_KEYS=""
+[ -n "$ENV_KEYS" ] || die "讀不到 compose 交給 backend 的設定鍵（docker compose config --format json；為了不帶出機密，⛔ 不顯示原始錯誤），停止部署（還沒 down）"
+echo "==> compose 交給 backend 的設定鍵：$(printf '%s\n' "$ENV_KEYS" | grep -c .) 個（部署後驗證比對它們在容器裡的值）"
 
 # --preflight：只跑上面兩步（含第一次回測檢查，加上讀 MemAvailable）與回滾目標的唯讀檢查（T-092），
 # ⛔ 不 pull、⛔ 不 build、⛔ 不 down、⛔ 不打標籤、⛔ 不拿鎖。
@@ -1719,7 +1761,7 @@ else
 fi
 # 留回滾目標：三個服務都健康才打標籤（rb-<RUN_ID> → 清單原子換上 → previous）
 check_live_healthy "停止部署（還沒 pull、還沒 down）"
-# T-094：部署前的設定雜湊（.env 管的鍵；部署後驗證比對）
+# T-094：部署前的設定雜湊（compose 交給 backend 的鍵；部署後驗證比對）
 CID0="$(backend_cid)" || die "查不到 backend 的容器（記部署前的設定用），停止部署（還沒 pull、還沒 down）"
 ENV0="$(env_hash "$CID0")" || ENV0=""
 [[ "$ENV0" =~ ^[0-9a-f]{64}$ ]] || die "讀不到 backend 部署前的設定（Config.Env），停止部署（還沒 pull、還沒 down）"

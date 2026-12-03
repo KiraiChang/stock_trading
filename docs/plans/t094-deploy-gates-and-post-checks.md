@@ -455,6 +455,8 @@ v1.4：`cron register failed` 在 v1.3 已移進 final_check，用它觸發會�
   JWT 通過、compose 交給 backend 的設定鍵 49 個（live 的 compose 支援 `--format json`）、DB 實例與版本指紋跟回滾清單相同、停機預算 664／4,674 秒、
   時段兩行是 ⚠️（16:54 不在時段內，預期）、`preflight rc=0`。
 * 換檔：舊檔備份 `deploy.sh.bak-202612031655`（`8baf84f041c7`），新檔 `f0462b149898`，權限相同；換上後再跑一次 `./deploy.sh --preflight` 結果相同、`rc=0`；範本與 prep 腳本已刪除。
+* 時段閘門的實機反證（17:03，`./deploy.sh` ⛔ 不帶參數）：拿到部署鎖（`run_id` `20261203T090344Z-0bf379`）、印出「部署期間⛔ 不手動觸發」的提醒，
+  回測 0／0、工作表 0、log ⛔ 沒有 `job_runs start failed` 之後，停在「現在 17:03:44（星期 4）不在可部署時段…；停止部署（還沒 pull、還沒 down）」，⛔ 沒有 pull、⛔ 沒有寫 `.deploy-last`。17:05 重跑一次結果相同：`deploy rc=1`，scripts 目錄仍只有 `.deploy-dbcheck`、`.deploy.lock`、`.deploy-rollback`。
 * 換上後的注意：`.deploy-last` 要等第一次用新版部署才會產生，在那之前一般 `--rollback` 會停下，要退回 12-03 14:24 之前的版本用
   `./deploy.sh --rollback --run-id 20261203T062030Z-b50438`。
 

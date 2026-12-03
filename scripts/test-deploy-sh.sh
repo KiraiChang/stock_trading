@@ -630,6 +630,8 @@ setup_case() {
       -e "s#/path/to/redis-stack/.env#$CASE/redis/.env#" \
       "$REPO/docker-compose.yml" > "$CASE/scripts/compose.yml"
   printf 'AUTH_JWT_SECRET=%s\n' "$FAKE_JWT_MARKER" > "$CASE/scripts/.env"
+  # T-094：EXTRA_ENV 有值時接在 .env 後面（printf %b；dotenv 寫法的案例用）
+  [ -z "${EXTRA_ENV:-}" ] || printf '%b' "$EXTRA_ENV" >> "$CASE/scripts/.env"
   chmod 600 "$CASE/scripts/.env"
   printf '# redis\nREDIS_PASSWORD=fake-redis-pw\n' > "$CASE/redis/.env"
   printf 'MemTotal:        8000000 kB\nMemAvailable:    4000000 kB\n' > "$CASE/meminfo"
@@ -1990,6 +1992,12 @@ if [ "$RC" -eq 0 ] && grep_out "⚠️ Redis 停用"; then ok "部署後驗證�
 pv_fail ".env 多行值只改了後續行" ".env 管的鍵" 'FAKE_ENV_BEFORE=AUTH_JWT_SECRET=x⏎line2a\nPATH=/usr/bin\n' 'FAKE_ENV_AFTER=AUTH_JWT_SECRET=x⏎line2b\nPATH=/usr/bin\n'
 setup_case pvenvml; run_deploy 'FAKE_ENV_BEFORE=AUTH_JWT_SECRET=x⏎line2\nPATH=/usr/bin\n' 'FAKE_ENV_AFTER=AUTH_JWT_SECRET=x⏎line2\nPATH=/usr/bin\n'
 if [ "$RC" -eq 0 ]; then ok "部署後驗證：多行值前後相同 → 通過"; else ng "多行值相同：rc $RC：$(grep '✗' "$CASE/out" | head -1)"; fi
+# .env 的鍵依 compose 的 dotenv 規則辨識（T-094 複審 P3）：引號裡跨行的值，續行的 PATH=… ⛔ 不是鍵；KEY: value（YAML 寫法）是鍵
+EXTRA_ENV='ML="line1\nPATH=/a"\nSQ=\047x\nHOME=/q\047\n' setup_case pvenvmlkey
+run_deploy 'FAKE_ENV_BEFORE=AUTH_JWT_SECRET=x\nML=line1⏎PATH=/a\nSQ=x⏎HOME=/q\nPATH=/usr/bin\nHOME=/root\n' 'FAKE_ENV_AFTER=AUTH_JWT_SECRET=x\nML=line1⏎PATH=/a\nSQ=x⏎HOME=/q\nPATH=/other\nHOME=/home/app\n'
+if [ "$RC" -eq 0 ]; then ok "部署後驗證：引號裡跨行的值，續行像 PATH=…、HOME=… 的⛔ 不當成鍵 → 只有 image 的 PATH、HOME 變了照樣通過"; else ng "跨行值的續行被當成鍵：rc $RC：$(grep '✗' "$CASE/out" | head -1)"; fi
+EXTRA_ENV='COLON_KEY: v1\nexport EXP_KEY = e1\n' pv_fail "KEY: value 寫法的鍵被改到" ".env 管的鍵" 'FAKE_ENV_BEFORE=AUTH_JWT_SECRET=x\nCOLON_KEY=v1\nEXP_KEY=e1\n' 'FAKE_ENV_AFTER=AUTH_JWT_SECRET=x\nCOLON_KEY=v2\nEXP_KEY=e1\n'
+EXTRA_ENV='COLON_KEY: v1\nexport EXP_KEY = e1\n' pv_fail "export 前綴、= 前後有空白的鍵被改到" ".env 管的鍵" 'FAKE_ENV_BEFORE=AUTH_JWT_SECRET=x\nCOLON_KEY=v1\nEXP_KEY=e1\n' 'FAKE_ENV_AFTER=AUTH_JWT_SECRET=x\nCOLON_KEY=v1\nEXP_KEY=e2\n'
 setup_case pvenvok; run_deploy 'FAKE_ENV_AFTER=AUTH_JWT_SECRET=x\nPATH=/other\nNEW_IMAGE_ENV=1\n'
 if [ "$RC" -eq 0 ]; then ok "部署後驗證：只有 image 的 ENV 變了（.env 沒有的鍵）→ 通過"; else ng "image ENV 變了：rc $RC"; fi
 setup_case pvjobs; run_deploy 'FAKE_JOBS3_OUT=1|0|0|0|0\n'

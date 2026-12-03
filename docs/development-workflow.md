@@ -1142,7 +1142,7 @@ repo 的 `deploy.sh` 是範本（I-132 的 A3，2026-11-16）：複製到 script
   備份的建檔與 `pg_dump` 輸出、`pg_restore -l`（`RESTORE_LIST_TIMEOUT_SEC` 300 秒）的輸入，開檔都在受限的子程序裡；`down` 之後與回滾路徑上的 docker 呼叫都是 `timeout -k`。
 * **部署後驗證**（不成立 rc 3，history 記 `verify=failed`；⛔ 不保留標記，下一次部署⛔ 不會被擋）：新 backend 的 log ⛔ 沒有設定錯誤與 `panic`、有 `redis connected`
   （只有 `redis disabled` 時警告）、`schema check passed (read only)` 的 `fingerprint` 等於這次部署後的版本指紋、⛔ 沒有「回收孤兒 job_runs 失敗」「回收上次未跑完的排程紀錄」；
-  `.env` 裡出現的鍵在容器的值跟部署前相同（雜湊比對完整的 `Config.Env` 項目，多行值的後續行也算在內；image 本身的 `ENV` 不算）；backend 回的前端入口等於 build 目錄 `backend/internal/ui/dist/index.html` 的；
+  `.env` 裡出現的鍵在容器的值跟部署前相同（雜湊比對完整的 `Config.Env` 項目，多行值的後續行也算在內；`.env` 的鍵依 compose 的 dotenv 規則辨識，含 `KEY: value` 與引號裡跨行的值；image 本身的 `ENV` 不算）；backend 回的前端入口等於 build 目錄 `backend/internal/ui/dist/index.html` 的；
   這次 `down` 之後被啟動回收成 `aborted` 的 `job_runs` 是 0；回滾清單是這一次、目標等於部署前在跑的 image。工作表不是全零只警告（服務已經在跑，排程可能剛好觸發）。
   最後印一段固定格式的摘要（git、三個 image、migration、`.env` 鍵的雜湊、前端入口、回滾清單、時段、驗證結果），可以直接貼回計畫書。
 * 測試：`scripts/test-deploy-sh.sh` 的「一之二」（時段邊界到秒、`after_close`、`--outside-window`、工作表、歸屬、接手、讀回逾時、忽略 TERM、備份開檔卡住、部署後驗證、排程器）

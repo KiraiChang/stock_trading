@@ -1115,9 +1115,33 @@ check_start_failed_log() {
 # env_hash 容器ID：容器 Config.Env 裡「.env 出現的鍵」的完整項目排序後的 SHA-256（⛔ 不印出值）。
 # T-094 複審：每個項目用 %q 印成一行（值內的換行變成 \n），多行值的後續行⛔ 不會被略過
 ENV_TEMPLATE='{{range .Config.Env}}{{printf "%q\n" .}}{{end}}'
+# env_keys 檔案：依 compose 的 dotenv 規則列出 .env 定義的鍵（T-094 複審 P3：⛔ 不逐行用 regex 猜）。
+#   略過空行與 # 開頭的註解；可以有 export 前綴；鍵後面接 = 或 :（YAML 寫法，compose 也接受），鍵與符號之間可以有空白；
+#   值以單引號或雙引號開頭時，一直讀到對應的結尾引號（可以跨行；雙引號裡 \ 跳脫下一個字元，單引號照字面），中間的行⛔ 不是新的鍵
+env_keys() {
+  awk '
+    function closes(t, q,   i, c) {
+      for (i = 1; i <= length(t); i++) {
+        c = substr(t, i, 1)
+        if (q == "\"" && c == "\\") { i++; continue }
+        if (c == q) return 1
+      }
+      return 0
+    }
+    inq { if (closes($0, q)) inq = 0; next }
+    /^[ \t]*(#|$)/ { next }
+    {
+      l = $0; sub(/^[ \t]+/, "", l); sub(/^export[ \t]+/, "", l)
+      if (!match(l, /^[A-Za-z_][A-Za-z0-9_.-]*[ \t]*[=:]/)) next
+      k = substr(l, 1, RLENGTH - 1); sub(/[ \t]+$/, "", k); print k
+      v = substr(l, RLENGTH + 1); sub(/^[ \t]+/, "", v)
+      c = substr(v, 1, 1)
+      if (c == "\"" || c == "\047") { q = c; if (!closes(substr(v, 2), q)) inq = 1 }
+    }' "$1"
+}
 env_hash() {
   local keys out
-  keys="$(sed -n 's/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}\([A-Za-z_][A-Za-z0-9_]*\)[[:space:]]*=.*/\2/p' "$APP_ENV_FILE" | sort -u)" || return 1
+  keys="$(env_keys "$APP_ENV_FILE" | LC_ALL=C sort -u)" || return 1
   out="$(timeout -k 5 "$DOCKER_CALL_TIMEOUT_SEC" docker inspect -f "$ENV_TEMPLATE" "$1" 2>/dev/null)" || return 1
   printf '%s\n' "$out" | awk 'NR == FNR { k[$0] = 1; next }
     /^"/ { i = index($0, "="); if (i > 2 && (substr($0, 2, i - 2) in k)) print }' <(printf '%s\n' "$keys") - | LC_ALL=C sort | sha256sum | cut -c1-64

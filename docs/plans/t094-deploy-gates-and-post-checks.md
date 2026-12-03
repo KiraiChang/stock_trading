@@ -425,7 +425,10 @@ v1.4：`cron register failed` 在 v1.3 已移進 final_check，用它觸發會�
   改成接手訊息在失敗那一刻才產生（`final_check` 收到 `$TAKEOVER` 時由 `hint_text` 現讀標記）、檔案大小併入備份收尾的同一次操作；預算公式與數字（664／4,674 秒）⛔ 不變。
   補「成功路徑上 `down` 之後到最終檢查通過的狀態檔操作次數＝預算算的次數」的案例（沒有 migration 1 次、有 migration 6 次，且⛔ 沒有讀標記）。
 * P3 `.env` 多行值的後續行沒有算進雜湊：`Config.Env` 改用 `{{printf "%q\n" .}}` 一個項目一行（值內的換行印成 `\n`），依鍵篩選完整項目再雜湊；補「只改後續行 → rc 3」與「多行值相同 → 通過」。
-* 修正後的驗證（dev）：`scripts/test-deploy-sh.sh` 通過 400、失敗 0（新增 10 項）；實機演練通過 30、失敗 0；`shellcheck` 0 則；`deploy.sh` 範本的 sha 改變，live 換檔時照新的範本重算。
+* 第二輪複審（P1、P2 解除，剩 1 個 P3）：`.env` 的鍵仍逐行用 regex 擷取——引號裡跨行的值，續行的 `PATH=…` 被當成鍵（只有 image 的 `PATH` 變了也 rc 3），
+  `KEY: value`（YAML 寫法，compose 接受）的鍵被略過（值變了仍 rc 0）。改成依 compose 的 dotenv 規則辨識鍵（`env_keys`：略過空行與註解、可有 `export`、鍵後接 `=` 或 `:`、
+  引號開頭的值讀到對應的結尾引號為止，雙引號裡 `\` 跳脫、單引號照字面），在 dev 用 `docker compose config` 對照同一份檔的鍵集合相同；補兩個案例與 `export`／空白的案例。
+* 修正後的驗證（dev）：`scripts/test-deploy-sh.sh` 通過 403、失敗 0（兩輪複審共新增 13 項）；實機演練通過 30、失敗 0；`shellcheck` 0 則；`deploy.sh` 範本的 sha 改變，live 換檔時照新的範本重算。
 
 **還沒做**：review；之後照「live 的 `deploy.sh` 現況」的程序重做 live 的檔（6 行替換、`--preflight` 試跑再換檔），下一次一般部署直接用 `./deploy.sh`，跟手寫的部署後確認對照一次。
 

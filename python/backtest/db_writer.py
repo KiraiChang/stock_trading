@@ -209,7 +209,7 @@ def wait_for_schema(
     clock: Callable[[], float] = time.monotonic,
     probe: Callable[[], bool] = _schema_ready,
 ) -> None:
-    """等需要的欄位出現（`SCHEMA_REQUIRED`；migration 由 backend 啟動時套用）。
+    """等需要的欄位出現（`SCHEMA_REQUIRED`；migration 在 live 由 deploy.sh 在停機中套用、dev 由 backend 啟動時套用）。
 
     compose 裡 python ⛔ 不等 backend，新的 python 可能比 077／078 先啟動。每 `interval` 秒查一次，整體最多 `timeout` 秒：
     每次探測的等待時間是剩餘時間（探測卡住也不會超過）、探測回來之後再核對一次期限（回來時已經過期就算逾時，

@@ -9,6 +9,9 @@ Migration 由 goose 套用（embed 在 backend 的 binary 裡），不需手動�
 * **測試**：Go 測試直接呼叫 `database.RunMigrations`，⛔ 不經過啟動路徑。
 * **「先加後刪」與回滾窗口**：有 migration 的部署之後，到確認不再回滾之前，舊版 backend 與 python 必須能讀寫新 schema（新增可為 NULL 的欄位、新表、新索引屬於「先加」）。
   拆欄位、改型別、切斷舊寫法屬於「後刪」，要等回滾窗口結束之後的另一次部署。每支新 migration 的計畫書要寫明它屬於哪一種。
+* **python ⛔ 不看版本號，直接等必要的欄位**（T-087 裁決維持）：python 兩個服務啟動時用 `backtest/db_writer.py` 的 `_schema_ready` 探測需要的欄位
+  （目前是 077 的 `backtest_jobs.execution_owner`、078 的 `backtest_results.data_coverage`），等不到就以非 0 結束交給 compose 重啟；⛔ 不在 python 端建立欄位。
+  schema 就緒因此⛔ 不依賴 backend 與 python 的啟動先後；代價是每加一支 python 要用的 migration，等待條件就要跟著改。
 * goose 的交易邊界是單一檔案：一次部署有多支時，前幾支可能已經提交、後面那支失敗才回滾它自己；部署腳本⛔ 不自動 `goose down`（失敗時的處理見部署手冊的復原分支）。
 
 ---

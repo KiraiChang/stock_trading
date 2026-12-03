@@ -15,7 +15,8 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// T-087 的唯讀檢查與逐支套用（規格見 docs/plans/t087-migration-in-deploy.md 的 D1、D3 與第六節）。
+// T-087 的唯讀檢查與逐支套用（現況見 docs/architecture.md「migration 的套用與啟動時的唯讀檢查（T-087）」；
+// 案例出自計畫書的 D1、D3 與第六節，原文 git show 2962099:docs/plans/t087-migration-in-deploy.md）。
 // SQLite 每次 backend/scripts/test.sh 都跑；PostgreSQL 的唯讀交易、lock_timeout、整體期限在 schema_status_postgres_test.go。
 
 //go:embed testdata/t087/ok/*.sql testdata/t087/fail/*.sql

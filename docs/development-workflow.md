@@ -1012,7 +1012,7 @@ repo 的 `deploy.sh` 是範本（I-132 的 A3，2026-11-16）：複製到 script
 ⚠️ **live 的 scripts 目錄⛔ 沒有裝 `dc.sh`**（2026-11-30 實查）：給 live 的手動 compose 指令要寫成
 `DC=(docker compose -f compose.yml --project-directory "$PD")`、`"${DC[@]}" …`（跟 `deploy.sh` 相同，project 名稱才會是 `stock_trading`）。
 
-**live 的 `deploy.sh` 現況**（2026-12-03 16:55 換上 T-094 版；換檔紀錄在 `docs/plans/t094-deploy-gates-and-post-checks.md` 第八節，前一版 2026-12-02 的在 `docs/plans/t087-migration-in-deploy.md` 第七節）：
+**live 的 `deploy.sh` 現況**（2026-12-03 16:55 換上 T-094 版；換檔紀錄在 `docs/plans/t094-deploy-gates-and-post-checks.md` 第八節，前一版 2026-12-02 的在 `git show 2962099:docs/plans/t087-migration-in-deploy.md` 第七節）：
 * SHA-256 `f0462b149898…`：`init` `df7d872` 的範本（`3a569100…`）只改「要填的值」的 6 行（跟前一版相同）——
   `PROJECT_DIR="/opt/stacks/deploy/stock_trading/build/stock_trading/"`、`DEPLOY_BRANCH="init"`、`REDIS_ENV_FILE="/opt/stacks/scripts/redis/.env"`、
   `DB_CONTAINER="postgres-postgres-1"`、`DB_USER="trading_user"`、`BACKUP_DIR="/opt/stacks/deploy/db-backups"`；`DB_NAME`（`trading`）、`TRIAL_PG_IMAGE`（`postgres:16-alpine`）用範本的預設值。
@@ -1073,6 +1073,9 @@ repo 的 `deploy.sh` 是範本（I-132 的 A3，2026-11-16）：複製到 script
    * 6a **備份**：先用 `DB_CONTAINER` 再查一次實例識別（down 之後實例變了就⛔ 不備份、⛔ 不套用）；`pg_dump -Fc` 到 `BACKUP_DIR`（檔名 `trading_<run_id>_<基準指紋前 12 碼>.dump`，
      本次專屬；**原子地拒絕覆寫**：`.partial` 用 noclobber 建立、正式檔名用 `ln -T`（目的檔已經存在時一定失敗；目的路徑是目錄或指向目錄的符號連結時也直接失敗、⛔ 不把連結建到目錄裡）而⛔ 不用 `mv`（rename 會覆寫 pg_dump 期間才出現的同名檔），
      連結之後確認是同一個檔才刪 `.partial`；權限 600），`pg_restore -l` 確認讀得出來（能不能還原由演練驗證）；失敗就⛔ 不套用。
+     **保留期限**（T-087）：每一份備份留到「下一次有 migration 的部署成功、**而且**那一次的回滾窗口也結束」（見 `database-schema.md` 開頭的「「先加後刪」與回滾窗口」）；
+     ⛔ 不自動刪，由專人在條件成立後刪（`deploy.sh` ⛔ 不清理備份目錄）。備份的空間要在有 migration 的部署前確認（`df` 看 `BACKUP_DIR` 所在的檔案系統，
+     至少留下一份備份的大小；2026-11-26 的 dev 演練 479 MB 的 DB，`-Fc` 約 88 MB）。
    * **正式套用**：具名的一次性容器 `compose run --rm --no-deps -T --name stock_trading-migrator-<run_id> backend ./trading-backend -migrate=up -run-id=<run_id> -expect-fingerprint=基準 -expect-instance=實例識別 …`
      （上限：`lock_timeout` 5 秒、單一語句 10 分鐘、整體 15 分鐘），外層 `timeout -k 10 960`。`run_id` 是部署開始時的 UTC 時間戳加 6 位亂數，取得部署鎖時會印出來。
    * **停止確認**（成功、失敗、逾時都做；外層 timeout 只砍得掉 docker CLI，⛔ 不代表容器與 DB 上的工作已經結束）：容器還在跑就 `docker stop -t 30`、再不停就 `docker kill`，
@@ -1089,9 +1092,54 @@ repo 的 `deploy.sh` 是範本（I-132 的 A3，2026-11-16）：複製到 script
    | `down` 之後、套用之前：備份失敗 | ⛔ 沒有碰 schema：`./deploy.sh --rollback`（T-092） |
    | `down` 之後實例變了、`-expect-fingerprint`／`-expect-instance` 不符（結束碼 5） | ⛔ 沒有套用，但 DB 跟基準不同（標記停在 `deploy migrating`）：照下一列的順序先核對實際的 DB 與 schema，最後 `./deploy.sh --rollback --schema-checked <run_id>` |
    | 套用到一半（結束碼 3、4、外層 timeout；標記停在 `deploy migrating`） | 照順序（T-092 第七節）：**先** `./deploy.sh --confirm-migrator-stopped <run_id>` 確認 migrator 已停止，再用 `-migrate=status` 查最後成功的版本並對照實際 schema；已提交的都是「先加」、舊 image 確認相容才換回舊 image，否則從備份還原到乾淨的 DB：管理帳號 `postgres` 建庫（`CREATE DATABASE … OWNER trading_user`；live 的 `trading_user` ⛔ 沒有 CREATEDB）→ `trading_user` 連線 `pg_restore --no-owner --no-acl --exit-on-error` → `trading_user` 把 database 與 public schema 的 ACL 對齊原庫（`REVOKE ALL ON DATABASE … FROM PUBLIC`、`ALTER SCHEMA public OWNER TO trading_user`、`REVOKE ALL ON SCHEMA public FROM PUBLIC`）→ 核對指紋、筆數、擁有者、ACL 逐字相同，用應用帳號實測權限 → 管理帳號改名切換；確認舊 image 相容（或已還原）之後，最後才 `./deploy.sh --rollback --schema-checked <run_id>` 啟動舊 image |
-   | 全部套用成功、新服務的最終檢查失敗 | 優先換回已驗證相容的舊 image、保留新 schema（回滾窗口內舊版必須能讀寫新 schema）：`./deploy.sh --rollback`（`--force-recreate`，見下方「回滾」） |
+   | 全部套用成功、新服務的最終檢查失敗 | 優先換回已驗證相容的舊 image、保留新 schema（回滾窗口內舊版必須能讀寫新 schema）：`./deploy.sh --rollback`（`--force-recreate`，見下方「回滾」）。**一定要還原 DB 時**，先核對備份之後原庫的變更（見「從備份還原到乾淨的 DB」第 7 步：表與欄位的集合、共有欄位的新增、修改、刪除；⛔ 不只看時間欄位），再決定保留新 schema 不還原，或還原之後把那些寫入補回——直接切換到備份庫，備份之後的寫入會從線上消失 |
 
-   ⚠️ 有 migration 的部署窗口＝備份＋套用上限（15 分鐘）＋停止確認＋可能的還原，⛔ 不能只算套用的時間。完整的還原程序與演練結果見 `docs/plans/t087-migration-in-deploy.md` 第五、六節。
+   ⚠️ 有 migration 的部署窗口＝備份＋套用上限（15 分鐘）＋停止確認＋可能的還原，⛔ 不能只算套用的時間。還原的細節見下方「從備份還原到乾淨的 DB」。
+
+   **從備份還原到乾淨的 DB**（T-087；⛔ 不在套用過的庫上反向修補，避免部分套用新增的物件殘留）。先還原到另一個 database、核對完再切換；
+   **切換（第 8 步）之前任何一項不成立就停下**：服務維持停止，⛔ 不改名，回報差異由使用者裁決（可選的還有「保留新 schema、只換回舊 image」，前提是舊 image 確認相容）。
+   1. 停止確認通過（`./deploy.sh --confirm-migrator-stopped <run_id>`），所有應用服務都是停的。
+   2. **原庫可讀時，記下基準**（標準備份流程⛔ 不保存；停止確認之後從原庫 `trading` 唯讀取，存在 `BACKUP_DIR`、跟備份同名、權限 600，只有名稱、數字與 ACL 字串）：
+      * `.counts`：逐表筆數——`SELECT table_name, (xpath('/row/c/text()', query_to_xml(format('SELECT count(*) AS c FROM %I.%I', table_schema, table_name), false, true, '')))[1]::text::bigint
+        FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE' ORDER BY 1`；
+      * `.acl`：`pg_database.datacl`（`trading`）、`pg_namespace.nspacl` 與 public schema 的 owner。
+      原庫讀不到就跳過，第 6 步改走 B。
+   3. **建庫用管理帳號 `postgres`**（live 的 `trading_user` ⛔ 沒有 CREATEDB；⛔ 不替它加權限）：`CREATE DATABASE trading_restore_<時間戳> OWNER trading_user`。
+      `postgres` 在 live 的 DB 容器內以本機連線使用（跟 `trading_user` 一樣經 `docker exec`），由專人執行，只用在建庫與兩次改名。
+   4. **還原用 `trading_user` 連線**：`pg_restore --no-owner --no-acl --exit-on-error`（物件自然歸它所有，跟 live 的擁有關係一致，⛔ 不需要 `--role`）。
+   5. **用 `trading_user` 把 ACL 對齊**：`REVOKE ALL ON DATABASE trading_restore_<時間戳> FROM PUBLIC`、`ALTER SCHEMA public OWNER TO trading_user`、
+      `REVOKE ALL ON SCHEMA public FROM PUBLIC`。新建的 database 預設 PUBLIC 有 CONNECT、TEMP，public schema 預設歸 `pg_database_owner`、PUBLIC 有 USAGE，
+      `--no-owner --no-acl` 的還原⛔ 不會改這些。live 現在⛔ 沒有 owner 以外的授權與預設授權（2026-11-26 盤點）；之後若新增，要先列進清單、還原後照清單補上。
+   6. **核對還原庫**（兩條分支都要：`-migrate=status` 的 fingerprint 等於部署時的基準（`.deploy-rollback` 記的）；schema 物件（表、sequence、view）全部歸 `trading_user`，
+      例外數 0；**用 `trading_user` 實測權限**：每張應用表 `SELECT … LIMIT 1`，在一個交易裡對代表性的表（`job_runs`、`backtest_jobs`、`position_analyses` 等）
+      `INSERT`、`UPDATE`、`DELETE` 一筆後 `ROLLBACK`，每個 sequence `nextval` 一次（只會跳號））：
+      * **A（原庫可讀）**：逐表筆數跟 `.counts` 比，差異只能來自本次已提交的 migration（`goose_db_version` 差已提交的支數、資料型 migration 動到的表）與第 7 步查到的變更；
+        `datacl`、`nspacl`、owner 跟 `.acl` 逐字相同。
+      * **B（原庫讀不到）**：表集合等於 `pg_restore -l` 的 TABLE DATA 清單；ACL 改跟**手冊記載的 live 值**比（2026-11-26 盤點）：`trading` 的 `datacl` 是
+        `{trading_user=CTc/trading_user}`，public schema 的 owner 是 `trading_user`、`nspacl` 是 `{trading_user=UC/trading_user}`，owner 以外⛔ 沒有授權與預設授權。
+        這份記載比 live 最近一次的權限變更舊、或有任何一項不符，就算證據不足，停在這一步。報告寫明「⛔ 沒有逐表筆數的基準」。
+   7. **核對備份之後原庫的變更**（只有 A 做得到；新版曾經啟動過時一定要做）：⛔ 不靠時間欄位判斷——backend 啟動時會把殘留的 `running` 改成 `aborted`，
+      `started_at` 仍是舊值，只看 `started_at`／`created_at` 會漏掉更新與刪除。原庫比還原庫多了本次 migration 的變更，所以要比三層，都只輸出名稱與筆數（⛔ 不印內容、⛔ 不寫成檔案）：
+      * **表的集合**：只在原庫的表（本次 migration 新增的）要逐一證明它的列全部是 migration 本身寫入的——空表，或筆數與內容跟 migration 檔裡的 seed 逐列對得上；
+        只在還原庫的表應該沒有（回滾窗口內「先加後刪」⛔ 不刪表），有就算無法證明。
+      * **欄位的集合**：兩邊都有的表裡，只在原庫的欄位（本次 migration 新增的）逐一算「值跟 migration 給的不同」的列數——沒有回填時是 `IS DISTINCT FROM` 該欄位的
+        預設值（`information_schema.columns.column_default` 的運算式，沒有預設就是 NULL；`now()` 這類每次結果不同的預設⛔ 比不了，算無法證明）；migration 有回填（`UPDATE`）時，照 migration 的回填規則重算再比。
+        不是 0、或回填規則重算不了，就算無法證明。只在還原庫的欄位應該沒有，有就算無法證明。
+      * **共有欄位的內容**：逐表取（主鍵, 共有欄位組成的列的 `md5`），用 `copy … to stdout | copy … from stdin` 傳到還原庫的暫存 schema、在 postgres 裡比，
+        得到新增、修改、刪除的筆數（跟 2026-11-13 新舊 live 對帳的做法相同，見「在 dev 查 live 的真實資料：作業專用 volume」第 4 點與「2026-11-12 搬遷的比對紀錄（I-131，2026-11-13）」）。
+      **往下的條件**：三層的每一項差異都能逐項對到本次已提交的 migration 檔（例如 `goose_db_version` 多出已提交的支數、migration 的 seed 與回填）。
+      其他任何差異 → 停下，先決定：保留新 schema、⛔ 不還原（只換回舊 image），或還原之後把這些變更補回（補回的程序在切換之前寫好）。
+      有一項無法證明（B 分支、表沒有主鍵、比對失敗、回填重算不了）→ 同樣停在切換之前，由使用者裁決，報告寫明可能遺失的範圍是「備份之後到故障之間」。
+      **時間的來源**（只用於報告，⛔ 不當成判斷依據）：備份檔的 mtime（`stat -c %y`，pg_dump 結束的時刻；新版的 `up` 一定在它之後）與檔名裡的 `run_id`、部署的輸出。
+      ⚠️ 已知限制：`deploy.sh` ⛔ 不把 `down` 的時刻寫進任何檔（只在執行中的程序裡），`.deploy-history` 只記 start／manifest／done／stopped。
+   8. **切換**：確認兩個 database 都⛔ 沒有連線後，用管理帳號把 `trading` 改名成 `trading_failed_<時間戳>`、`trading_restore_<時間戳>` 改名成 `trading`
+      （改名要 owner 加上 CREATEDB；改名⛔ 不影響 owner 與 ACL）。
+   9. 確認舊 image 相容後 `./deploy.sh --rollback --schema-checked <run_id>`，再做部署後確認；`trading_failed_<時間戳>` 留到原因查清楚、確認不需要之後才刪。
+
+   **dev 演練（2026-11-26，全部通過）**：在作業隔離的 live 複本（11-13 快照）上跑完五項——前一支成功、下一支失敗（結束碼 3、停止確認通過、⛔ 沒有 `up`）；
+   外層逾時（停止確認只限目標 DB 與本次的 `application_name`）；schema 成功、服務換版失敗（回滾要重建三個容器、逐一核對 image ID）；備份可還原（fingerprint 與逐表筆數）；
+   T-087 之前的 image 碰到較新的 schema。另在可丟棄的帳號與 database 上照 live 的權限配置重現上面的還原程序（17 項，含應用帳號建庫、改名被拒的反證）。
+   耗時參考（DB 479 MB）：備份約 40 秒、還原約 1 分鐘、改名不到 1 秒、正式套用每支約 10 ms。演練紀錄原文見 `git show 2962099:docs/plans/t087-migration-in-deploy.md` 第六、七節。
 7. **最終檢查**（T-092 起；部署與回滾共用）：先等 backend readiness，T-094 起接著等**排程器已啟動**（新容器的 log 出現 `scheduler started`、`cron register failed` 是 0，
    上限 `SCHED_READY_TIMEOUT_SEC` 30 秒），再等 python-server 的 `/health`（從 backend 容器打 `http://python-server:8001/health`，
    總上限 `PY_READY_TIMEOUT_SEC` 60 秒，從 backend ready 之後開始算；dev 實測 python-server 從容器啟動到可以接請求約 14 秒，2026-11-30），
@@ -1276,7 +1324,18 @@ scripts 目錄試跑（腳本只認自己所在的目錄）。
 換上之前另要唯讀核對 `DB_CONTAINER`／`DB_NAME` 就是三個服務正在用的 DB：三個服務 `DATABASE_DSN` 的 host 與 database 要對得上（只取這兩項比對，⛔ 不印 DSN 與密碼），
 再從 python-server 用它自己的 DSN 唯讀查實例識別（SQL 同 `deploy.sh` 的 `INSTANCE_SQL`），跟用 `DB_CONTAINER`／`DB_USER`／`DB_NAME` 查到的逐字比對；不一致就⛔ 不換檔。
 2026-12-02 換檔時用的腳本是 repo 外的 `~/t092_swap/t087swap_dbcheck.sh`（T-084 計畫書第八節，原文 `git show 79f6ef0:docs/plans/t084-deploy-backtest-check.md`）。
-換檔的完整程序與指令見 `docs/plans/t087-migration-in-deploy.md` 第七節「live `deploy.sh` 換檔程序」。
+2026-12-03 換 T-094 版時，值都沒有變，DB 核對改成在產生新檔時比對「8 個要填的值跟正在用的 `deploy.sh` 完全相同」（T-094 計畫書第八節）。
+
+**換檔程序**（live 由專人執行；在 scripts 目錄、用部署帳號 `app`；指令每行 ≤ 80 字元、多行腳本用 base64 加 SHA-256 核對交付）：
+1. 核對 live 現在的 `deploy.sh` 的 SHA-256，確認暫存檔名都不存在、scripts 目錄的狀態檔（`.deploy*`）沒有多出未完成標記。
+2. 在 build 目錄 `git fetch origin init`（⛔ 不動工作區），`git show FETCH_HEAD:deploy.sh` 存成 `deploy.sh.tmpl`；核對範本的 SHA-256 等於 dev 算的值，
+   build 目錄追蹤中的檔案⛔ 沒有修改。
+3. 產生新檔（暫存檔名）：範本的 SHA-256 不符、暫存檔已存在就停下；6 行替換每一行都要剛好換到一次、跟範本相比剛好改 6 行，新檔的 SHA-256 等於 dev 算的值，
+   權限沿用舊檔；任何一項不符就停下、⛔ 不留半成品。
+4. 用暫存檔跑 `--preflight`，rc 不是 0 就⛔ 不換檔。
+5. 備份舊檔（`deploy.sh.bak-<日期時間>`，已經存在就整串停下）、換上新檔，再跑一次 `./deploy.sh --preflight`，刪掉範本與產生腳本。
+   換回舊檔：把備份複製回 `deploy.sh`，核對 SHA-256。
+各次的紀錄：2026-12-02（T-084＋T-087＋T-092）見 `git show 2962099:docs/plans/t087-migration-in-deploy.md` 第七節；2026-12-03（T-094）見 `docs/plans/t094-deploy-gates-and-post-checks.md` 第八節。
 
 ### python 的套件版本與升級（T-083）
 
@@ -1310,6 +1369,10 @@ dev、live 與 `python/scripts/test.sh` 的測試 image 都由同一份 Dockerfi
 
 **程式註解裡的 T-083**：T-083 在 2026-11-19 收斂。`python/Dockerfile`、`python/requirements.txt`、`scripts/smoke-dev-worker.sh` 與它的測試裡的「（T-083）」是**由來標記**，
 規格以本節為準。T-083 做的是：python 套件全部照 live 的 `pip freeze` 精確釘版、基底 image 固定到 digest、build 時跑 `pip check`，以及新增 worker 的 dev 驗收腳本。
+
+**程式註解與測試裡的 T-087**：T-087 在 2026-12-03 收斂。`deploy.sh`、backend 的 migration 程式與測試、`scripts/test-deploy-sh.sh` 裡的「（T-087）」「T-087 review」是**由來標記**，
+規格以本節「部署腳本：失敗即停」與 `architecture.md`「migration 的套用與啟動時的唯讀檢查（T-087）」為準。`deploy.sh` 註解的「T-087 第五節」指的是上方的
+「部署失敗時」復原分支表與「從備份還原到乾淨的 DB」；測試裡的 `t087test` 只是假的 `run_id`。計畫書原文見 `git show 2962099:docs/plans/t087-migration-in-deploy.md`。
 
 ### 新增排程還要同步**前端的 job 清單**，由 `scripts/check-job-names.sh` 擋
 

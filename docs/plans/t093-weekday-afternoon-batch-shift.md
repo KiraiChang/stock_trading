@@ -244,7 +244,7 @@ A 只重建 backend、⛔ 不 build，從最後一次檢查到停機只有幾秒
   緊接的 `candle_gap_detection` 24 秒、`partial`（`2867` 的 11 月與 12 月，`issue.md` I-113，16:25 那輪也一樣）；22:00 `chip_daily_sync` `success`（11 檔，22:04 結束）；
   23:00 `sr_analysis_chip` `success`。整天的 log ⛔ 沒有 `cron register failed`。
 * 待做：第一個完整交易日（12-03）的實際觸發驗收。
-* **B（2026-12-03 14:24，跟 T-089 一起的一般部署 `1e90000`→`03b364e`；紀錄在 `docs/plans/t087-migration-in-deploy.md` 第七節）**：`Config.Env` 雜湊部署前後都是 `1a4e704b7e99`，
+* **B（2026-12-03 14:24，跟 T-089 一起的一般部署 `1e90000`→`03b364e`；紀錄在 `git show 2962099:docs/plans/t087-migration-in-deploy.md` 第七節）**：`Config.Env` 雜湊部署前後都是 `1a4e704b7e99`，
   容器的 `SR_ANALYSIS_CRON` 仍是 `0 19 * * 1-5`、`EVALUATION_UNIVERSE_CRON` 仍是 `30 19 * * 1-5`（live 的 `.env` 蓋過 repo 的預設）；`cron register failed` 0；前端入口換成這一版。
 
 **還沒做**：第一個切換後交易日（12-03）的實際觸發驗收（20:05 之後）；完成後 T-076 移除 ⑤、收斂本案。

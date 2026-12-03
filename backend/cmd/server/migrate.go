@@ -1,6 +1,6 @@
 package main
 
-// -migrate 模式（T-087；規格見 docs/plans/t087-migration-in-deploy.md 的 D1）：同一支 binary，只載入 database 設定、連 DB、做完就結束。
+// -migrate 模式（T-087；現況見 docs/architecture.md「migration 的套用與啟動時的唯讀檢查（T-087）」）：同一支 binary，只載入 database 設定、連 DB、做完就結束。
 // ⛔ 不跑完整的設定契約（deploy.sh 第 5 步已經用新 image 跑過 -check-config）、⛔ 不連 Redis、⛔ 不啟動排程與 HTTP。
 // 輸出只有版本號、計數、耗時與 SQLSTATE，⛔ 不帶 DSN 或錯誤原文。
 //

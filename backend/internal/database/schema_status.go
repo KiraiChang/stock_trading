@@ -1,6 +1,6 @@
 package database
 
-// migration 的狀態與逐支套用（T-087；規格見 docs/plans/t087-migration-in-deploy.md 的 D1、D3）。
+// migration 的狀態與逐支套用（T-087；現況見 docs/architecture.md「migration 的套用與啟動時的唯讀檢查（T-087）」）。
 //
 //   - ReadStatus：**唯讀**讀 goose_db_version（⛔ 不用 goose.GetDBVersion——版本表不存在時它會建表），
 //     跟 embed 的 migration 清單比對出 pending（含中間缺號）、extra 與已套用集合的指紋。

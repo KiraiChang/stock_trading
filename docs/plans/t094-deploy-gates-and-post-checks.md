@@ -447,7 +447,7 @@ v1.4：`cron register failed` 在 v1.3 已移進 final_check，用它觸發會�
 
 **live 換檔（2026-12-03 16:52～16:55，live 由專人操作；`8baf84f0…`→`f0462b14…`）**
 
-* 程序跟 12-02 相同（T-087 計畫書第七節），材料在 dev 的 `~/t094_swap/`：範本取自 build 目錄 `git fetch origin init` 的 `FETCH_HEAD`（`df7d872`），6 行替換由 `t094swap_prep.sh`（`37b8360a…`）做；
+* 程序跟 12-02 相同（`development-workflow.md`「換檔程序」），材料在 dev 的 `~/t094_swap/`：範本取自 build 目錄 `git fetch origin init` 的 `FETCH_HEAD`（`df7d872`），6 行替換由 `t094swap_prep.sh`（`37b8360a…`）做；
   12-02 的 DB 核對腳本改成在 prep 裡比對「8 個要填的值跟正在用的 `deploy.sh` 完全相同」（值沒有變，12-02 已核對過 DB 與路徑）。dev 沙箱驗過正例與三個反例（範本被改、暫存檔已存在、值不同）。
 * 換檔前：`deploy.sh` `8baf84f041c7`；暫存檔都不存在；scripts 目錄只有 `.deploy-dbcheck`、`.deploy.lock`、`.deploy-rollback`；Docker Compose v5.7.0。
   範本 `3a5691001436`，build 目錄追蹤中的檔案⛔ 沒有修改（0）。

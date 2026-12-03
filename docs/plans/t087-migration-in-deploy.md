@@ -532,7 +532,23 @@ dev compose 的 postgres（16.15）裡另建專用的帳號與 database，照 li
   `schema check passed (read only)` 的 `"required":81`；前端入口不變；migration 81；工作表都是 0；scripts 目錄有 `.deploy-dbcheck`、`.deploy-rollback`、`.deploy.lock`
   （⛔ 沒有 `.deploy-incomplete`）；回滾清單 5 行正確；python `/health` ok。python 兩個 image 換了 ID，內容核對跟 `pre-t087` 相同。
 * 順帶查證：當天 `candle_gap_detection` 是 `verification_unavailable: 2 筆驗不了`（前兩天是 1 筆），log 兩行都是 `2867`（11 月與 12 月各一次，回看範圍跨月），⛔ 不是新的標的（`issue.md` I-113）。
-* **還沒做**：用 live 實際的排程觀察新版（12-03 的盤前、盤中、收盤，跟 I-140 的 E、F 一起看）；`./deploy.sh --rollback` 在 live 還沒用過（實機演練涵蓋）。
+* 12-03 的盤前、盤中、收盤都正常（I-140 的 E、F，紀錄在 `docs/plans/i140-intraday-bounce-dedup.md` 第九節）。
+
+**12-03 的一般部署（2026-12-03 14:19～14:25，live 由專人操作；`1e90000`→`03b364e`，T-089＋T-093 B）**
+
+* 時段：平日第一段 14:05～14:50（⛔ 沒有 migration；`daily_close` 15:00 前結束）。部署前在 `~/deploy_1203` 用 `.` 載入的指令自動判斷：時刻 14:05～14:40、`job_runs` 沒有 `running`、6 個工作表都是 0、
+  部署前 image 已記下，全部成立才執行 `./deploy.sh`（14:20 `GO=1`）。14:47 還沒 `down` 就中止、`rc` 不是 0 ⛔ 不重跑。
+* 部署前（14:19）：git `1e90000`、migration 81、`deploy.sh` `8baf84f041c7`；`--preflight` 通過（MemAvailable 2347MiB）；三個服務 `running 0`（backend `542dcb56ec58`、python-server `29f06d1b1c3c`、
+  python-worker `f9c2ba2143cf`）；`Config.Env` 雜湊 `1a4e704b7e99`；兩個 CRON 是 19:00、19:30（T-093 A）；前端入口 `index-0Wfo9j7j.js`；手動備援標籤 `pre-t089` 三個，ID 相同。
+* 部署（`run_id` `20261203T062030Z-b50438`）：回滾清單指回上面三個 image；`git pull` `1e90000..03b364e`；`-migrate=status` required／applied 81、`pending -`、`extra -`，migrator 與腳本連到同一個 DB；
+  ⛔ 沒有待套用的 migration；第二次回測檢查 0／0；14:24 `down`、`up`，backend 第 1 次確認就 ready、python-server ready，最終檢查通過；`deploy rc=0`。
+* 部署後（14:25）：git `03b364e`；三個服務 `running 0`（backend `80b33d576cf1`、python-server `d81e8933ccba`、python-worker `f40f99838d27`），backend 14:24:33 啟動；
+  `Config.Env` 雜湊 `1a4e704b7e99`（⛔ 沒有變）、兩個 CRON 仍是 19:00、19:30；執行檔 `7f38a23e892c`；log 的 `redis connected`＋`scheduler started` 2、設定錯誤 0、panic 0、
+  `cron register failed` 0、`migrations applied` 0、`"required":81`；前端入口 `index-CSwPR6Hd.js`（T-089 重新 build 的檔名）；migration 81；工作表都是 0；
+  回滾清單是這一次、目標等於部署前的 image；python `/health` ok。python 兩個 image 的 `libgomp1`（14.2.0-19）與 `pip freeze`（`cd18f89342f1`）跟 `pre-t089` 相同，
+  程式檔雜湊 `fff301889a12`→`469f3018fe29`（這次改了 4 個 python 檔的註解，預期內）。
+* 15:00 的 `daily_close`（11 檔）、`sr_zone_verify`（484）在新版上都 `success`（I-140 的 F）。
+* **還沒做**：`./deploy.sh --rollback` 在 live 還沒用過（實機演練涵蓋）；T-094 版換上 live 之後，部署前後的人工檢查改由腳本判斷。
 
 ## 八、完成後要歸檔的位置
 
@@ -644,3 +660,4 @@ dev compose 的 postgres（16.15）裡另建專用的帳號與 database，照 li
 | v1.9 | 2026-12-02 | `t084`＋`t087`＋`t092` 合併進 `init`（`74f68f0`）；第七節換檔的 SHA-256 重算（範本 `c95744cd…`、新檔 `8baf84f0…`、產生腳本 `7b17d86f…`），材料改放 `~/t092_swap/`，dev 重測通過 |
 | v1.10 | 2026-12-02 | 第七節記 live 換檔紀錄（`deploy.sh` `abcf1c01…`→`8baf84f0…`，備份 `deploy.sh.bak-202612021612`）；步驟 7 第一次⛔ 沒有做到、改成先確認替換成功後重做通過 |
 | v1.11 | 2026-12-02 | 第七節記換檔後的第一次部署（`65eeee7`→`1e90000`，使用者裁決在時段外部署；有排程在跑時就開始部署，事後查證⛔ 沒有打斷） |
+| v1.12 | 2026-12-03 | 第七節記 12-03 的一般部署（`1e90000`→`03b364e`，T-089＋T-093 B，平日第一段、⛔ 沒有 migration）與 12-03 的排程觀察 |

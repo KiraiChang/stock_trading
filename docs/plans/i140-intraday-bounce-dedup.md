@@ -426,7 +426,16 @@
   12-02 15:12 之後的排程（不含盤中）：`evaluation_universe_sync` 2、`sr_analysis` 2、`sr_analysis_chip` 1、`chip_daily_sync` 1、`stock_symbol_sync` 1、`delisting_reconcile` 1、`pre_market` 1（12-03 08:50，新版第一批訊號）都是 `success`。
   不是 `success` 的 3 筆都是 `2867`（`issue.md` I-113）：`candle_gap_detection` 兩輪 `partial`（`2 筆驗不了`，回看跨月、11 月與 12 月各一筆），
   `corporate_action_sync` 12-03 06:30 `partial`（`dividends_failed:1 (2867:internal_error)`，Yahoo 回 404）。
-* **還沒做**：12-03 15:05 之後看新版第一個完整交易日（`timeframe`、`created_at`、各類訊號的量級）。
+* **12-03 14:20～14:25 一般部署**（T-089＋T-093 B，`1e90000`→`03b364e`，平日第一段時段，紀錄在 `docs/plans/t087-migration-in-deploy.md` 第七節）：寫訊號的程式跟 `65eeee7` 相同，F 照舊判讀；backend 14:24:33 重建，F 的 log 計數只涵蓋之後的新容器（部署前 14:18 的舊容器是 `1`、`0`、`0`、`0`）。
+* **F（12-03 15:10，唯讀）**：通過（維持 A 的條件）。
+  * 盤中 55 輪 `success`；`daily_close` 15:00:02～15:02:03 `success`（11 檔）、`sr_zone_verify` 15:02:03～15:02:25 `success`（484）——收盤批次跑在 14:24 部署的新版上。
+    12-02 15:12 之後⛔ 沒有 `failed`，不是 `success` 的仍是 E 列的 3 筆（`2867`，I-113）。
+  * 12-02 15:12 之後新寫入的列都有 `timeframe`（只有 `1m`、`1d`，⛔ 沒有 NULL）；`created_at` 都是整秒（`frac` 0）；排程執行期間以外寫入的列 0。
+    `1m` 的 `created_at − ts` 是 0～5 分鐘（09:05～13:30，跟每 5 分鐘一輪一致）；`1d` 兩筆 VOLUME_SPIKE 是 08:52:27（`pre_market`）與 15:01:51（`daily_close`），`created_at − ts` 都是 1 天又幾小時（K 棒是 12-02 那根）。
+  * 12-03 的量（盤中／其他）：`SUPPORT_BOUNCE` 137／0、VOLUME_SPIKE 35／2、BREAKOUT 3／0、BREAKDOWN 1／0；換版前 11-26～12-02：`SUPPORT_BOUNCE` 111～134、VOLUME_SPIKE 25～36、
+    BREAKOUT 0～5、BREAKDOWN 5～9。`SUPPORT_BOUNCE` 與 VOLUME_SPIKE、BREAKOUT 同一量級；BREAKDOWN 1 筆低於前五天（A 沒有改 BREAKDOWN 的判重，視為當天行情）。
+  * 新容器的 log：`redis connected` 1、`watchlist fetch failed` 0、交易日曆兩項 0。
+* **待對照**：`daily_close` 15:01:51 那筆 `1d` 的 `ts` 是 12-02 的 K 棒（不是 12-03）。這跟 I-140 無關（日 K 的取得與掃描⛔ 沒有改），但要用換版前的 `daily_close` 訊號確認以前也是這樣。
 
 ## 十、實作備註（2026-11-24，`i140` 分支、未 commit）
 
@@ -615,3 +624,4 @@
 | v1.3 | 2026-11-24 | v1.2 複審（`Withhold` 還原、120 根暖身、覆蓋率門檻、`created_at` 共通變更已收斂）：D1 `now` 改在 B 的 DB 判重前取樣、三條路徑共用，補 DB 查詢橫跨到期秒的測試；Redis 保留操作認得自己的 token（同一 token 重試回已取得、沿用原到期時刻，只有其他 token 才算競爭失敗），A 的 `SETNX` 同一風險記為已知限制；D3 DB 對帳改成核對查詢實際取到的最近 20 筆與判重欄位（含支撐與壓力），保留鎖驗不了時標「歷史未確認」，分歧或未確認滿 15 分鐘觸發重新核對、通過後才計入覆蓋率，分群改成四群 |
 | v1.3（複審通過） | 2026-11-24 | 複審通過，可進入 7.1；D3 補判定：同一檔在 `data_at` 到 `eval_at` 之間另有寫入、或第 20 筆邊界同 `ts`（無法確定當時取到哪些列）時標「歷史未確認」、從可對帳樣本排除 |
 | v1.3（上版） | 2026-12-02 | live 上版（`f64ace8`→`65eeee7`，維持 A、migration 081），備用時段 15:18 開始；部署前後的確認都通過，紀錄在第九節「上版紀錄」；12-03 的確認還沒做 |
+| v1.3（F） | 2026-12-03 | 第九節記 F（通過，維持 A）與 14:24 的一般部署；`daily_close` 的 `1d` 訊號 `ts` 是前一日 K 棒，待對照換版前 |

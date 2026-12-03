@@ -1012,15 +1012,15 @@ repo 的 `deploy.sh` 是範本（I-132 的 A3，2026-11-16）：複製到 script
 ⚠️ **live 的 scripts 目錄⛔ 沒有裝 `dc.sh`**（2026-11-30 實查）：給 live 的手動 compose 指令要寫成
 `DC=(docker compose -f compose.yml --project-directory "$PD")`、`"${DC[@]}" …`（跟 `deploy.sh` 相同，project 名稱才會是 `stock_trading`）。
 
-**live 的 `deploy.sh` 現況**（2026-12-02 16:12 換上 T-084＋T-087＋T-092 版；換檔紀錄在 `docs/plans/t087-migration-in-deploy.md` 第七節）：
-* SHA-256 `8baf84f041c7…`：`init` `1e90000` 的範本（`c95744cd…`）只改「要填的值」的 6 行——
+**live 的 `deploy.sh` 現況**（2026-12-03 16:55 換上 T-094 版；換檔紀錄在 `docs/plans/t094-deploy-gates-and-post-checks.md` 第八節，前一版 2026-12-02 的在 `docs/plans/t087-migration-in-deploy.md` 第七節）：
+* SHA-256 `f0462b149898…`：`init` `df7d872` 的範本（`3a569100…`）只改「要填的值」的 6 行（跟前一版相同）——
   `PROJECT_DIR="/opt/stacks/deploy/stock_trading/build/stock_trading/"`、`DEPLOY_BRANCH="init"`、`REDIS_ENV_FILE="/opt/stacks/scripts/redis/.env"`、
   `DB_CONTAINER="postgres-postgres-1"`、`DB_USER="trading_user"`、`BACKUP_DIR="/opt/stacks/deploy/db-backups"`；`DB_NAME`（`trading`）、`TRIAL_PG_IMAGE`（`postgres:16-alpine`）用範本的預設值。
-* 舊檔備份在同目錄的 `deploy.sh.bak-202612021612`（`abcf1c019b25`）。⚠️ 舊檔⛔ 沒有 migration 的步驟：換回去之後只能在⛔ 沒有待套用的 migration 時拿它部署。
+* 前一版（T-084＋T-087＋T-092，`8baf84f041c7`）備份在同目錄的 `deploy.sh.bak-202612031655`；更早的 `deploy.sh.bak-202612021612`（`abcf1c019b25`）⛔ 沒有 migration 的步驟，換回去之後只能在⛔ 沒有待套用的 migration 時拿它部署。
+* ⚠️ `.deploy-last` 要等第一次用 T-094 版部署才會產生；在那之前一般 `--rollback` 會停下，要用 `./deploy.sh --rollback --run-id <清單的 run_id>`（`.deploy-rollback` 第一行）。
 * 備份目錄 `/opt/stacks/deploy/db-backups`（`app`、700）。scripts 目錄的狀態檔：`.deploy.lock`（部署鎖）、`.deploy-rollback`（回滾清單）、`.deploy-dbcheck`；
   套用過 migration 才有 `.deploy-db-after`；出現 `.deploy-incomplete` 表示上一次部署或回滾沒有完成（見下方「回滾」）。
   T-094 版起另有 `.deploy-last`（最近一次部署進行到哪一步）與 `.deploy-history`（部署紀錄，追加）；見下方「部署閘門、回滾清單的歸屬與部署後驗證」。
-  ⚠️ T-094 版還沒換上 live 時，live 的 `deploy.sh` 仍是上面這一版，部署前後的人工檢查照舊。
 * 範本改版之後，live 的檔照同一個程序重做：範本與新檔的 SHA-256 重算、6 行逐一替換（每行剛好 1 行）、先用暫存檔試跑 `--preflight` 再換檔，換之前先備份。
 * ⚠️ **已知限制**（T-092 實作複審時發現，⛔ 沒有改）：`deploy.sh` 會繼承操作者 shell 的 `COMPOSE_PROJECT_NAME`（compose 讓它優先於資料夾名稱），⛔ 沒有擋。
   live 的 project 名稱來自 build 目錄的資料夾名（`stock_trading`），在 live 執行 `deploy.sh` 之前⛔ 不要設這個變數。

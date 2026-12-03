@@ -94,11 +94,13 @@ if [ "${1:-}" = "inspect" ]; then
       if [ -e "$WORK_STATE/upped" ] && [ -n "${FAKE_RC_INSPECT_HANG:-}" ]; then trap '' TERM; fake_delay "$FAKE_RC_INSPECT_HANG"; fi
       [ -e "$WORK_STATE/svc_$svc" ] || exit 1
       read -r _ r _ < "$WORK_STATE/svc_$svc"; echo "$r"; exit 0 ;;
-    # T-094：容器的環境變數（部署前 FAKE_ENV_BEFORE、up 之後 FAKE_ENV_AFTER；預設兩者相同）
-    '{{range .Config.Env}}{{println .}}{{end}}')
+    # T-094：容器的環境變數（部署前 FAKE_ENV_BEFORE、up 之後 FAKE_ENV_AFTER；預設兩者相同）。
+    # 照 Go 的 %q 印：一個項目一行、加雙引號，項目內的「⏎」（值裡的換行）印成 \n
+    '{{range .Config.Env}}{{printf "%q\n" .}}{{end}}')
       [ -e "$WORK_STATE/svc_$svc" ] || exit 1
-      if [ -e "$WORK_STATE/upped" ]; then printf '%b' "${FAKE_ENV_AFTER-AUTH_JWT_SECRET=x\nPATH=/usr/bin\nTZ=Asia/Taipei\n}"
-      else printf '%b' "${FAKE_ENV_BEFORE-AUTH_JWT_SECRET=x\nPATH=/usr/bin\nTZ=Asia/Taipei\n}"; fi
+      if [ -e "$WORK_STATE/upped" ]; then e="${FAKE_ENV_AFTER-AUTH_JWT_SECRET=x\nPATH=/usr/bin\nTZ=Asia/Taipei\n}"
+      else e="${FAKE_ENV_BEFORE-AUTH_JWT_SECRET=x\nPATH=/usr/bin\nTZ=Asia/Taipei\n}"; fi
+      printf '%b' "$e" | sed -e '/^$/d' -e 's/⏎/\\n/g' -e 's/^/"/' -e 's/$/"/'
       exit 0 ;;
   esac
   echo "fake docker: 沒預期的 inspect：$*" >&2
@@ -125,12 +127,14 @@ kill_deploy() {
   [ "${#pids[@]}" -eq 0 ] || kill -KILL "${pids[@]}"
 }
 case "${1:-}" in
-  logs)  # T-094：docker logs [--since 期間] 容器ID。up 之前是舊容器（FAKE_OLD_LOG）、up 之後是新容器（FAKE_NEW_LOG，預設照假 DB 的狀態產生）
+  logs)  # T-094：docker logs（FAKE_LOG_FILLER_KB：最後補幾 KB 的填充行，要找的字串都在前面——長 log 的回歸測試）
+    filler() { [ -z "${FAKE_LOG_FILLER_KB:-}" ] || head -c $((FAKE_LOG_FILLER_KB * 1024)) /dev/zero | tr '\0' x | fold -w 99; }
+    # T-094：docker logs [--since 期間] 容器ID。up 之前是舊容器（FAKE_OLD_LOG）、up 之後是新容器（FAKE_NEW_LOG，預設照假 DB 的狀態產生）
     echo "docker $*" >> "$CALL_LOG"
     [ "${FAKE_LOGS_RC:-0}" = 0 ] || exit "$FAKE_LOGS_RC"
     if [ -e "$WORK_STATE/upped" ]; then
       fake_delay "${FAKE_NEWLOG_DELAY:-0}"
-      if [ -n "${FAKE_NEW_LOG+x}" ]; then printf '%b' "$FAKE_NEW_LOG"; exit 0; fi
+      if [ -n "${FAKE_NEW_LOG+x}" ]; then printf '%b' "$FAKE_NEW_LOG"; filler; exit 0; fi
       if [ "$(st_get migrated 0)" = 1 ]; then a=1,2,80,81; else a=1,2,80; fi
       printf '{"msg":"redis connected"}\n{"msg":"schema check passed (read only)","required":81,"fingerprint":"%s"}\n' "$(printf '%s' "$a" | sha256sum | cut -c1-64)"
       # FAKE_SCHED_DELAY：up 之後幾秒才出現 scheduler started（never＝一直不出現）
@@ -139,9 +143,11 @@ case "${1:-}" in
         printf '{"msg":"scheduler started"}\n'
       fi
       printf '%b' "${FAKE_NEW_LOG_EXTRA-}"
+      filler
     else
       fake_delay "${FAKE_OLDLOG_DELAY:-0}"
       if [ -n "${FAKE_OLD_LOG+x}" ]; then printf '%b' "$FAKE_OLD_LOG"; else printf '{"msg":"scheduler started"}\n'; fi
+      filler
     fi
     exit 0 ;;
   image)  # image inspect -f {{.Id}} 參照或 ID；image ls -q --no-trunc 參照（不存在時輸出空的）
@@ -1929,6 +1935,9 @@ setup_case startfail; run_deploy 'FAKE_OLD_LOG={"level":"error","msg":"job_runs 
 expect_stop_before_down "舊 backend 的 log 有 job_runs start failed → 停在 pull 之前" "pull"
 if grep_out "sr_analysis" && called "^docker logs --since 2h cid_backend"; then ok "job_runs start failed：訊息帶 job 名稱、用 docker logs --since 2h"; else ng "job_runs start failed：訊息或參數不對"; fi
 setup_case logsrc; run_deploy FAKE_LOGS_RC=1; expect_stop_before_down "讀不到 backend 的 log → 停下" "pull"
+# 長 log（約 90 KB；要找的字串在最前面）：⛔ 不能因為 pipefail 下 grep -q 提早結束、printf broken pipe 就當成沒找到（T-094 實作複審 P1）
+setup_case startfaillong; run_deploy FAKE_LOG_FILLER_KB=90 'FAKE_OLD_LOG={"level":"error","msg":"job_runs start failed","job":"sr_analysis"}\n'
+expect_stop_before_down "長 log（90 KB）：舊 backend 有 job_runs start failed → 照樣停在 pull 之前" "pull"
 
 # ── 回滾清單的歸屬 ──
 deployed_case own && {
@@ -1973,9 +1982,14 @@ pv_fail "這次重啟中斷了排程" "這次重啟中斷了 1 筆排程" 'FAKE_
 if grep -qF "$(sed -n 's/^JOB_ABORTED_ERROR="\(.*\)"$/\1/p' "$REPO/deploy.sh")" "$CASE/state/aborted_sql" && grep -q "to_timestamp(" "$CASE/state/aborted_sql"; then ok "部署後驗證：aborted 的查詢帶回收的固定文字與 down 的時刻"; else ng "部署後驗證：aborted 的查詢不對"; fi
 pv_fail "重啟回收了殘留的 running" "回收上次未跑完的排程紀錄" 'FAKE_NEW_LOG_EXTRA={"msg":"回收上次未跑完的排程紀錄","aborted":1}\n'
 pv_fail "孤兒回收失敗" "回收孤兒 job_runs 失敗" 'FAKE_NEW_LOG_EXTRA={"msg":"回收孤兒 job_runs 失敗"}\n'
+pv_fail "長 log（90 KB）的孤兒回收失敗" "回收孤兒 job_runs 失敗" FAKE_LOG_FILLER_KB=90 'FAKE_NEW_LOG_EXTRA={"msg":"回收孤兒 job_runs 失敗"}\n'
 UI_BUILT=index-Zz9.js pv_fail "build 目錄的入口跟 image 不同" "不是這一版的 index-Zz9.js"
 setup_case pvredisoff; run_deploy "FAKE_NEW_LOG={\"msg\":\"redis disabled (no addr configured)\"}\n{\"msg\":\"schema check passed (read only)\",\"fingerprint\":\"$FPA\"}\n{\"msg\":\"scheduler started\"}\n"
 if [ "$RC" -eq 0 ] && grep_out "⚠️ Redis 停用"; then ok "部署後驗證：Redis 停用 → 只警告"; else ng "Redis 停用：rc $RC"; fi
+# 多行值（Docker Compose 接受）：只改後續行也要算成不同（T-094 實作複審 P3）
+pv_fail ".env 多行值只改了後續行" ".env 管的鍵" 'FAKE_ENV_BEFORE=AUTH_JWT_SECRET=x⏎line2a\nPATH=/usr/bin\n' 'FAKE_ENV_AFTER=AUTH_JWT_SECRET=x⏎line2b\nPATH=/usr/bin\n'
+setup_case pvenvml; run_deploy 'FAKE_ENV_BEFORE=AUTH_JWT_SECRET=x⏎line2\nPATH=/usr/bin\n' 'FAKE_ENV_AFTER=AUTH_JWT_SECRET=x⏎line2\nPATH=/usr/bin\n'
+if [ "$RC" -eq 0 ]; then ok "部署後驗證：多行值前後相同 → 通過"; else ng "多行值相同：rc $RC：$(grep '✗' "$CASE/out" | head -1)"; fi
 setup_case pvenvok; run_deploy 'FAKE_ENV_AFTER=AUTH_JWT_SECRET=x\nPATH=/other\nNEW_IMAGE_ENV=1\n'
 if [ "$RC" -eq 0 ]; then ok "部署後驗證：只有 image 的 ENV 變了（.env 沒有的鍵）→ 通過"; else ng "image ENV 變了：rc $RC"; fi
 setup_case pvjobs; run_deploy 'FAKE_JOBS3_OUT=1|0|0|0|0\n'
@@ -1989,6 +2003,10 @@ setup_case schednever; run_deploy FAKE_SCHED_DELAY=never
 if [ "$RC" -eq 1 ] && grep_out "排程器沒有啟動" && marker_is "deploy starting t087test" && grep_out "接手（未完成標記 deploy starting t087test）：./deploy.sh --rollback"; then ok "排程器：一直沒有 scheduler started → 最終檢查失敗、標記 deploy starting、提示 --rollback"; else ng "排程器沒有啟動：rc $RC：$(tail -1 "$CASE/out")"; fi
 setup_case schedcron; run_deploy 'FAKE_NEW_LOG_EXTRA={"msg":"sr analysis cron register failed"}\n'
 if [ "$RC" -eq 1 ] && grep_out "排程註冊失敗" && marker_is "deploy starting t087test"; then ok "排程器：log 有 cron register failed → 最終檢查失敗"; else ng "cron register failed：rc $RC"; fi
+setup_case schedcronlong; run_deploy FAKE_LOG_FILLER_KB=90 'FAKE_NEW_LOG_EXTRA={"msg":"sr analysis cron register failed"}\n'
+if [ "$RC" -eq 1 ] && grep_out "排程註冊失敗" && marker_is "deploy starting t087test"; then ok "長 log（90 KB）：新 backend 有 cron register failed → 最終檢查照樣失敗"; else ng "長 log 的 cron register failed：rc $RC：$(tail -1 "$CASE/out")"; fi
+setup_case pvlong; run_deploy FAKE_LOG_FILLER_KB=90
+if [ "$RC" -eq 0 ] && grep_out "排程器已啟動" && grep_out "部署後驗證：通過"; then ok "長 log（90 KB）：scheduler started、redis connected 在最前面 → 照樣找得到、驗證通過"; else ng "長 log 的正常部署：rc $RC：$(tail -2 "$CASE/out" | tr '\n' ' ')"; fi
 
 # ── 接手指令依實際標記 ──
 setup_case tkdownmig; run_deploy "$PEND" FAKE_DOWN_RC=1
@@ -2018,13 +2036,33 @@ if [ "$RC" -ne 0 ] && marker_is "deploy stopped t087test" && grep_out "--clear-i
   if [ "$RC" -eq 0 ] && no_marker; then ok "讀回逾時（c）：留下 stopped → 照訊息 --clear-incomplete 完成"; else ng "讀回逾時（c）照做：rc $RC"; fi
 else ng "讀回逾時（c）：rc $RC：$(tail -1 "$CASE/out")"; fi
 setup_case tkrbother; run_deploy FAKE_HOOK_marker_after_mv=1:sleep:5 'FAKE_HOOK_REWRITE=deploy stopped other'
-if [ "$RC" -ne 0 ] && marker_is "deploy stopped other" && grep_out "--clear-incomplete other"; then ok "讀回逾時（d）：標記是別的 RUN_ID → ⛔ 不刪、依實際標記提示"; else ng "讀回逾時（d）：rc $RC：$(tail -1 "$CASE/out")"; fi
+if [ "$RC" -ne 0 ] && no_down && marker_is "deploy stopped other" && grep_out "不是這一次（t087test）寫的" && ! grep_out "--clear-incomplete other" && ! grep_out "接手（未完成標記"; then ok "讀回逾時（d）：標記是別的 RUN_ID → ⛔ 不刪、⛔ 不提示 --clear-incomplete，要人工查明"; else ng "讀回逾時（d）：rc $RC：$(tail -1 "$CASE/out")"; fi
+# 有 migration、down 之後改成 stopped：已換檔、讀回逾時 → 依實際標記（stopped）提示 --rollback，⛔ 不宣稱 migrating（T-094 實作複審 P2）
+setup_case tkmigstop; run_deploy "$PEND" FAKE_HOOK_marker_after_mv=2:sleep:5
+if [ "$RC" -ne 0 ] && called "^compose down" && marker_is "deploy stopped t087test" && grep_out "接手（未完成標記 deploy stopped t087test）：./deploy.sh --rollback" && ! grep_out "--schema-checked" && ! called "stock_trading-migrator-t087test"; then
+  rb; if [ "$RC" -eq 0 ] && no_marker && running_are a; then ok "down 之後改 stopped、讀回逾時 → 依實際標記提示 --rollback、照做完成"; else ng "改 stopped 逾時後 --rollback：rc $RC：$(tail -1 "$CASE/out")"; fi
+else ng "down 之後改 stopped、讀回逾時：rc $RC：$(tail -1 "$CASE/out")"; fi
+setup_case tkmigother; run_deploy "$PEND" FAKE_HOOK_marker_after_mv=2:sleep:5 'FAKE_HOOK_REWRITE=deploy migrating other'
+if [ "$RC" -ne 0 ] && marker_is "deploy migrating other" && grep_out "不是這一次（t087test）寫的" && ! grep_out "--rollback --schema-checked other"; then ok "down 之後讀回逾時、標記是別的 RUN_ID → 保留、要人工查明"; else ng "down 之後別的 RUN_ID：rc $RC：$(tail -1 "$CASE/out")"; fi
 setup_case tkbefore; run_deploy FAKE_HOOK_marker_before_mv=1:sleep:5
 if [ "$RC" -ne 0 ] && no_down && no_marker && grep_out "不用恢復"; then ok "寫標記在換檔之前卡住 → ⛔ 沒有標記、⛔ 沒有 down"; else ng "換檔之前卡住：rc $RC"; fi
 setup_case tkup; run_deploy FAKE_HOOK_marker_after_mv=2:sleep:5
 if [ "$RC" -ne 0 ] && called "^compose down" && ! called "^compose up" && marker_is "deploy starting t087test" && grep_out "./deploy.sh --rollback"; then ok "up 前寫標記逾時 → ⛔ 沒有 up、依實際標記（starting）提示 --rollback"; else ng "up 前寫標記逾時：rc $RC：$(tail -1 "$CASE/out")"; fi
 setup_case tkapply; run_deploy "$PEND" FAKE_HOOK_marker_after_mv=3:sleep:5
 if [ "$RC" -ne 0 ] && ! called "stock_trading-migrator-t087test" && marker_is "deploy migrating t087test" && grep_out "--confirm-migrator-stopped"; then ok "套用前寫標記逾時 → ⛔ 沒有套用、依實際標記（migrating）給 T-087 的三步"; else ng "套用前寫標記逾時：rc $RC：$(tail -1 "$CASE/out")"; fi
+
+# 停機預算算的狀態檔操作：沒有 migration 是 down 前、up 前各寫一次標記；有 migration 另外 5 次（備份的檢查與收尾、改 stopped、改 migrating、套用後的指紋）。
+# 成功路徑上實際的次數要相同（T-094 實作複審 P2：最終檢查前先讀標記、備份後另讀大小，都⛔ 不在預算裡）
+fileops_down_to_check() {   # down 之後到最終檢查通過之前（第一次刪標記之前）：「fileop 次數 讀標記次數 讀大小次數」（argv 裡 timeout -k 2 開頭的那幾次）
+  awk '/^timeout -k [0-9]+ [0-9]+ .* down$/ { d = 1; next } d && / marker-clear / { exit }
+    d && /^timeout -k 2 / { n++ } d && / marker-read / { r++ } d && / backup-size / { z++ } END { print n + 0, r + 0, z + 0 }' "$CASE/state/argv"
+}
+setup_case fobase; run_deploy
+n="$(fileops_down_to_check)"
+if [ "$RC" -eq 0 ] && [ "$n" = "1 0 0" ]; then ok "成功路徑（沒有 migration）：down 之後到最終檢查通過只有 1 次狀態檔操作（寫 starting）、⛔ 沒有讀標記"; else ng "成功路徑的狀態檔操作（沒有 migration）：rc $RC、$n 次"; fi
+setup_case fomig; run_deploy "$PEND"
+n="$(fileops_down_to_check)"
+if [ "$RC" -eq 0 ] && [ "$n" = "6 0 0" ] && grep_out "備份完成：" && ! grep_out "備份完成：?"; then ok "成功路徑（有 migration）：down 之後到最終檢查通過是 6 次狀態檔操作（＝預算的 5＋寫 starting）、備份大小在收尾裡讀"; else ng "成功路徑的狀態檔操作（有 migration）：rc $RC、$n 次：$(grep '備份完成' "$CASE/out")"; fi
 
 # ── 停機之後的呼叫都有強制終止（忽略 TERM 的假 CLI）──
 setup_case killps; run_deploy FAKE_PS_IGNORE_TERM=1 FAKE_PS_DELAY=$DB_DELAY

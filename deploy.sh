@@ -176,6 +176,11 @@ die() {
   exit 1
 }
 
+# has_str 字串 子字串／has_line 多行字串 一行：在已經收集好的字串裡找（T-094 複審：⛔ 不用 printf | grep -q——
+# set -o pipefail 底下 grep -q 找到就結束，前面的 printf 可能因 broken pipe 失敗，整條管線就被當成「沒找到」，長 log 會讓閘門錯誤放行）
+has_str() { [[ "$1" == *"$2"* ]]; }
+has_line() { [[ $'\n'"$1"$'\n' == *$'\n'"$2"$'\n'* ]]; }
+
 PREFLIGHT_ONLY=0
 CONFIRM_ONLY=""
 # 操作模式（T-092 複審：每一種都明確分派，⛔ 不靠「值是不是空的」推斷）：
@@ -476,7 +481,7 @@ run_trial() {
 #     -T 讓目的路徑是目錄或指向目錄的符號連結時也直接失敗（⛔ 不會把連結建到那個目錄裡；T-087 review）；
 #     連結之後確認正式檔就是這次的 .partial（同一個 inode），才刪掉 .partial。
 backup_db() {
-  local f rc=0
+  local f rc=0 size
   f="$BACKUP_DIR/trading_${RUN_ID}_${BASE_FP:0:12}.dump"
   echo "==> 備份 live DB：$f"
   # T-094：備份前的檢查、建檔與輸出的開檔、收尾、pg_restore -l 的輸入開檔都在有上限的子程序裡（開檔卡住也在計時內）
@@ -501,11 +506,13 @@ backup_db() {
     return 1
   fi
   rc=0
-  fileop backup-finalize '
+  # 收尾的最後順便讀大小（T-094 複審：⛔ 另開一次 fileop，那一次的上限沒有算在停機預算裡）
+  size="$(fileop backup-finalize '
     [ -s "$1.partial" ] || exit 4
     ln -T -- "$1.partial" "$1" 2>/dev/null || exit 5
     [ "$1" -ef "$1.partial" ] || exit 6
-    rm -f -- "$1.partial" && [ ! -e "$1.partial" ] && [ -s "$1" ] || exit 7' "$f" 2>/dev/null || rc=$?
+    rm -f -- "$1.partial" && [ ! -e "$1.partial" ] && [ -s "$1" ] || exit 7
+    stat -c %s -- "$1" || exit 7' "$f" 2>/dev/null)" || rc=$?
   case "$rc" in
     0) ;;
     4) fileop backup-cleanup 'rm -f -- "$1.partial"' "$f" >/dev/null 2>&1 || true; echo "deploy.sh: 備份檔是空的" >&2; return 1 ;;
@@ -526,7 +533,7 @@ backup_db() {
     return 1
   fi
   BACKUP_FILE="$f"
-  echo "==> 備份完成：$(fileop backup-size 'stat -c %s "$1"' "$f" 2>/dev/null || echo '?') bytes，pg_restore -l 讀得出來"
+  echo "==> 備份完成：${size:-?} bytes，pg_restore -l 讀得出來"
 }
 
 # script_instance：用 DB_CONTAINER／DB_NAME 查實例識別（唯讀；跟 migrator 的 -migrate=status 印的 instance 逐字比對）
@@ -903,7 +910,13 @@ takeover_hint() {
          printf '⛔ 沒有未完成標記：還沒 down、服務照常運作，不用恢復'
        fi ;;
     2) printf '未完成標記 %s 讀不到或讀不懂：請人工查明（⛔ 不猜）' "$INCOMPLETE_FILE" ;;
-    *) case "$MK_KIND/$MK_PHASE" in
+    *) if [ "$MK_RID" != "$RUN_ID" ]; then
+         # T-094 複審：⛔ 不是這一次寫的標記——⛔ 不提示 --clear-incomplete／--rollback（會刪掉或照別輪的清單處理），保留標記、人工查明
+         printf '⚠️ 未完成標記 %s ⛔ 不是這一次（%s）寫的：⛔ 不要動它（⛔ 不要 --clear-incomplete、⛔ 不要 --rollback），先人工查明是誰、哪一輪寫的與目前的服務狀態（docker compose -f compose.yml --project-directory "%s" ps -a）' \
+           "$(marker_desc)" "$RUN_ID" "$PROJECT_DIR"
+         return 0
+       fi
+       case "$MK_KIND/$MK_PHASE" in
          deploy/migrating)
            if [ "$DOWNED" = 1 ]; then
              printf '接手（未完成標記 %s）：%s' "$(marker_desc)" "$(migrating_steps "$MK_RID")"
@@ -944,7 +957,7 @@ write_last() { write_line last "$LAST_FILE" "run_id $RUN_ID $1"; }
 history_append() {
   local line
   line="$(TZ="$DEPLOY_TZ" date '+%Y-%m-%dT%H:%M:%S%:z') $RUN_ID $*"
-  fileop history 'umask 077; printf "%s\n" "$2" >> "$1" && tail -n 200 "$1" | grep -qxF -- "$2"' "$HISTORY_FILE" "$line" 2>/dev/null
+  fileop history 'umask 077; printf "%s\n" "$2" >> "$1" && tail -n 200 "$1" | grep -xF -- "$2" >/dev/null' "$HISTORY_FILE" "$line" 2>/dev/null
 }
 
 # ── 停機預算與可部署時段（T-094 計畫書 3.1）──
@@ -1092,27 +1105,37 @@ check_start_failed_log() {
   out="$(timeout -k 5 "$DOCKER_CALL_TIMEOUT_SEC" docker logs --since "$DEPLOY_LOG_LOOKBACK" "$cid" 2>&1)" \
     || die "讀不到 backend 最近 $DEPLOY_LOG_LOOKBACK 的 log，停止部署（$where）$extra"
   hits="$(printf '%s\n' "$out" | grep -F -- "$LOG_START_FAILED" | grep -o '"job":"[^"]*"' | sed 's/"job":"\(.*\)"/\1/' | sort -u | tr '\n' ' ')" || true
-  if printf '%s\n' "$out" | grep -qF -- "$LOG_START_FAILED"; then
+  if has_str "$out" "$LOG_START_FAILED"; then
     die "backend 最近 $DEPLOY_LOG_LOOKBACK 的 log 有 $LOG_START_FAILED（${hits:-job 不明}）：那一輪⛔ 沒有寫進 job_runs、工作表看不到，要人工確認已經結束（⛔ 不可略過），停止部署（$where）$extra"
   fi
   echo "==> backend 最近 $DEPLOY_LOG_LOOKBACK 的 log：⛔ 沒有 $LOG_START_FAILED"
 }
 
 # ── 部署後驗證用的讀取（T-094 計畫書 3.5）──
-# env_hash 容器ID：容器 Config.Env 裡「.env 出現的鍵」的 鍵=值 排序後的 SHA-256（⛔ 不印出值）
+# env_hash 容器ID：容器 Config.Env 裡「.env 出現的鍵」的完整項目排序後的 SHA-256（⛔ 不印出值）。
+# T-094 複審：每個項目用 %q 印成一行（值內的換行變成 \n），多行值的後續行⛔ 不會被略過
+ENV_TEMPLATE='{{range .Config.Env}}{{printf "%q\n" .}}{{end}}'
 env_hash() {
   local keys out
   keys="$(sed -n 's/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}\([A-Za-z_][A-Za-z0-9_]*\)[[:space:]]*=.*/\2/p' "$APP_ENV_FILE" | sort -u)" || return 1
-  out="$(timeout -k 5 "$DOCKER_CALL_TIMEOUT_SEC" docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$1" 2>/dev/null)" || return 1
-  printf '%s\n' "$out" | awk -F= 'NR == FNR { k[$0] = 1; next } ($1 in k)' <(printf '%s\n' "$keys") - | LC_ALL=C sort | sha256sum | cut -c1-64
+  out="$(timeout -k 5 "$DOCKER_CALL_TIMEOUT_SEC" docker inspect -f "$ENV_TEMPLATE" "$1" 2>/dev/null)" || return 1
+  printf '%s\n' "$out" | awk 'NR == FNR { k[$0] = 1; next }
+    /^"/ { i = index($0, "="); if (i > 2 && (substr($0, 2, i - 2) in k)) print }' <(printf '%s\n' "$keys") - | LC_ALL=C sort | sha256sum | cut -c1-64
 }
+UI_ENTRY_RE='index-[A-Za-z0-9_-]*\.js'
 # ui_entry_served：backend 回的 / 引用的入口檔名；ui_entry_built：build 目錄的 dist/index.html 引用的入口檔名
 ui_entry_served() {
   local t="$DOCKER_CALL_TIMEOUT_SEC"
-  timeout -k 5 "$t" "${COMPOSE[@]}" exec -T backend wget -q -T "$t" -O - http://127.0.0.1:8080/ 2>/dev/null | grep -o 'index-[A-Za-z0-9_-]*\.js' | head -1
+  local page
+  page="$(timeout -k 5 "$t" "${COMPOSE[@]}" exec -T backend wget -q -T "$t" -O - http://127.0.0.1:8080/ 2>/dev/null)" || return 1
+  [[ "$page" =~ $UI_ENTRY_RE ]] || return 1
+  printf '%s\n' "${BASH_REMATCH[0]}"
 }
 ui_entry_built() {
-  fileop ui-entry 'grep -o "index-[A-Za-z0-9_-]*\.js" "$1" | head -1' "$PROJECT_DIR/backend/internal/ui/dist/index.html" 2>/dev/null
+  local page
+  page="$(fileop ui-entry 'cat -- "$1"' "$PROJECT_DIR/backend/internal/ui/dist/index.html" 2>/dev/null)" || return 1
+  [[ "$page" =~ $UI_ENTRY_RE ]] || return 1
+  printf '%s\n' "${BASH_REMATCH[0]}"
 }
 
 # post_verify：部署後驗證（最終檢查通過之後）。不成立的項目放進 VFAIL、只警告的放進 VWARN（⛔ 不停下、⛔ 不回滾）
@@ -1131,15 +1154,15 @@ post_verify() {
     [ "$n" = 0 ] || VFAIL+=("backend 的 log 有 $n 行設定錯誤（config contract violated／config load failed）")
     n="$(printf '%s\n' "$out" | grep -ci -- panic || true)"
     [ "$n" = 0 ] || VFAIL+=("backend 的 log 有 $n 行 panic")
-    if ! printf '%s\n' "$out" | grep -qF -- "$LOG_REDIS_OK"; then
-      if printf '%s\n' "$out" | grep -qF -- "$LOG_REDIS_OFF"; then VWARN+=("Redis 停用（log 是「$LOG_REDIS_OFF」）")
+    if ! has_str "$out" "$LOG_REDIS_OK"; then
+      if has_str "$out" "$LOG_REDIS_OFF"; then VWARN+=("Redis 停用（log 是「$LOG_REDIS_OFF」）")
       else VFAIL+=("backend 的 log ⛔ 沒有 $LOG_REDIS_OK"); fi
     fi
     fp="$(printf '%s\n' "$out" | grep -F -- "$LOG_SCHEMA_OK" | grep -o '"fingerprint":"[0-9a-f]*"' | tail -1 | sed 's/.*:"\(.*\)"/\1/')" || true
     if [ -z "$fp" ]; then VFAIL+=("backend 的 log ⛔ 沒有 $LOG_SCHEMA_OK")
     elif [ "$fp" != "$want" ]; then VFAIL+=("schema 檢查的版本指紋 ${fp:0:12}… 跟這次部署後的 ${want:0:12}… 不同"); fi
-    printf '%s\n' "$out" | grep -qF -- "$LOG_ORPHAN_FAILED" && VFAIL+=("backend 的 log 有「$LOG_ORPHAN_FAILED」：被中斷的排程可能仍顯示為 running")
-    printf '%s\n' "$out" | grep -qF -- "$LOG_ORPHAN_ABORTED" && VFAIL+=("backend 的 log 有「$LOG_ORPHAN_ABORTED」：這次重啟回收了殘留的 running")
+    has_str "$out" "$LOG_ORPHAN_FAILED" && VFAIL+=("backend 的 log 有「$LOG_ORPHAN_FAILED」：被中斷的排程可能仍顯示為 running")
+    has_str "$out" "$LOG_ORPHAN_ABORTED" && VFAIL+=("backend 的 log 有「$LOG_ORPHAN_ABORTED」：這次重啟回收了殘留的 running")
     ENV1="$(env_hash "$cid")" || ENV1=""
     if [ -z "$ENV1" ]; then VFAIL+=("讀不到新 backend 的設定（Config.Env）")
     elif [ "$ENV1" != "$ENV0" ]; then VFAIL+=(".env 管的鍵在容器裡的值跟部署前不同（雜湊 ${ENV0:0:12}… → ${ENV1:0:12}…）"); fi
@@ -1209,7 +1232,7 @@ wait_backend_ready() {
       [ "$t" -gt 0 ] || break
       restarts="$(timeout -k 5 "$t" docker inspect -f '{{.RestartCount}}' "$cid" 2>/dev/null || echo "?")"
       if [ "$restarts" != "0" ] && [ "$restarts" != "?" ]; then
-        die "backend 重啟過（RestartCount $restarts），${what}失敗；看 log：docker compose logs --tail 200 backend（⛔ 沒有自動回滾）。$hint"
+        die "backend 重啟過（RestartCount $restarts），${what}失敗；看 log：docker compose logs --tail 200 backend（⛔ 沒有自動回滾）。$(hint_text "$hint")"
       fi
       t="$(remaining "$READY_REQUEST_TIMEOUT_SEC")"
       [ "$t" -gt 0 ] || break
@@ -1222,14 +1245,14 @@ wait_backend_ready() {
           echo "==> backend ready：/health 正常、RestartCount 0（第 $checks 次確認）"
           return 0
         fi
-        [ "$restarts" = "?" ] || die "backend 重啟過（RestartCount $restarts），${what}失敗（⛔ 沒有自動回滾）。$hint"
+        [ "$restarts" = "?" ] || die "backend 重啟過（RestartCount $restarts），${what}失敗（⛔ 沒有自動回滾）。$(hint_text "$hint")"
       fi
     fi
     t="$(remaining "$READY_INTERVAL_SEC")"
     [ "$t" -gt 0 ] || break
     sleep "$t"
   done
-  die "等了 ${READY_TIMEOUT_SEC} 秒 backend 還沒 ready（確認 $checks 次），${what}失敗；看 log：docker compose logs --tail 200 backend（⛔ 沒有自動回滾）。$hint"
+  die "等了 ${READY_TIMEOUT_SEC} 秒 backend 還沒 ready（確認 $checks 次），${what}失敗；看 log：docker compose logs --tail 200 backend（⛔ 沒有自動回滾）。$(hint_text "$hint")"
 }
 
 # wait_scheduler 動作 提示（T-094）：/health 只確認 DB 連得上、可能比排程器先成功；新容器的 log 出現 scheduler started
@@ -1245,10 +1268,10 @@ wait_scheduler() {
     r=$((deadline - SECONDS)); [ "$r" -gt 0 ] || break
     t="$DOCKER_CALL_TIMEOUT_SEC"; [ "$t" -le "$r" ] || t="$r"
     if [[ "$cid" =~ ^[A-Za-z0-9_]+$ ]] && out="$(timeout -k 5 "$t" docker logs "$cid" 2>&1)"; then
-      if printf '%s\n' "$out" | grep -qF -- "$LOG_CRON_FAILED"; then
-        die "backend 的 log 有 $LOG_CRON_FAILED（排程註冊失敗），${what}失敗（⛔ 沒有自動回滾）。$hint"
+      if has_str "$out" "$LOG_CRON_FAILED"; then
+        die "backend 的 log 有 $LOG_CRON_FAILED（排程註冊失敗），${what}失敗（⛔ 沒有自動回滾）。$(hint_text "$hint")"
       fi
-      if printf '%s\n' "$out" | grep -qF -- "$LOG_SCHED_STARTED"; then
+      if has_str "$out" "$LOG_SCHED_STARTED"; then
         echo "==> 排程器已啟動：log 有 $LOG_SCHED_STARTED、⛔ 沒有 $LOG_CRON_FAILED"
         return 0
       fi
@@ -1257,9 +1280,12 @@ wait_scheduler() {
     t=2; [ "$t" -le "$r" ] || t="$r"
     sleep "$t"
   done
-  die "等了 ${SCHED_READY_TIMEOUT_SEC} 秒 backend 的 log 還沒有 $LOG_SCHED_STARTED（排程器沒有啟動），${what}失敗；看 log：docker compose logs --tail 200 backend（⛔ 沒有自動回滾）。$hint"
+  die "等了 ${SCHED_READY_TIMEOUT_SEC} 秒 backend 的 log 還沒有 $LOG_SCHED_STARTED（排程器沒有啟動），${what}失敗；看 log：docker compose logs --tail 200 backend（⛔ 沒有自動回滾）。$(hint_text "$hint")"
 }
 
+# 提示是 $TAKEOVER 時，失敗那一刻才依實際標記產生接手指令（T-094 複審：成功路徑⛔ 不先讀標記，讀標記的上限⛔ 不在停機預算裡）
+TAKEOVER='@takeover'
+hint_text() { if [ "$1" = "$TAKEOVER" ]; then takeover_hint; else printf '%s' "$1"; fi; }
 # final_check 動作 提示：部署與回滾共用的最終檢查（EXPECT_ID 是三個服務預期的 image ID）。
 #   backend readiness → 排程器已啟動（T-094）→ python-server 的 /health（總上限 PY_READY_TIMEOUT_SEC）→ 三個容器都 running、RestartCount 0、image 等於預期。
 # 失敗就停下（帶提示）；⛔ 不做其他動作
@@ -1271,7 +1297,7 @@ final_check() {
   deadline=$((SECONDS + PY_READY_TIMEOUT_SEC))
   while :; do
     r=$((deadline - SECONDS))
-    [ "$r" -gt 0 ] || die "等了 ${PY_READY_TIMEOUT_SEC} 秒 python-server 的 /health 還沒正常（從 backend 容器打），${what}失敗；看 log：docker compose logs --tail 200 python-server（⛔ 沒有自動回滾）。$hint"
+    [ "$r" -gt 0 ] || die "等了 ${PY_READY_TIMEOUT_SEC} 秒 python-server 的 /health 還沒正常（從 backend 容器打），${what}失敗；看 log：docker compose logs --tail 200 python-server（⛔ 沒有自動回滾）。$(hint_text "$hint")"
     t="$READY_REQUEST_TIMEOUT_SEC"; [ "$t" -le "$r" ] || t="$r"
     if py_health "$t"; then break; fi
     r=$((deadline - SECONDS))
@@ -1281,11 +1307,11 @@ final_check() {
   done
   echo "==> python-server ready：/health 正常"
   for svc in "${RB_SERVICES[@]}"; do
-    s="$(svc_state "$svc")" || die "$svc $s，${what}失敗（⛔ 沒有自動回滾）。$hint"
+    s="$(svc_state "$svc")" || die "$svc $s，${what}失敗（⛔ 沒有自動回滾）。$(hint_text "$hint")"
     read -r cid st rc img <<<"$s"
-    [ "$st" = running ] || die "$svc 的容器是 $st（⛔ 不是 running），${what}失敗（⛔ 沒有自動回滾）。$hint"
-    [ "$rc" = 0 ] || die "$svc 重啟過（RestartCount $rc），${what}失敗；看 log：docker compose logs --tail 200 $svc（⛔ 沒有自動回滾）。$hint"
-    [ "$img" = "${EXPECT_ID[$svc]}" ] || die "$svc 的容器跑的 image $(short_id "$img") 不是預期的 $(short_id "${EXPECT_ID[$svc]}")，${what}失敗（⛔ 沒有自動回滾）。$hint"
+    [ "$st" = running ] || die "$svc 的容器是 $st（⛔ 不是 running），${what}失敗（⛔ 沒有自動回滾）。$(hint_text "$hint")"
+    [ "$rc" = 0 ] || die "$svc 重啟過（RestartCount $rc），${what}失敗；看 log：docker compose logs --tail 200 $svc（⛔ 沒有自動回滾）。$(hint_text "$hint")"
+    [ "$img" = "${EXPECT_ID[$svc]}" ] || die "$svc 的容器跑的 image $(short_id "$img") 不是預期的 $(short_id "${EXPECT_ID[$svc]}")，${what}失敗（⛔ 沒有自動回滾）。$(hint_text "$hint")"
   done
   echo "==> 最終檢查通過：三個容器都 running、RestartCount 0、image 是 $(ids_line EXPECT_ID)"
 }
@@ -1555,7 +1581,7 @@ envfiles="$(awk '
     print line
   }' "$STACK_COMPOSE_FILE")"
 for f in "$APP_ENV_FILE" "$REDIS_ENV_FILE"; do
-  if ! printf '%s\n' "$envfiles" | grep -qxF -- "$f"; then
+  if ! has_line "$envfiles" "$f"; then
     die "$STACK_COMPOSE_FILE 的 backend env_file 沒有 $f（路徑要跟 deploy.sh 相同），停止部署（還沒 down）"
   fi
 done
@@ -1842,8 +1868,9 @@ if [ "$BASE_PENDING" != "-" ]; then
     die "down 之後 DB 的實例識別變了（${now_instance:-查不到}），⛔ 不備份、⛔ 不套用；服務目前是停的。DB 跟停機前不同，未完成標記停在 deploy migrating $RUN_ID：$(migrating_steps "$RUN_ID")"
   fi
   # 實例跟基準相同：⛔ 沒有碰 schema，放行一般回滾（改不過去就留在 migrating，照保守的順序處理）
+  # T-094 複審：改寫失敗可能是「已換成 stopped、只是讀回逾時」——依實際標記給接手指令，⛔ 不假設還在 migrating
   write_marker "deploy stopped $RUN_ID" \
-    || die "DB 的實例跟基準相同，但未完成標記改不成 stopped（停在 deploy migrating $RUN_ID），⛔ 不備份、⛔ 不套用；服務目前是停的。$(migrating_steps "$RUN_ID")"
+    || die "DB 的實例跟基準相同，但未完成標記改成 stopped 失敗（或寫入逾時），⛔ 不備份、⛔ 不套用；服務目前是停的，⛔ 沒有碰 schema。$(takeover_hint)"
   backup_db || die "備份失敗，⛔ 不套用；服務目前是停的，⛔ 沒有碰 schema。$(takeover_hint)"
   # T-092：正式套用開始前，標記改成 migrating（停止確認通過、pending 是空的之後才離開）；寫不進去就⛔ 不套用
   write_marker "deploy migrating $RUN_ID" || die "寫不進未完成標記 $INCOMPLETE_FILE（或寫入逾時），⛔ 不套用；服務目前是停的，⛔ 沒有碰 schema。$(takeover_hint)"
@@ -1894,7 +1921,7 @@ fi
 
 # ── 7. 最終檢查（T-092：backend readiness、python-server /health、三個容器的 image 與 RestartCount；T-094：排程器已啟動）──
 # up -d 成功只代表 Docker 收下了啟動要求，⛔ 不代表三個服務都起來了。
-final_check "部署" "$(takeover_hint)"
+final_check "部署" "$TAKEOVER"
 clear_marker || die "部署的最終檢查通過，但刪不掉未完成標記 $INCOMPLETE_FILE；確認後 ./deploy.sh --clear-incomplete $RUN_ID"
 echo "==> 部署完成：$(ids_line NEW_ID)"
 echo "==> 回滾清單 run_id $RUN_ID（$(ids_line CUR_ID)）；出問題時 ./deploy.sh --rollback"

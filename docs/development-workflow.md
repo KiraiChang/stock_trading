@@ -1066,7 +1066,7 @@ repo 的 `deploy.sh` 是範本（I-132 的 A3，2026-11-16）：複製到 script
    舊服務照常運作，回測結束後重跑 `./deploy.sh`。T-094 起同一個位置也再查排程與工作表、舊 backend 的 log、收盤批次，讀完新 image 的 ID 之後做**時段與停機預算的最後判斷**
    （只讀時鐘），通過才寫標記、`down`。
 6. 寫未完成標記（T-092；寫不進去就⛔ 不 down）：⛔ 沒有待套用的 migration 時是 `deploy stopped <run_id>`；有的時候先寫會擋住一般回滾的 `deploy migrating <run_id>`，
-   `down` 之後確認 DB 實例跟基準相同才改成 `stopped`（中斷、實例變了、改寫失敗都停在 `migrating`，實作複審第二輪）→ `down`（T-094 起上限 `DOWN_TIMEOUT_SEC` 120 秒；失敗或逾時就⛔ 不進 `up`；部分服務可能已經停了，訊息提示查實際狀態與依標記的接手指令）
+   `down` 之後確認 DB 實例跟基準相同才改成 `stopped`（中斷、實例變了都停在 `migrating`，實作複審第二輪；改寫失敗時依實際標記提示，可能已經換成 `stopped`、只是讀回逾時，T-094 實作複審）→ `down`（T-094 起上限 `DOWN_TIMEOUT_SEC` 120 秒；失敗或逾時就⛔ 不進 `up`；部分服務可能已經停了，訊息提示查實際狀態與依標記的接手指令）
    → **migration（T-087，停機中；pending 空就跳過）** → 標記改成 `deploy starting <run_id>` → `up -d --no-build`（用第 4 步 build 好的 image，⛔ 不在停機之後才 build；T-094 起上限 `UP_TIMEOUT_SEC` 180 秒）。
    備份之後、正式套用開始前標記再改成 `deploy migrating <run_id>`，要等停止確認通過、6b 的 pending 是空的才離開。`down` 之後 DB 的實例變了、或 `-migrate=up` 結束碼 5
    （`-expect-fingerprint`／`-expect-instance` 不符）時⛔ 沒有套用任何一支，但 DB 已經跟停機前看到的不同，標記同樣停在 `deploy migrating`，要先核對實際的 DB 與 schema（T-092 複審）。
@@ -1134,11 +1134,15 @@ repo 的 `deploy.sh` 是範本（I-132 的 A3，2026-11-16）：複製到 script
 * **接手指令依當下實際的未完成標記**（⛔ 不依停在哪一步推定）：⛔ 沒有標記＝還沒 `down`、不用恢復；`deploy stopped`＝`down` 之後用 `./deploy.sh --rollback`，`down` 之前用 `--clear-incomplete`；
   `deploy migrating`＝T-087 的三步（`--confirm-migrator-stopped` → 核對 schema → `--rollback --schema-checked`；⛔ 不能 `--clear-incomplete`）——**有 migration 時 `down` 失敗留下的就是它**；
   `deploy starting`＝`./deploy.sh --rollback`。`down` 之前寫標記失敗（含已換檔、讀回逾時）時先刪掉這一次的標記（只刪內容是這個 `run_id` 的），再依實際標記提示。
+  **標記的 `run_id` ⛔ 不是這一次的**：⛔ 不提示 `--clear-incomplete`／`--rollback`（會刪掉別輪的標記或照別輪的清單處理），保留標記、要人工查明是哪一輪寫的與服務狀態（T-094 實作複審）。
+  最終檢查的接手指令在失敗那一刻才產生（成功路徑⛔ 不讀標記，讀標記的上限⛔ 不在停機預算裡）。
+* **log 的判斷**：讀進來的 log 用字串比對找，⛔ 不用 `printf | grep -q`——`set -o pipefail` 底下 `grep -q` 找到就結束，前面的 `printf` 可能因 broken pipe 失敗，
+  整條管線被當成「沒找到」，長 log 會讓 `job_runs start failed`、`cron register failed` 的閘門錯誤放行（T-094 實作複審 P1；用約 90 KB 的假 log 回歸測試）。
 * **硬上限**：狀態檔（標記、`.deploy-last`、`.deploy-db-after`、備份前檢查與收尾、`.deploy-history`）每次操作 `FILE_OP_TIMEOUT_SEC` 5 秒；
   備份的建檔與 `pg_dump` 輸出、`pg_restore -l`（`RESTORE_LIST_TIMEOUT_SEC` 300 秒）的輸入，開檔都在受限的子程序裡；`down` 之後與回滾路徑上的 docker 呼叫都是 `timeout -k`。
 * **部署後驗證**（不成立 rc 3，history 記 `verify=failed`；⛔ 不保留標記，下一次部署⛔ 不會被擋）：新 backend 的 log ⛔ 沒有設定錯誤與 `panic`、有 `redis connected`
   （只有 `redis disabled` 時警告）、`schema check passed (read only)` 的 `fingerprint` 等於這次部署後的版本指紋、⛔ 沒有「回收孤兒 job_runs 失敗」「回收上次未跑完的排程紀錄」；
-  `.env` 裡出現的鍵在容器的值跟部署前相同（雜湊比對，image 本身的 `ENV` 不算）；backend 回的前端入口等於 build 目錄 `backend/internal/ui/dist/index.html` 的；
+  `.env` 裡出現的鍵在容器的值跟部署前相同（雜湊比對完整的 `Config.Env` 項目，多行值的後續行也算在內；image 本身的 `ENV` 不算）；backend 回的前端入口等於 build 目錄 `backend/internal/ui/dist/index.html` 的；
   這次 `down` 之後被啟動回收成 `aborted` 的 `job_runs` 是 0；回滾清單是這一次、目標等於部署前在跑的 image。工作表不是全零只警告（服務已經在跑，排程可能剛好觸發）。
   最後印一段固定格式的摘要（git、三個 image、migration、`.env` 鍵的雜湊、前端入口、回滾清單、時段、驗證結果），可以直接貼回計畫書。
 * 測試：`scripts/test-deploy-sh.sh` 的「一之二」（時段邊界到秒、`after_close`、`--outside-window`、工作表、歸屬、接手、讀回逾時、忽略 TERM、備份開檔卡住、部署後驗證、排程器）

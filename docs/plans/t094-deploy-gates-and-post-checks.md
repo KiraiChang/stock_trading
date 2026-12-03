@@ -412,6 +412,21 @@ v1.4：`cron register failed` 在 v1.3 已移進 final_check，用它觸發會�
 * `shellcheck`（`koalaman/shellcheck:v0.10.0`）：`deploy.sh`、`dc.sh` 0 則（狀態檔與備份子程序的單引號腳本在檔頭整檔停用 SC2016，註明原因）。
 * `backend/scripts/test.sh ./cmd/server/...` 通過；`scripts/check-doc-refs.py` 通過。
 
+**實作複審（2026-12-03，`03b364e`；1 個 P1、2 個 P2、1 個 P3，都已修）**
+
+* P1 長 log 讓閘門錯誤放行：`set -o pipefail` 底下 `printf '%s\n' "$out" | grep -qF` 在找到之後提早結束，`printf` 因 broken pipe 失敗，整條管線被當成「沒找到」
+  （dev 用 90 KB、字串在最前面的 log 實測 20 次有 14 次漏掉）。改成直接在已收集的字串裡比對（`has_str`／`has_line`），涵蓋舊 backend 的 `job_runs start failed`、
+  排程器的 `cron register failed`／`scheduler started`、部署後驗證的 Redis 與孤兒回收、compose 的 `env_file`；`.deploy-history` 讀回的 `grep -q` 改成讀完輸入；
+  前端入口的 `| head -1` 改成整段讀進來再用 regex 取第一個（原本會讓兩邊讀不到、誤報）。補 90 KB 長 log 的案例（舊容器 start failed、新容器 cron register failed、正常部署、孤兒回收失敗）。
+* P2 接手指令與實際標記不符：(1) 標記的 `run_id` 不是這一次的 → ⛔ 不提示 `--clear-incomplete`／`--rollback`，保留標記、要人工查明（`down` 前後都一樣）；
+  (2) 有 migration、`down` 之後改成 `stopped` 失敗（可能已換檔、只是讀回逾時）→ 改成依實際標記提示（`stopped` → `--rollback`，`migrating` → T-087 的三步），⛔ 不再寫死 `migrating`。
+  原本的「讀回逾時（d）」案例（斷言提示 `--clear-incomplete other`）照新規則改寫；補 `down` 之後改 `stopped` 讀回逾時（照提示 `--rollback` 完成）與別的 `run_id` 兩個案例。
+* P2 預算漏算成功路徑上的兩次狀態檔操作：最終檢查之前先讀標記產生接手訊息（無 migration 多 7 秒）、備份驗證之後另外讀檔案大小（有 migration 再多 7 秒）。
+  改成接手訊息在失敗那一刻才產生（`final_check` 收到 `$TAKEOVER` 時由 `hint_text` 現讀標記）、檔案大小併入備份收尾的同一次操作；預算公式與數字（664／4,674 秒）⛔ 不變。
+  補「成功路徑上 `down` 之後到最終檢查通過的狀態檔操作次數＝預算算的次數」的案例（沒有 migration 1 次、有 migration 6 次，且⛔ 沒有讀標記）。
+* P3 `.env` 多行值的後續行沒有算進雜湊：`Config.Env` 改用 `{{printf "%q\n" .}}` 一個項目一行（值內的換行印成 `\n`），依鍵篩選完整項目再雜湊；補「只改後續行 → rc 3」與「多行值相同 → 通過」。
+* 修正後的驗證（dev）：`scripts/test-deploy-sh.sh` 通過 400、失敗 0（新增 10 項）；實機演練通過 30、失敗 0；`shellcheck` 0 則；`deploy.sh` 範本的 sha 改變，live 換檔時照新的範本重算。
+
 **還沒做**：review；之後照「live 的 `deploy.sh` 現況」的程序重做 live 的檔（6 行替換、`--preflight` 試跑再換檔），下一次一般部署直接用 `./deploy.sh`，跟手寫的部署後確認對照一次。
 
 ## 版本紀錄
@@ -425,3 +440,4 @@ v1.4：`cron register failed` 在 v1.3 已移進 final_check，用它觸發會�
 | v1.4 | 2026-12-03 | 併入 v1.3 review：P2 停機預算補齊兩條路徑的狀態檔寫入（沒有 migration 2 次、有 migration 再加 4 次），新增 `FILE_OP_TIMEOUT_SEC` 讓每一次寫入都有硬上限；停止確認的輪數明訂向上取整並含第一次查詢，附 P＝5／7 的驗算；補寫入拖過截止點、輪詢間隔無法整除的測試；預算改為約 664／4,667 秒，第一段最晚 14:46。P3 時段測試改成「最後判斷擋下時⛔ 沒有寫過標記」；演練的部署後驗證不成立改用前端入口不符，另補排程器沒有啟動 |
 | v1.5 | 2026-12-03 | 併入 v1.4 review：P2-1 `down` 前寫入失敗（含「已換檔、讀回逾時」）先刪掉這一次的標記、再依實際標記給接手指令（`stopped` → `--clear-incomplete`、`migrating` → T-087 的三步），接手指令統一由一個函式產生；P2-2 備份的建檔、`pg_dump` 輸出與 `pg_restore -l` 輸入的開檔都移進受限子程序，備份前檢查也有上限，預算改為約 4,674 秒；P3 時段尾端預留寫標記的上限（實際 down 一定在時段內），截止點改成 15:50:52、23:50:52、22:41:06，補跨分鐘的案例 |
 | v1.5 複審 | 2026-12-03 | 複審通過；實作時修正兩個 P3：週末沒有 migration 的截止點是 23:47:56（恢復期限減預算，比時段尾端早），補 23:47:56／23:47:57 的案例；備份 FIFO 的測試改在存在性檢查之後、受限子程序開檔之前注入，斷言逾時 |
+| 實作複審 | 2026-12-03 | `03b364e` 複審未通過（P1 長 log、P2 接手分流與預算、P3 多行值），都已修，記在第八節 |

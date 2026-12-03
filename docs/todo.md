@@ -80,37 +80,11 @@
 
 | 欄位 | 內容 |
 |---|---|
-| 狀態 | 待規劃（改的是部署腳本：實作前先在 `docs/plans/` 寫計畫書） |
+| 狀態 | 規劃中：計畫書 [`docs/plans/t094-deploy-gates-and-post-checks.md`](./plans/t094-deploy-gates-and-post-checks.md) v1.5（v1.0～v1.4 review 的意見已併入，待複審；使用者 2026-12-03 裁決固定時段、`--outside-window` 要寫理由、驗證不成立⛔ 不自動回滾） |
 | 優先度 | 中 |
 | 分類 | 部署腳本／live 維運 |
 | 建立日期 | 2026-12-02（2026-12-03 擴大範圍） |
 | 來源 | T-093 計畫書 review（2026-12-02）：`deploy.sh` 在 build 之後、`down` 之前只複查回測，⛔ 不複查時段與執行中的排程，而 build 的耗時沒有上限；使用者 2026-12-02 要求立案。2026-12-03 使用者要求把每次部署都手寫的檢查（部署前的閘門、回滾前的核對、部署後的驗證）併進本筆，改由 `deploy.sh` 自己做 |
-
-#### 內容
-
-* **問題**：每次上 live 都要在 `./deploy.sh` 前後另外手寫一大段檢查（2026-12-03 那份分成部署前盤點、閘門、部署、部署後確認、回滾前核對五段），
-  因為 `deploy.sh` ⛔ 不知道部署時段與排程、`--rollback` ⛔ 不確認回滾清單是不是這一次寫的、最終檢查⛔ 不看 log 與設定。
-  手寫的條件靠人遵守：2026-12-02 T-087 換檔後第一次部署就是在 `evaluation_universe_sync` 還在跑時開始，靠 build 的時間剛好錯開
-  （紀錄在 `docs/plans/t087-migration-in-deploy.md` 第七節）。
-* **要做 A：阻擋部署的閘門**（開始前檢查一次，`down` 之前、第二次回測檢查的位置再檢查一次；不成立就停在 `down` 之前、服務照常運作，訊息說明哪一項不成立）：
-  * `job_runs` ⛔ 沒有 `running`；`chip_sync_jobs`、`market_backfill_jobs`、`sr_scoring_train_jobs`、`sr_evaluation_jobs` ⛔ 沒有 `pending`／`running`（回測已經有檢查）。
-  * 部署時段：平日 14:05～14:50；或 15:12～15:50，且當天的 `daily_close`、`sr_zone_verify` 都已成功結束；平日晚間與週末的可用時段一併定義。
-  * 離下一個排程觸發時刻還有足夠的時間（原 T-094）。觸發時刻怎麼取得（讀 live 容器的 `*_CRON`、加上寫死的 `pre_market`／`intraday`／`daily_close`，或在設定裡列出禁止部署的時段）要在計畫書裡定。
-  * 要不要提供略過時段檢查的參數（例如緊急修復），以及略過時要留下什麼紀錄，要在計畫書裡定；執行中的排程那一項⛔ 不可略過。
-* **要做 B：回滾清單的歸屬**：`--rollback` 只用最近一次部署寫的清單。部署在寫清單之前就停下時，`--rollback` 要拒絕，⛔ 不可退回更舊的版本
-  （目前靠人工記下部署前的 image，回滾前比對清單；review 用假 docker 重現過退回更舊版本的情況）。做法（例如部署開始時先寫「本次 run_id」、清單目標必須等於部署開始時在跑的 image）在計畫書裡定。
-* **要做 C：部署後的驗證**（擴充 `final_check`；不成立時 rc 非 0、印出不成立的項目與回滾指令，要不要自動回滾在計畫書裡定）：
-  * backend log：`scheduler started`、`redis connected` 都有；`cron register failed`、`config contract violated`、`config load failed`、`panic` 都是 0；
-    `schema check passed (read only)` 的 `required` 等於這一版的 migration 版本。
-  * 設定⛔ 沒有被部署改到：`Config.Env` 的雜湊跟部署前相同（部署前先記下）；`*_CRON` 等排程設定跟 `.env` 一致。
-  * 前端是這一版：入口檔名跟 build checkout 裡 `backend/internal/ui/dist` 的相同。
-  * python-server 的 `/health` 正常；工作表都是 0；新的回滾清單的目標等於部署前在跑的 image。
-* **要做 D：摘要輸出**：部署前後的 git、image、migration 版本、`Config.Env` 雜湊、前端入口、回滾清單的 run_id 印成一段固定格式，可以直接貼回計畫書當紀錄。
-* **不做**：功能面的判讀（例如 I-140 F 段看訊號的量級、T-093 看排程的實際觸發）仍由人工查詢；`deploy.sh` 只檢查「能不能部署」與「部署有沒有完整生效」。
-* **驗收**：`scripts/test-deploy-sh.sh` 補案例（有 `running`、在時段外、build 期間出現 `running`、build 拖到接近排程時刻、清單不是這一次的、部署後 log 有錯誤或設定被改到）；
-  實機演練照舊通過；`development-workflow.md` 的部署流程與人工條件跟著改；之後的上版指令縮成「業務前提的確認＋`./deploy.sh`＋功能面的判讀」。
-* **關係**：上線之後，T-093 計畫書第四節的「人工條件」可以改成由腳本判斷；未完成標記與回滾清單的格式沿用 T-084／T-087／T-092 的規則，改動要在計畫書裡寫明相容方式。
-  live 的 `deploy.sh` 不在 repo 裡，改完範本要照 `development-workflow.md`「部署腳本：失敗即停、build 之後才 down」的「live 的 `deploy.sh` 現況」重做 live 的檔（範本與新檔的 SHA-256 重算、逐行替換、先試跑再換檔）。
 
 ### T-093：平日 14:00～18:00 移出批次（SR 分析 19:00、日 K 維護 19:30），repo 晚間預設對齊 live
 

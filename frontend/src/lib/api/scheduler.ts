@@ -13,7 +13,7 @@ export type JobName =
   | 'evaluation_universe_sync'
   // 沒有自己的 cron（跟著 evaluation_universe_sync 那輪跑），但有獨立的 job_runs 紀錄
   | 'candle_gap_detection'
-  // 平日兩輪（預設 19:00／23:00）：19:00 那輪拿前一日籌碼，23:00 那輪（_chip）才有當日的
+  // 平日兩輪（預設 20:30／23:00）：20:30 那輪拿前一日籌碼，23:00 那輪（_chip）才有當日的
   | 'sr_analysis'
   | 'sr_analysis_chip'
   // 只補官方的終止上市日期並對帳，⚠️ **不驅動 is_listed**——那是 stock_symbol_sync 的權責

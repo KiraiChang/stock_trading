@@ -1,6 +1,7 @@
-# T-093 計畫書 v1.3：平日 14:00～18:00 移出批次（SR 分析 19:00、日 K 維護 19:30），repo 晚間預設對齊 live
+# T-093 計畫書 v1.4：平日 14:00～18:00 移出批次（日 K 維護 19:30、SR 分析 20:30），repo 晚間預設對齊 live
 
-> 狀態：v1.3（2026-12-02，併入 v1.2 複審：新 image 部署的人工條件、回滾前核對清單），**2026-12-02 複審通過、可進實作**。對應：`docs/todo.md` T-093。
+> 狀態：**v1.4（2026-12-04）**：12-03 的觸發驗收⛔ 不通過——19:00 的 `sr_analysis` 有 4 檔沒有當日日 K（要等 19:30 的日 K 維護補），使用者裁決 `sr_analysis` 改成 **20:30**、其他排程⛔ 不動（第十一節）。
+> v1.3（2026-12-02，併入 v1.2 複審：新 image 部署的人工條件、回滾前核對清單）2026-12-02 複審通過、已實作並上 live。對應：`docs/todo.md` T-093。
 > 來源：使用者要求（2026-12-02）把平日 14:00～18:00 空出來；`sr_analysis` 一起移；順便做 T-076 的範圍 B（晚間兩輪的 repo 預設對齊 live）。
 > 12-02 T-087 部署的複審（發現 1 改列部署程序偏差）要求：新時段定案後，確認 `evaluation_universe_sync` 與接續的 `candle_gap_detection` 都避開部署窗口，
 > 並保留「停機前確認沒有排程在跑」的步驟；本案可獨立驗收。
@@ -10,7 +11,7 @@
 **目標**
 
 1. live 平日 14:00～18:00 只剩收盤批次（15:00 `daily_close`＋緊接的 `sr_zone_verify`，約 2.5 分鐘）：
-   * `sr_analysis`：平日 17:00 → **19:00**（`SR_ANALYSIS_CRON='0 19 * * 1-5'`）；
+   * `sr_analysis`：平日 17:00 → **19:00**（`SR_ANALYSIS_CRON='0 19 * * 1-5'`）；**v1.4 改成 20:30**（`'30 20 * * 1-5'`，第十一節）；
    * `evaluation_universe_sync`（含接續的 `candle_gap_detection`）：平日 16:00 → **19:30**（`EVALUATION_UNIVERSE_CRON='30 19 * * 1-5'`）。
 2. repo 的預設值（`backend/config.yaml`、`config.go`、`.env.example`、`docker-compose.dev.yml`）改成上面兩個新時間，
    並把晚間兩輪對齊 live（T-076 範圍 B）：`chip_daily_sync` 21:00 → **22:00**、`sr_analysis_chip` 22:00 → **23:00**；`.env.example` 補 `CHIP_SYNC_CRON`。
@@ -46,13 +47,13 @@
 | 時間 | 排程 | 先後限制與理由 |
 |---|---|---|
 | 15:00 | `daily_close`＋`sr_zone_verify` | 不變 |
-| **19:00** | `sr_analysis` | 用自選清單與 15:00 `daily_close` 入庫的當日日 K（否則該檔以「最新 K 棒不是今天」跳過）——19:00 比原本更寬裕；拿到的仍是前一日籌碼 |
-| **19:30** | `evaluation_universe_sync`，接著 `candle_gap_detection` | 處理評估池；⛔ 沒有下游依賴（晚間排程的母體都是自選清單，⛔ 不讀評估池的日 K）；⛔ 不在自動重跑（`job_retry`）的範圍、⛔ 沒有截止時刻；固定跳過今天已有日 K 的標的；最長約 26.5 分鐘＋缺漏偵測預算 5 分鐘，最晚約 20:02 結束，在 22:00 籌碼採集前、⛔ 不搶 FinMind 的請求額度 |
+| ~~**19:00**~~ | `sr_analysis` | ⚠️ **v1.3 的錯誤假設**：「用 15:00 `daily_close` 入庫的當日日 K」——15:00 只拿得到一部分，v1.4 改到 20:30（第十一節） |
+| **19:30** | `evaluation_universe_sync`，接著 `candle_gap_detection` | 處理評估池；~~⛔ 沒有下游依賴（晚間排程的母體都是自選清單，⛔ 不讀評估池的日 K）~~（v1.4 更正：讀的母體是自選清單沒錯，但自選股 15:00 拿不到的當日日 K 是這一輪寫進去的，`sr_analysis` 依賴它）；⛔ 不在自動重跑（`job_retry`）的範圍、⛔ 沒有截止時刻；固定跳過今天已有日 K 的標的；最長約 26.5 分鐘＋缺漏偵測預算 5 分鐘，最晚約 20:02 結束，在 22:00 籌碼採集前、⛔ 不搶 FinMind 的請求額度 |
 | 22:00 | `chip_daily_sync` | repo 預設改成 22:00（對齊 live） |
 | 22:30 | `sr_evaluation`（live 停用） | 不變，仍晚於籌碼採集 |
 | 23:00 | `sr_analysis_chip` | repo 預設改成 23:00；仍晚於籌碼採集 1 小時 |
 
-* **為什麼 `sr_analysis` 排在 `evaluation_universe_sync` 前面**：前者是自選清單（11 檔）的 production 分析，收盤後愈早有一份愈好；後者只補評估池的日 K。
+* ~~**為什麼 `sr_analysis` 排在 `evaluation_universe_sync` 前面**~~（v1.4 撤回，見第十一節）：前者是自選清單（11 檔）的 production 分析，收盤後愈早有一份愈好；後者只補評估池的日 K。
   兩者用的資源不同（python-server 計算 vs FinMind 請求），就算重疊也⛔ 不互相阻擋；但 `sr_analysis` 實際耗時要在 live 前置查詢確認（第六節），超過 25 分鐘就停下回報、重新選時間。
 * **避開部署窗口**（複審要求）：部署窗口是平日 14:05～14:50 與 15:12～15:50；新時刻 19:00～約 20:02 都在窗口之外。
   ⛔ 不因此省略任何部署的前置檢查：`deploy.sh` 照舊檢查回測，部署指令照舊在停機前確認 `job_runs` ⛔ 沒有 `running`（指令自動判斷，不成立就不執行）。
@@ -243,11 +244,96 @@ A 只重建 backend、⛔ 不 build，從最後一次檢查到停機只有幾秒
   19:30 `evaluation_universe_sync` 只有一筆、`success`（135），log 是 `attempted` 0、`skipped` 134、`delisted` 1、`failed` 0（16:00 那輪是 `attempted` 128）；
   緊接的 `candle_gap_detection` 24 秒、`partial`（`2867` 的 11 月與 12 月，`issue.md` I-113，16:25 那輪也一樣）；22:00 `chip_daily_sync` `success`（11 檔，22:04 結束）；
   23:00 `sr_analysis_chip` `success`。整天的 log ⛔ 沒有 `cron register failed`。
-* 待做：第一個完整交易日（12-03）的實際觸發驗收。
+* 第一個完整交易日（12-03）的實際觸發驗收：⛔ 不通過，見第十一節。
 * **B（2026-12-03 14:24，跟 T-089 一起的一般部署 `1e90000`→`03b364e`；紀錄在 `git show 2962099:docs/plans/t087-migration-in-deploy.md` 第七節）**：`Config.Env` 雜湊部署前後都是 `1a4e704b7e99`，
   容器的 `SR_ANALYSIS_CRON` 仍是 `0 19 * * 1-5`、`EVALUATION_UNIVERSE_CRON` 仍是 `30 19 * * 1-5`（live 的 `.env` 蓋過 repo 的預設）；`cron register failed` 0；前端入口換成這一版。
 
-**還沒做**：第一個切換後交易日（12-03）的實際觸發驗收（20:05 之後）；完成後 T-076 移除 ⑤、收斂本案。
+**12-03 的觸發驗收**（12-04 09:20 查）：⛔ 不通過，`sr_analysis` 改 20:30，見第十一節。T-076 移除 ⑤、收斂本案改成等第十一節的驗收。
+
+## 十一、v1.4 修訂：`sr_analysis` 改成 20:30（2026-12-04）
+
+### 11.1 12-03 的觸發驗收（live 唯讀，12-04 09:20～09:22 查）
+
+| 項目 | 結果 | 判定 |
+|---|---|---|
+| 15:05～18:55 | ⛔ 沒有任何批次 | 通過 |
+| `sr_analysis` | 19:00:00 開始、1:29、`success`（11） | 時刻通過 |
+| `sr analysis done` | `analyzed` 7、`skipped` 4（`2330`、`6243`、`3630`、`5490`，原因都是「最新 K 棒不是今天」）、`failed` 0 | **⛔ 不通過** |
+| `evaluation_universe_sync` | 19:30:00 開始、25:49、`success`（135）；`attempted` 127、`skipped` 7、`delisted` 1、`failed` 0 | 通過（跟 16:00 時代同一量級） |
+| `candle_gap_detection` | `partial`，`verification_unavailable: 2 筆驗不了`（I-113） | 通過 |
+| 22:00 `chip_daily_sync`、23:00 `sr_analysis_chip` | `success`；23:00 那輪 `analyzed` 11、`skipped` 0 | 通過 |
+| `cron register failed` | 0 | 通過 |
+
+**原因**（自選清單 11 檔每一根日 K 的 `created_at`）：15:00 `daily_close` 只拿得到一部分當日日 K，其餘是日 K 維護那一輪才寫進來的——
+12-01 有 7 檔、12-02 有 5 檔（16:0x～16:2x，當時日 K 維護在 16:00）、12-03 有 4 檔（`2330` 19:37:12、`3630` 19:46:00、`5490` 19:49:12、`6243` 19:51:36）。
+12-03 的 `daily_close` 記 `success` 11／0、log ⛔ 沒有 `daily fetch failed`：上游還沒發布當天的 K 棒⛔ 不算失敗。
+以前 17:00 的 SR 分析分析得到全部 11 檔，是因為 16:00 的日 K 維護先補上了；v1.3 第三節以為 SR 分析只用 15:00 的日 K、日 K 維護「沒有下游依賴」，把順序排反了。
+`architecture.md`「live 實測：日常節省遠小於預期」早就記過 `3630`、`5490` 要到 16:1x 才拿得到，規劃時漏看。
+
+**影響**：每天有幾檔的不含籌碼那輪從 17:00 延到 23:00（含籌碼那輪補上），19:00～23:00 之間這幾檔看到的是前一天的分析。⛔ 沒有資料錯誤。
+同一個原因讓 15:00 的日 K 訊號用到前一天的 K 棒，補進 `issue.md` I-142（範圍比 `5490` 大）。
+
+### 11.2 修改（使用者 2026-12-04 裁決：選 1、改 20:30、其他排程⛔ 不延後）
+
+* `SR_ANALYSIS_CRON`：`0 19 * * 1-5` → **`30 20 * * 1-5`**（live `.env` 與 repo 預設）。日 K 維護正常約 19:56～20:02 結束，到 20:30 約半小時；順序回到以前的「日 K 維護 → SR 分析」。
+* 其他排程⛔ 不動：
+
+| 排程 | 時刻 | 為什麼⛔ 不動 |
+|---|---|---|
+| `evaluation_universe_sync`＋缺漏偵測 | 19:30 | 它就是補晚發布日 K 的那一輪；再延後只會把 SR 分析一起往後推 |
+| `chip_daily_sync` | 22:00 | 依賴的是籌碼的發布時間，跟日 K 無關 |
+| `sr_analysis_chip` | 23:00 | 要當日日 K（20:02 前已齊）與當日籌碼（22:00 採集）；12-03 那輪 11 檔都分析到 |
+| `sr_evaluation` | 22:30（live 停用） | 跟這次無關 |
+| 清晨的主檔同步、公司行動、終止上市對帳、自動重跑 | 06:30～08:45 | 自動重跑只管早上兩支 |
+| `deploy.sh` 的 `DEPLOY_WINDOWS` | `1-5 1512-1550 1850 after_close` | 恢復期限 18:50 原本保護 19:00 的 SR 分析；現在晚上第一支是 19:30 的日 K 維護，18:50 只是更保守。第二段最晚可停機的時點由時段結束決定（15:50:52），⛔ 不受影響。⛔ 不改 `deploy.sh` |
+
+* ⚠️ 仍然只是時間錯開、⛔ 沒有先後鎖：日 K 維護拖過 20:30 時，還沒補到的標的照樣跳過，由 23:00 那輪補上（使用者選 1 時接受；改成「日 K 維護結束後接著跑」要改程式，⛔ 不在本案）。
+* 自選股被評估池判成不合格（`evaluation-universe-selection-plan.md`「watchlist 的分級保留」）時，日 K 維護⛔ 不會補它——T-093 之前就是這樣，照實記錄。
+* 連帶的時段：重的作業的晚間起點從 20:00 改成 **20:35**（`sr_analysis` 會用 python-server），要確認日 K 維護、缺漏偵測與 `sr_analysis` 三筆都已結束；
+  改排程時刻的禁止時段從平日 15:50～20:05 改成 **15:50～20:40**（`development-workflow.md`）。
+
+### 11.3 受影響的檔案
+
+* 設定：`backend/config.yaml`、`backend/internal/config/config.go`（`SetDefault` 與註解）、`.env.example`、`docker-compose.dev.yml`；`scripts/test-deploy-sh.sh` 的 env_file 解析預期。
+* 只改註解：Go（`analysis/event_timeline.go`、`api/handler/scheduler.go`、`scheduler/scheduler.go` 三處，兩輪相隔改成兩個半小時）、前端（`lib/api/scheduler.ts`、`lib/utils/chipFreshness.ts`、`routes/Scheduler.svelte`）。
+* 文件：`architecture.md`（批次需求表、production 分析、時刻表、新增「為什麼 SR 分析排在日 K 維護之後」、兩輪共用所有權的相隔時間）、`api-reference.md`、`sr-zone-scoring.md`、
+  `development-workflow.md`（只改 live 的環境變數、禁止時段、重的作業的時段、python-server 依賴）、`evaluation-universe-selection-plan.md`、`issue.md` I-142、`todo.md` T-093。
+
+### 11.4 live 切換（A'：只改 `.env` 一行、只重建 backend；指令另給，專人執行）
+
+照第四節 A 的步驟，差別只有一個鍵：
+1. 唯讀前置（指令自動判斷，不成立就停）：時刻在下面的窗口內；`job_runs` ⛔ 沒有 `running`；backend 容器的 image 等於 `stock_trading-backend` tag；`SR_ANALYSIS_CRON` 在 `.env` 剛好 1 行、目前是 `0 19 * * 1-5`；
+   記下其餘排程鍵與其餘整份 env 的 sha256（⛔ 不印值）。
+2. 備份 `.env` 成 `.env.bak-日期時間`（已存在就停）→ **只換引號裡的值、保留行尾註解**（v1.3 A 的缺陷）→ 核對新值、權限 600、除了這一行其餘跟備份相同。
+3. 緊接在重建之前再查一次時段與 `running` → 只重建 backend。
+4. 重建後：image 不變；容器的 `SR_ANALYSIS_CRON` 是 `30 20 * * 1-5`；其餘排程鍵與其餘 env 的 sha256 跟切換前相同；`cron register failed` 0；`/health` 正常。
+
+**窗口**：平日 14:05～14:50、15:12～15:50（後者要當天 `daily_close`、`sr_zone_verify` 已成功）——當天 19:00 還沒觸發，改完只在 20:30 跑一次；或平日 23:20 之後到隔天 06:20、週末（避開 06:30、07:00）——隔天才照新時刻。
+⛔ 不在平日 18:50～20:40 之間切換；萬一非做不可，照第五節逐支判定（`sr_analysis` 舊 19:00／新 20:30，`evaluation_universe_sync` ⛔ 不變）。
+**失敗與回滾**：照第四節失敗表的 A 列（重建前只還原 `.env`；重建後不符就還原 `.env` 再只重建一次）；事後要退回 19:00 也在上面的窗口內照同樣步驟。
+**repo 預設**跟下一次一般部署（`./deploy.sh`）上線；live 的時刻只由 `.env` 決定，⛔ 不等部署。
+
+### 11.5 驗證
+
+* dev：`backend/scripts/test.sh`、`scripts/test-deploy-sh.sh`、`frontend/scripts/test.sh`（只改註解，`dist` 應該⛔ 沒有變）；四處預設一致；dev backend 起來時容器的設定是新值、`cron register failed` 0；`check-doc-refs` 0 問題。
+* live，切換後的第一個交易日（20:40 之後查）：
+  * `sr_analysis` 在 20:30:0x 開始、已結束；當天 15:05～20:29 只有 15:00 收盤批次與 19:30 的日 K 維護、缺漏偵測；
+  * 日 K 維護在 20:30 之前結束；
+  * `sr analysis done` 的 `analyzed` 等於自選清單裡 20:30 時已有當日日 K 的檔數（11 檔都有就是 11）、`failed` 0；被跳過的只能是 20:30 時還⛔ 沒有當日日 K 的標的（用日 K 的 `created_at` 對照）；
+  * 22:00、23:00 照常，`cron register failed` 0。
+* 通過後：T-076 移除 ⑤、本案進收斂（第九節的歸檔位置加上 `architecture.md`「為什麼 SR 分析排在日 K 維護之後」）。
+
+### 11.6 實作紀錄（2026-12-04，`init` 工作區、未 commit）
+
+* repo 照 11.3 改完；四處預設一致（`config.yaml`、`config.go`、`.env.example`、`docker-compose.dev.yml` 都是 `30 20 * * 1-5`）。
+* `backend/scripts/test.sh` 全過；`scripts/test-deploy-sh.sh` 通過 407、失敗 0；`frontend/scripts/test.sh`：`svelte-check` 0／0、vitest 29 個檔 267 項全過、`dist` ⛔ 沒有變（只改註解）。
+* dev 實跑：重新 build dev backend、`SR_ANALYSIS_ENABLED=true`、`EVALUATION_UNIVERSE_ENABLED=true` 啟動；容器的 `SR_ANALYSIS_CRON=30 20 * * 1-5`、`EVALUATION_UNIVERSE_CRON=30 19 * * 1-5`、
+  `SR_ANALYSIS_CHIP_CRON=0 23 * * 1-5`；log 有 `scheduler started`、`cron register failed` 0；`-check-config` `config ok`。驗完 backend 改回預設（兩個開關 `false`）、dev stack 停回原狀。
+* `check-doc-refs` 0 問題；`git diff --check` 通過。
+* live 切換腳本 `t093v14_switch.sh`（repo 外 `~/t093_v14/`，sha256 `6190c052…`）：用假 docker 跑過 18 種情況——三個平日窗口與週末放行；15:30 收盤批次未成功、19:00、週末 07:00、
+  `running`、重建前第二次檢查出現 `running`（還原 `.env`、⛔ 沒有重建）、image 不等於 tag、容器已是新值、`.env` 沒有引號，都在動 `.env` 之前或重建之前停下；
+  重建失敗、`/health` 不正常、`cron register failed`、重建後 image 不同，都還原 `.env` 再只重建一次；雙引號帶行尾註解與單引號沒有註解兩種寫法都只換值。
+
 
 ## 版本紀錄
 
@@ -260,3 +346,4 @@ A 只重建 backend、⛔ 不 build，從最後一次檢查到停機只有幾秒
 | v1.3（複審通過） | 2026-12-02 | 複審通過，可進實作；標題的版本號更正為 v1.3 |
 | v1.3（實作） | 2026-12-02 | 第十節記實作與 dev 驗證；三個偏差（Go 註解、兩份文件、前端 dist） |
 | v1.3（B） | 2026-12-03 | 第十節記 B：12-03 14:24 一般部署，兩個 CRON 與 `.env` 的鍵⛔ 沒有變 |
+| v1.4 | 2026-12-04 | 12-03 觸發驗收⛔ 不通過（19:00 那輪 4 檔沒有當日日 K）；使用者裁決 `sr_analysis` 改 20:30、其他排程⛔ 不動；第三節標出 v1.3 的錯誤假設，新增第十一節（原因、切換、驗收） |

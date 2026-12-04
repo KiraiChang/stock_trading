@@ -106,11 +106,11 @@
 | 建立日期 | 2026-12-02（2026-12-03 擴大範圍） |
 | 來源 | T-093 計畫書 review（2026-12-02）：`deploy.sh` 在 build 之後、`down` 之前只複查回測，⛔ 不複查時段與執行中的排程，而 build 的耗時沒有上限；使用者 2026-12-02 要求立案。2026-12-03 使用者要求把每次部署都手寫的檢查（部署前的閘門、回滾前的核對、部署後的驗證）併進本筆，改由 `deploy.sh` 自己做 |
 
-### T-093：平日 14:00～18:00 移出批次（SR 分析 19:00、日 K 維護 19:30），repo 晚間預設對齊 live
+### T-093：平日 14:00～18:00 移出批次（日 K 維護 19:30、SR 分析 20:30），repo 晚間預設對齊 live
 
 | 欄位 | 內容 |
 |---|---|
-| 狀態 | 規劃中：計畫書 [`docs/plans/t093-weekday-afternoon-batch-shift.md`](./plans/t093-weekday-afternoon-batch-shift.md) v1.3（三輪 review 通過）；2026-12-02 repo 已實作、dev 驗證通過；同日 17:36 live `.env` 已切換（使用者裁決在禁止時段切換），待觸發驗收與新 image |
+| 狀態 | 進行中：計畫書 [`docs/plans/t093-weekday-afternoon-batch-shift.md`](./plans/t093-weekday-afternoon-batch-shift.md) v1.4——v1.3（三輪 review 通過）2026-12-02 實作、live `.env` 切換、12-03 隨一般部署上新 image；12-03 觸發驗收⛔ 不通過（19:00 的 `sr_analysis` 有 4 檔還沒有當日日 K），2026-12-04 使用者裁決 `sr_analysis` 改 20:30（repo 已改、待 review），待 live 切換與觸發驗收 |
 
 ### T-091：盤中逐檔存證保存每輪評估實際讀到的最後一根 1 分 K（I-140 的精確重播要用）
 

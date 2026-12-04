@@ -6,11 +6,11 @@ import { taipeiDateOf } from './date'
  * 判讀規則與同日兩輪的欄位差異見
  * `docs/sr-zone-scoring.md`「`trade_date`：這份籌碼是哪一天的」。
  *
- * **為什麼需要**：SR 分析排程一天跑兩輪（預設 19:00／23:00），兩輪站在**同一根 K 棒**上——
+ * **為什麼需要**：SR 分析排程一天跑兩輪（預設 20:30／23:00），兩輪站在**同一根 K 棒**上——
  * `analyzed_at` 與 `current_price` 完全相同，差別只在籌碼，而 Chip 佔 `trading_score`
  * 的 15%。少了這個標示，歷史清單上會出現兩列看起來一模一樣、分數卻不同的紀錄。
  *
- * FinMind 的法人／融資券晚間才發布，所以 19:00 那輪拿到的必然是前一日籌碼。
+ * FinMind 的法人／融資券晚間才發布，所以 20:30 那輪拿到的必然是前一日籌碼。
  */
 export interface ChipFreshness {
   label: string

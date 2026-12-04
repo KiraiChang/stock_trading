@@ -145,12 +145,13 @@ chip:
 # 走的是與使用者手動分析**同一條**帶身分追蹤的路徑（會寫 zone_uid）。
 #
 # 兩個 cron 是刻意的：SR 分析吃籌碼（trading_score 的 Chip 佔 15%），而籌碼要晚間才發布。
-#   cron      19:00 → 當日 K 棒 ＋ 前一日籌碼（收盤後的第一份；T-093 起從 17:00 移到 19:00，平日 14:00～18:00 不排批次）
+#   cron      20:30 → 當日 K 棒 ＋ 前一日籌碼（收盤後的第一份；T-093 起從 17:00 移到 20:30，平日 14:00～18:00 不排批次）
+#             ⚠️ 要晚於 evaluation_universe（19:30）：15:00 的收盤批次拿不到上游晚發布的當日日 K（每天 4～7 檔），由 19:30 的日 K 維護補上（T-093 v1.4）
 #   chip_cron 23:00 → 當日 K 棒 ＋ 當日籌碼（晚於 22:00 的 chip sync 1 小時；T-093 起跟 live 相同）
 # 兩輪都會跳過「最新 K 棒不是今天」的標的；chip_cron 那輪額外跳過「籌碼不是今天」的標的。
 sr_analysis:
   enabled: false                 # 環境變數：SR_ANALYSIS_ENABLED
-  cron: "0 19 * * 1-5"           # 環境變數：SR_ANALYSIS_CRON，台北時區
+  cron: "30 20 * * 1-5"          # 環境變數：SR_ANALYSIS_CRON，台北時區
   chip_cron: "0 23 * * 1-5"      # 環境變數：SR_ANALYSIS_CHIP_CRON，台北時區
   timeframe: "1d"                # 環境變數：SR_ANALYSIS_TIMEFRAME
   limit: 400                     # 環境變數：SR_ANALYSIS_LIMIT，抓取的歷史 K 棒根數
@@ -195,9 +196,9 @@ sr_evaluation:
 evaluation_universe:
   enabled: false                 # 環境變數：EVALUATION_UNIVERSE_ENABLED
   cron: "30 19 * * 1-5"          # 環境變數：EVALUATION_UNIVERSE_CRON，台北時區。
-                                 # 選 19:30（T-093，原 16:00）：晚於 daily_close（15:00 已確認 FinMind 當日日K已發布，
-                                 # 14:00 曾抓到 count=0）、排在 19:00 的 SR 分析之後；約 26 分鐘＋缺漏偵測，
-                                 # 最晚約 20:02 結束，離 22:00 籌碼採集約 2 小時，不搶 FinMind 的請求額度。
+                                 # 選 19:30（T-093，原 16:00）：晚於 daily_close（15:00；14:00 曾抓到 count=0，
+                                 # 15:00 仍有部分自選股的當日日K要靠這一輪補）；約 26 分鐘＋缺漏偵測，最晚約 20:02 結束，
+                                 # 早於 20:30 的 SR 分析（T-093 v1.4），離 22:00 籌碼採集約 2 小時，不搶 FinMind 的請求額度。
   days: 10                       # 環境變數：EVALUATION_UNIVERSE_DAYS，往前幾個日曆天。
                                  # 10 而非 5 是為了容忍連假；成本與天數無關（1 request/檔）。
 

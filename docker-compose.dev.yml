@@ -88,7 +88,8 @@ services:
       FUGLE_API_KEY: ${FUGLE_API_KEY:-YOUR_FUGLE_API_KEY}
       # 評估標的池的每日日 K 維護（T-040 Step 5）。**預設關閉**：一次會對整個池
       # （實測 131 檔）各發一個 FinMind 請求，5 req/min 下約 27 分鐘。
-      # 19:30（T-093，原 16:00）晚於 daily_close（15:00）與 19:00 的 SR 分析，離 22:00 籌碼採集
+      # 19:30（T-093，原 16:00）晚於 daily_close（15:00），早於 20:30 的 SR 分析（它要用這輪補上的
+      # 晚發布日 K，T-093 v1.4），離 22:00 籌碼採集
       # 約 2 小時。這個池只維護日 K，不進盤中掃描、籌碼同步、signal 或 SR 分析。
       EVALUATION_UNIVERSE_ENABLED: ${EVALUATION_UNIVERSE_ENABLED:-false}
       EVALUATION_UNIVERSE_CRON: ${EVALUATION_UNIVERSE_CRON:-30 19 * * 1-5}
@@ -111,10 +112,10 @@ services:
       # 驗證母體的唯一來源（todo.md T-049 前置①），開了就會每天累積分析。
       # ⚠️ 2026-09-01 移除此處對 I-074 的引用——decision replay 讀 candles，
       # 不讀 stock_sr_zone_analyses。
-      # 兩個 cron 是刻意的：19:00 那輪拿不到當日籌碼（FinMind 晚間才發布），
+      # 兩個 cron 是刻意的：20:30 那輪拿不到當日籌碼（FinMind 晚間才發布；要晚於 19:30 的日 K 維護），
       # 23:00 那輪晚於 chip sync（22:00）1 小時（T-093 起兩輪與 chip sync 的預設都跟 live 相同）。
       SR_ANALYSIS_ENABLED: ${SR_ANALYSIS_ENABLED:-false}
-      SR_ANALYSIS_CRON: ${SR_ANALYSIS_CRON:-0 19 * * 1-5}
+      SR_ANALYSIS_CRON: ${SR_ANALYSIS_CRON:-30 20 * * 1-5}
       SR_ANALYSIS_CHIP_CRON: ${SR_ANALYSIS_CHIP_CRON:-0 23 * * 1-5}
       SR_ANALYSIS_TIMEFRAME: ${SR_ANALYSIS_TIMEFRAME:-1d}
       SR_ANALYSIS_LIMIT: ${SR_ANALYSIS_LIMIT:-400}

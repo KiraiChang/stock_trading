@@ -165,7 +165,7 @@ var jobStaleThreshold = map[string]time.Duration{
 	// 預設關閉；未註冊時 GetStatus 回 disabled 而不套用門檻——那正是「關閉」與
 	// 「該跑卻沒跑」要分得開的原因。
 	"candle_gap_detection": 80 * time.Hour,
-	// SR 分析排程平日各跑一次（預設 19:00 / 23:00），跨週末同樣取 80 小時。
+	// SR 分析排程平日各跑一次（預設 20:30 / 23:00），跨週末同樣取 80 小時。
 	// 預設關閉，未註冊時 GetStatus 回 disabled 而不套用門檻。
 	"sr_analysis":      80 * time.Hour,
 	"sr_analysis_chip": 80 * time.Hour,

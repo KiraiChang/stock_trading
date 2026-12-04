@@ -186,7 +186,8 @@ type SREvaluationConfig struct {
 // **兩個 cron 是刻意的，不是重複。** SR 分析吃籌碼（trading_score 的 Chip 佔 15%），
 // 而 FinMind 的法人／融資券要晚間才發布（chip.sync.cron 預設 22:00）：
 //
-//   - Cron（預設 19:00）：當日 K 棒 ＋ **前一日**籌碼。收盤後的第一份分析（T-093：平日 14:00～18:00 不排批次）。
+//   - Cron（預設 20:30）：當日 K 棒 ＋ **前一日**籌碼。收盤後的第一份分析（T-093：平日 14:00～18:00 不排批次）。
+//     要晚於 evaluation_universe（19:30）：15:00 的收盤批次拿不到上游晚發布的當日日 K（每天 4～7 檔），由 19:30 的日 K 維護補上（T-093 v1.4）。
 //   - ChipCron（預設 23:00）：當日 K 棒 ＋ **當日**籌碼。晚於籌碼採集 1 小時。
 //
 // 兩輪各自有前置檢查，不符就跳過該檔而不是失敗；ChipCron 那輪額外要求籌碼
@@ -240,8 +241,8 @@ type SRZoneVerifyConfig struct {
 // 在 5 req/min 的節流下約 26 分鐘。不該讓它預設開著，比照 sr_evaluation 的處理。
 type EvaluationUniverseConfig struct {
 	Enabled bool `mapstructure:"enabled"`
-	// Cron 為每日維護時間（台北時區）。預設 19:30（T-093，原 16:00）：晚於 daily_close（15:00，已確認
-	// FinMind 當日日 K 已發布——14:00 曾抓到 count=0）與 19:00 的 SR 分析；連同缺漏偵測最晚約 20:02 結束，
+	// Cron 為每日維護時間（台北時區）。預設 19:30（T-093，原 16:00）：晚於 daily_close（15:00；14:00 曾抓到 count=0，
+	// 但 15:00 仍有部分標的拿不到，靠這一輪補）；連同缺漏偵測最晚約 20:02 結束，20:30 的 SR 分析要用它補上的日 K，
 	// 離 22:00 的籌碼採集約 2 小時，⛔ 不搶 FinMind 的請求額度。
 	Cron string `mapstructure:"cron"`
 	// Days 為每次回補往前幾個**日曆天**。10 而非 5 是為了容忍連假與國定假日；
@@ -437,9 +438,9 @@ func Load() (*Config, error) {
 	viper.SetDefault("candle_gap_detection.calendar_ttl_hours", 24)
 	viper.SetDefault("candle_gap_detection.breaker_failures", 5)
 	viper.SetDefault("candle_gap_detection.breaker_cooldown_min", 60)
-	// 兩輪都預設關閉。19:00 那輪拿不到當日籌碼，23:00 那輪晚於 chip sync（22:00）1 小時。
+	// 兩輪都預設關閉。20:30 那輪拿不到當日籌碼（要晚於 19:30 的日 K 維護），23:00 那輪晚於 chip sync（22:00）1 小時。
 	viper.SetDefault("sr_analysis.enabled", false)
-	viper.SetDefault("sr_analysis.cron", "0 19 * * 1-5")
+	viper.SetDefault("sr_analysis.cron", "30 20 * * 1-5")
 	viper.SetDefault("sr_analysis.chip_cron", "0 23 * * 1-5")
 	viper.SetDefault("sr_analysis.timeframe", "1d")
 	viper.SetDefault("sr_analysis.limit", 400)

@@ -2190,7 +2190,7 @@ want = {
     # config 的輸出把 $ 寫成 $$；container 拿到的是一個 $（2026-11-16 實測）
     "T_SQ": "a$$b#c d", "T_UNQ": "abc", "T_UNQ2": "abc#kept", "T_DQ": "x#y", "T_SPACE": "  lead", "T_TRIM": "trail",
     # T-093：四個晚間排程的 cron（.env.example 的值）
-    "EVALUATION_UNIVERSE_CRON": "30 19 * * 1-5", "SR_ANALYSIS_CRON": "0 19 * * 1-5",
+    "EVALUATION_UNIVERSE_CRON": "30 19 * * 1-5", "SR_ANALYSIS_CRON": "30 20 * * 1-5",
     "CHIP_SYNC_CRON": "0 22 * * 1-5", "SR_ANALYSIS_CHIP_CRON": "0 23 * * 1-5", "CORPORATE_ACTION_CRON": "30 6 * * 1-5",
     "DELISTING_URL": "https://www.twse.com.tw/rwd/zh/company/suspendListing?response=csv",
     "JOB_RETRY_ENABLED": "false", "JOB_RETRY_CUTOFF": "08:45", "FINMIND_API_KEY": "",

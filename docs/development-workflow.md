@@ -114,7 +114,7 @@ RACE=1 TEST_FLAGS="-run TestFoo -count=1 -v" backend/scripts/test.sh ./internal/
 **誰跑、什麼時候跑**（2026-11-02 起的做法）：Claude 在跑、live 也在跑時，白天的 MemAvailable
 約 530～680 MB（2026-11-02 盤點），到不了 850MB。所以 `RACE=1` 由**使用者在結束 Claude 之後**自己的終端機執行——Claude 的
 280～400 MB 空出來、dev stack 停著，MemAvailable 約 900 MB（2026-11-02 實測 940 MB，三個步驟都沒被砍）。
-時段避開 live 的批次（T-093 起；時刻表見 `architecture.md`「平日收盤後批次的時間」）：平日 15:05～18:55（開始前確認當天的 `daily_close`、`sr_zone_verify` 已結束、`job_runs` ⛔ 沒有 `running`，預計 18:55 前結束）；平日 **20:00 是最早的檢查時間、⛔ 不是安全起點**——日 K 維護最長約 26.5 分鐘，尾端的缺漏偵測另有 5 分鐘的預算，要確認當天的 `evaluation_universe_sync` 與 `candle_gap_detection` 兩筆都已結束、`job_runs` ⛔ 沒有 `running` 才開始，預計 21:55 前結束；或週末（避開每天 06:30、07:00）。Claude 先把指令寫成 repo 外的暫存腳本
+時段避開 live 的批次（T-093 起；時刻表見 `architecture.md`「平日收盤後批次的時間」）：平日 15:05～18:55（開始前確認當天的 `daily_close`、`sr_zone_verify` 已結束、`job_runs` ⛔ 沒有 `running`，預計 18:55 前結束）；平日 **20:35 是最早的檢查時間、⛔ 不是安全起點**——日 K 維護最長約 26.5 分鐘，尾端的缺漏偵測另有 5 分鐘的預算，20:30 的 `sr_analysis` 會用 python-server（約 1.5 分鐘），要確認當天的 `evaluation_universe_sync`、`candle_gap_detection` 與 `sr_analysis` 三筆都已結束、`job_runs` ⛔ 沒有 `running` 才開始，預計 21:55 前結束；或週末（避開每天 06:30、07:00）。Claude 先把指令寫成 repo 外的暫存腳本
 （輸出與 exit code 寫進 `~/.cache/stock_trading/race-logs/<日期>/`），使用者執行完再開新的 session
 讀 log 判讀。腳本的寫法見下方「重的步驟與 Claude session」。一次只跑一個套件，例如
 `./internal/scheduler/...` 跑完再跑 `./internal/api/handler/`（race 的 compile 結果留在 repo 外的
@@ -963,7 +963,7 @@ Redis 卻從 11-02 17:39 停用到 11-03 10:58 才在下一次重啟時恢復。
 
 ### 只改 live 的環境變數：只重建 backend，⛔ 不跑 live 的 `deploy.sh`
 
-2026-10-28 晚間兩輪後移時用過的做法（原記於 `todo.md` T-075，已於 2026-11-03 收斂）；2026-12-02 T-093 把 `sr_analysis`、`evaluation_universe_sync` 移到 19:00／19:30 也走這條路（時刻表見 `architecture.md`「平日收盤後批次的時間」）。
+2026-10-28 晚間兩輪後移時用過的做法（原記於 `todo.md` T-075，已於 2026-11-03 收斂）；2026-12-02 T-093 把 `sr_analysis`、`evaluation_universe_sync` 移到 19:00／19:30、2026-12-04 再把 `sr_analysis` 移到 20:30（T-093 v1.4）也走這條路（時刻表見 `architecture.md`「平日收盤後批次的時間」）。
 適用於 **image 不變、只改環境變數**（例如排程時間）；要改程式就要 build 新 image，⛔ 不適用。
 
 - ⛔ **不跑 live 的 `deploy.sh`**：它會 `git pull`、`down`、`up --build -d`，等於整套停下、拉最新程式重新 build。
@@ -988,7 +988,7 @@ Redis 卻從 11-02 17:39 停用到 11-03 10:58 才在下一次重啟時恢復。
 - **改排程時刻（`*_CRON`）之後要同步 `deploy.sh` 的 `DEPLOY_WINDOWS`**（T-094）：可部署時段與恢復期限要避開新的觸發時刻（下一個排程之前），⛔ 不然部署閘門會放行到排程中間。
 - **改排程時刻（`*_CRON`）時的切換窗口與漏跑**（T-093）：
   - **可以切換或還原的時刻**（同時滿足上面的條件）：平日 14:05～14:50、15:12～15:50（後者要當天的 `daily_close`、`sr_zone_verify` 已成功）——當天的舊時刻還沒觸發，
-    改完只照新時刻跑一次；或平日 23:20 之後到隔天 06:20、週末——隔天才照新時刻。⛔ 不在平日 15:50～20:05 之間改（舊時刻可能已經跑過、新時刻又會再跑，或當天整輪漏掉）。
+    改完只照新時刻跑一次；或平日 23:20 之後到隔天 06:20、週末——隔天才照新時刻。⛔ 不在平日 15:50～20:40 之間改（舊時刻可能已經跑過、新時刻又會再跑，或當天整輪漏掉；20:40 是 20:30 `sr_analysis` 之後 10 分鐘）。
   - **逐支判定**（每次改完、backend 重建好之後，每一支各自判斷）：設 T 是**目前生效的 cron** 下這一支當天的觸發時刻、t 是重建好的時刻。
     t < T：當天還會觸發，⛔ 不用補（若當天已在另一個時刻跑過就是重跑：`sr_analysis` 以「已分析過今日 K 棒」全部跳過，`evaluation_universe_sync` 多數標的以「今天已有日 K」跳過，無害）。
     t ≥ T：看當天這一支的 `job_runs`——沒有紀錄、`partial`、`failed`、`aborted` → 手動補跑一次（兩支都會跳過已完成的部分；補跑仍不成就停下查明，⛔ 不再重試）；
@@ -1455,7 +1455,7 @@ docker exec stock_trading-python-server-1 sh -c \
 **2026-09-10 實測**：live 的 108 個 `.py` 與 `0c2fd75` **逐檔完全相同**（image 建於
 2026-09-08 07:13 UTC）。中間的 commit 只動 docs，所以一路對到 `cdf29b5`（09-03）都一致。
 
-⚠️ **哪些 job 依賴 python-server**：`sr_analysis`（19:00／23:00 兩輪）經
+⚠️ **哪些 job 依賴 python-server**：`sr_analysis`（20:30／23:00 兩輪）經
 `SRZoneHandler.RunAnalysis` → `analysis.Client` → `POST /sr-zones`；`sr_evaluation` 經
 `analysisClient.RunSREvaluation`。python-worker 另外輪詢 `backtest_jobs`。
 **重啟 python 服務會讓這幾條在窗口內失敗**，重啟後第一個 `/sr-zones` 還要付一次
@@ -3334,7 +3334,7 @@ I-133 的內容是：rootless Docker 下帶 `--user` 會寫不進 cache，改成
 
   停機前跑一次、復原後再跑一次比對即可。**金鑰只確認「有沒有設定」，不要印出內容。**
 - **停 live 會讓那段時間的排程整段不執行**（沒有補跑機制）。動手前先看今晚還有哪些
-  cron：`daily_close` 15:00、`sr_analysis` 19:00、`evaluation_universe_sync` 19:30、`chip_sync` 22:00、
+  cron：`daily_close` 15:00、`evaluation_universe_sync` 19:30、`sr_analysis` 20:30、`chip_sync` 22:00、
   `sr_analysis` chip 輪 23:00（見 `architecture.md`「平日收盤後批次的時間」）、`sr_evaluation` 22:30（live 停用）。
   以 live 容器的排程鍵為準（只看 `*_CRON`／`*_ENABLED`，⛔ 不印其他環境變數）。
   挑窗口時把復原時間也算進去。

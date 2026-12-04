@@ -27,6 +27,9 @@ func (noAnchorSignals) Insert(context.Context, *store.Signal) error { return nil
 func (noAnchorSignals) GetBySymbol(context.Context, string, int) ([]store.Signal, error) {
 	return nil, nil
 }
+func (noAnchorSignals) ListForDedup(context.Context, string, string, string, time.Time, time.Time) ([]store.Signal, error) {
+	return nil, nil
+}
 func (noAnchorSignals) LatestBySymbolTypeTimeframe(context.Context, string, string, string) (*store.Signal, error) {
 	return nil, nil
 }

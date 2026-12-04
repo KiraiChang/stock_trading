@@ -70,6 +70,22 @@ func (d *dedupSignalRepo) GetBySymbol(_ context.Context, _ string, limit int) ([
 	return out, nil
 }
 
+// ListForDedup 比照真實 repo：同一檔、同類型、同方向、from < ts ≤ to（依實際時刻），⛔ 沒有筆數上限，最新在前（I-142）。
+func (d *dedupSignalRepo) ListForDedup(_ context.Context, symbol, signalType, direction string, from, to time.Time) ([]store.Signal, error) {
+	if d.getErr != nil {
+		return nil, d.getErr
+	}
+	var out []store.Signal
+	for i := len(d.inserted) - 1; i >= 0; i-- {
+		s := d.inserted[i]
+		if s.Symbol == symbol && s.SignalType == signalType && s.Direction == direction &&
+			s.Timestamp.After(from) && !s.Timestamp.After(to) {
+			out = append(out, s)
+		}
+	}
+	return out, nil
+}
+
 // LatestBySymbolTypeTimeframe 比照真實 repo：同一類型、同一時間框架（NULL ⛔ 不算）created_at 最新的一列，同一秒取較晚寫入的。
 // latestHook 在查詢途中執行（I-140：模擬 DB 查詢橫跨到期秒）。
 func (d *dedupSignalRepo) LatestBySymbolTypeTimeframe(_ context.Context, symbol, signalType, timeframe string) (*store.Signal, error) {

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/trading/backend/internal/scheduler"
+	"github.com/trading/backend/internal/signal"
 	"github.com/trading/backend/internal/store"
 	"github.com/trading/backend/pkg/timeutil"
 )
@@ -68,13 +69,52 @@ type attribution struct {
 	notes  []string                // 來源不明、多重配對、signal_sent 卻沒有配對到的
 }
 
+// createdLowerBound 是「這一次評估寫入的 created_at」最早可能的值。
+// **只對整秒落盤的列放寬**（I-140 起由程式寫入、截到整秒）：那種列的下界是 data_at 截到整秒；
+// 有小數秒的舊列（DB 預設值寫入）照舊用 data_at——否則 .100 寫入、data_at 是 .200 的舊列也會被當成本輪的候選（I-142 複審 P2）。
+func createdLowerBound(created, dataAt time.Time) time.Time {
+	if created.Nanosecond() == 0 {
+		return dataAt.Truncate(time.Second)
+	}
+	return dataAt
+}
+
+// persistEvidence 是盤中存證對「這一次評估有沒有寫進 signals」能說到什麼程度。
+type persistEvidence int
+
+const (
+	persistNone      persistEvidence = iota // ⛔ 沒有寫入：沒送出，或 degraded 且唯一的降級是寫入失敗
+	persistConfirmed                        // signal_sent：送出而且沒有任何降級，一定已落盤
+	persistUnknown                          // degraded、但存證⛔ 不能證明有沒有落盤
+)
+
+// evalPersistEvidence：eval_cause 只存「依階段名稱排序的第一個」降級階段（FirstStageError），
+// 寫入失敗（signal_persist_failed）排在 dedup_degraded、queue_failed 之後。所以：
+//   - eval_cause 是 signal_persist_failed：它排最後還是第一個，代表唯一的降級就是寫入失敗——⛔ 沒落盤；
+//   - eval_cause 是別的階段：寫入可能成功、也可能同時失敗（例如寫入和入列都失敗，存證只留 queue_failed），
+//     ⛔ 沒有逐檔落盤的證據，配對到的那一筆⛔ 不能當成這次評估寫的（I-142 複審 P2：可能是同一秒的手動訊號）。
+func evalPersistEvidence(e Eval) persistEvidence {
+	switch {
+	case e.EvalStatus == "signal_sent":
+		return persistConfirmed
+	case e.EvalStatus == "degraded" && e.EvalCause != string(signal.StageSignalPersistFailed):
+		return persistUnknown
+	}
+	return persistNone
+}
+
 // attribute 把 live 的每一筆訊號歸到「盤中評估」或「外部」。唯一配對的條件：同一檔、ts＝那一列的 last_bar_ts、
-// created_at 落在 data_at～eval_at，而且那一列是 signal_sent 或 degraded（degraded 也可能已寫入）。
+// created_at 落在 data_at～eval_at，而且那一列是 signal_sent。配對到的是「可能落盤也可能沒有」的 degraded
+// （evalPersistEvidence 是 persistUnknown）：那一筆改列來源不明（注入成外部、該檔進未確認），⛔ 不認領。
+//
+// ⚠️ **I-140 起 created_at 由程式寫入、截到整秒**（repo 的 Insert）：09:15:00.300 送出的那一筆落盤是 09:15:00，
+// 比帶小數秒的 data_at（09:15:00.200）早。下界要用 data_at 截到整秒（createdLowerBound），否則配對失敗、
+// 那一筆被當成外部訊號注入，I-142 的判重（同一根 K 棒）就會用它擋掉這一次自己的候選（I-142 實作審查 P2-1）。
 func attribute(in *Input) attribution {
 	a := attribution{origin: map[uint64]string{}, byEval: map[evalKey]*LiveSignal{}}
 	bySym := map[string][]int{}
 	for i, e := range in.Evals {
-		if e.EvalStatus == "signal_sent" || e.EvalStatus == "degraded" {
+		if evalPersistEvidence(e) != persistNone {
 			bySym[e.Symbol] = append(bySym[e.Symbol], i)
 		}
 	}
@@ -88,15 +128,20 @@ func attribute(in *Input) attribution {
 		var hits []int
 		for _, ei := range bySym[s.Symbol] {
 			e := in.Evals[ei]
-			if s.TS.Equal(e.LastBarTS) && !s.CreatedAt.Before(e.DataAt) && !s.CreatedAt.After(e.EvalAt) {
+			if s.TS.Equal(e.LastBarTS) && !s.CreatedAt.Before(createdLowerBound(s.CreatedAt, e.DataAt)) && !s.CreatedAt.After(e.EvalAt) {
 				hits = append(hits, ei)
 			}
 		}
 		switch {
-		case len(hits) == 1:
+		case len(hits) == 1 && evalPersistEvidence(in.Evals[hits[0]]) == persistConfirmed:
 			a.origin[s.ID] = OriginIntraday
 			k := in.Evals[hits[0]].key()
 			claimed[k] = append(claimed[k], s)
+		case len(hits) == 1:
+			e := in.Evals[hits[0]]
+			a.origin[s.ID] = OriginUnknown
+			a.notes = append(a.notes, fmt.Sprintf("來源不明：signal id %d %s %s ts=%s created_at=%s（唯一配對到 run %d 的 degraded（%s），存證⛔ 不能證明那一次有落盤）",
+				s.ID, s.Symbol, s.SignalType, s.TS.Format(time.RFC3339), s.CreatedAt.Format(time.RFC3339Nano), e.RunID, e.EvalCause))
 		case len(hits) == 0 && isDailyTS(s.TS):
 			a.origin[s.ID] = OriginExternalDaily
 		default:

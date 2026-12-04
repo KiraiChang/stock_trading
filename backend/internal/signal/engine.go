@@ -18,7 +18,6 @@ const (
 	chipStrengthBoost  = 1.3
 	chipStrengthReduce = 0.6
 	signalCooldown     = 15 * time.Minute
-	recentSignalLimit  = 20
 )
 
 // DedupPolicy 是盤中 1 分 K 的 SUPPORT_BOUNCE 用哪一條去重規則（I-140，docs/signal-spec.md「訊號去重」）。
@@ -147,6 +146,10 @@ func (e *Engine) EvaluateWithOptions(ctx context.Context, symbol, timeframe stri
 	if sig == nil {
 		return res, nil
 	}
+	// I-142：身分鍵用到的價位先定成兩位小數（跟 signals 的 DECIMAL(10,2) 相同）。候選、DB、Redis queue、
+	// WebSocket 都拿這個值，DB 存到的就是判重比對的值，⛔ 不再交給 DB 的捨入。
+	sig.Support = quantizePrice(sig.Support)
+	sig.Resistance = quantizePrice(sig.Resistance)
 
 	e.applyChipWeighting(ctx, symbol, sig)
 	// I-140：記下評估用的時間框架（所有類型）；B 規則的 DB 判重只看 timeframe = '1m' 的列。
@@ -259,13 +262,15 @@ func (e *Engine) EvaluateWithOptions(ctx context.Context, symbol, timeframe stri
 	return res, nil
 }
 
+// shouldSuppressDuplicate 是 A 規則的 DB 判重（I-142）：同一檔、同類型、同方向、K 棒時間落在（候選 ts − 15 分鐘, 候選 ts］
+// 的列裡，有一筆身分鍵（兩位小數的價位）跟候選相同就抑制。⛔ 沒有筆數上限——原本只看同一檔最近 20 筆，
+// 盤中訊號一多，前一天同一根日 K 的那筆就被擠出去。同一根 K 棒（ts 相同）不論隔多久送出都擋得下。
 func (e *Engine) shouldSuppressDuplicate(ctx context.Context, symbol string, sig *store.Signal) (bool, error) {
-	recent, err := e.signals.GetBySymbol(ctx, symbol, recentSignalLimit)
+	rows, err := e.signals.ListForDedup(ctx, symbol, sig.SignalType, sig.Direction, sig.Timestamp.Add(-signalCooldown), sig.Timestamp)
 	if err != nil {
 		return false, err
 	}
-
-	for _, prev := range recent {
+	for _, prev := range rows {
 		if !sameSignalIdentity(prev, sig) {
 			continue
 		}

@@ -262,8 +262,6 @@ func (r *FixedRunner) Run(ctx context.Context) error {
 			return err
 		}
 		rec := Record{Eval: e, Day: day(e.DataAt), Withhold: e.LastBarTS.IsZero() || withhold(e)}
-		histA, errHA := r.repoA.GetBySymbol(ctx, e.Symbol, 5*RecentLimit)
-		histB, errHB := r.repoB.GetBySymbol(ctx, e.Symbol, 5*RecentLimit)
 		r.candles.cutoff = e.LastBarTS
 		r.clock = e.EvalAt
 		opts := signal.EvaluateOptions{Withhold: rec.Withhold}
@@ -271,12 +269,6 @@ func (r *FixedRunner) Run(ctx context.Context) error {
 		rec.A = statusOf(resA, errA)
 		resB, errB := r.engB.EvaluateWithOptions(ctx, e.Symbol, Timeframe, opts)
 		rec.B = statusOf(resB, errB)
-		if errHA != nil {
-			rec.A.ReadErr = "判重歷史：" + errHA.Error()
-		}
-		if errHB != nil {
-			rec.B.ReadErr = "判重歷史：" + errHB.Error()
-		}
 		if needsAnchor(rec.A, rec.B) {
 			anc, err := r.repoB.LatestBySymbolTypeTimeframe(ctx, e.Symbol, "SUPPORT_BOUNCE", Timeframe)
 			switch {
@@ -290,7 +282,7 @@ func (r *FixedRunner) Run(ctx context.Context) error {
 				rec.BAnchorSupport = &v
 			}
 		}
-		markNonTarget(&rec, histA, histB, errHA == nil && errHB == nil)
+		markNonTarget(&rec)
 		r.Records = append(r.Records, rec)
 	}
 	return nil

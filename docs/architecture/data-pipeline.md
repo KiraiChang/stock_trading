@@ -199,6 +199,25 @@ postgres 短暫進入 recovery mode——都是網路波動或第三方維修造
   `intraday` 有既有的輪內批次重試（`job_retry` 的層二，重試的是 Yahoo 批次），讀不到自選清單時那一輪在抓取之前就結束、⛔ 不會重試。
 * live：2026-11-30 上版；首個完整交易日（12-01）的收盤批次、`sr_zone_verify` 與容器 log 都通過，2026-12-02 收斂。議題與計畫書原文見 `git show 79f6ef0:docs/issue.md`、`git show 79f6ef0:docs/plans/i141-watchlist-fetch-status.md`。
 
+### 收盤批次只評估當天的日 K（I-142）
+
+`daily_close`（15:00）對每一檔先抓日 K（`FetchAndStoreDaily`），**評估訊號之前**再讀一次最新的 1d K 棒，確認它是今天的（台北日期，跟 SR 分析的「最新 K 棒不是今天」同一個判斷）：
+
+| 讀到的最新 1d K 棒 | 評估 | `job_runs` |
+|---|---|---|
+| 今天 | 評估 | — |
+| 不是今天（`not_today`）、一根都沒有（`no_candle`，`sql.ErrNoRows`） | ⛔ 不評估、⛔ 不補評估（那根 K 棒由隔天 08:52 的 `pre_market` 評估） | ⛔ 不算失敗：只有它時仍是 `success`，`error` 帶 `stale_candle:N (2330:not_today, …)` |
+| 讀取故障（其他錯誤） | ⛔ 不評估 | **算失敗**：記 `evaluate_failed`，照既有規則 `partial`／`failed`（查詢故障⛔ 不能被記成收盤成功） |
+
+* **為什麼**：上游晚發布的標的（2026-12-01～12-03 每天 4～7 檔，`2330`、`3630`、`5490` 三天都在），15:00 抓完最新一根仍是前一天的，
+  `FetchAndStoreDaily` 照樣回成功（⛔ 沒有 `daily fetch failed`）。拿前一天的 K 棒評估，會重送早上 `pre_market` 已經送過的同一根 K 棒的訊號
+  （`issue.md` I-142：11-01～12-03 有 9 次）。另一個方向（15:00 送過、隔天 `pre_market` 再送同一根）由訊號判重處理（`signal-spec.md`「訊號去重」）。
+* **看得見**：每一檔都記一則 `daily close candle check`（`run_id`＝這一輪 `job_runs` 的 id、`symbol`、`latest`（讀到的 K 棒日期，讀不到就空）、`evaluate`、
+  `reason`：`today`／`not_today`／`no_candle`／`lookup_failed`）；結尾的 `daily close job completed` 帶 `stale` 檔數。
+  `job_runs.error` 的明細最多 10 檔（依代號排序）；完整的逐檔結果與 `lookup_failed` 的筆數看 log。
+* 手動端點（`POST /scheduler/daily-close/run`）走同一個函式；`pre_market` ⛔ 不加這個檢查（它本來就評估前一天收盤的 K 棒）。
+* 抓取失敗的那一檔：抓取記 `fetch_failed`（失敗）；之後讀到的若是前一天的 K 棒，另記 `stale_candle`（`symbols_failed` 是聯集，⛔ 不會重複計數）。
+
 ### 休市日的閘門（I-139）
 
 每日排程在休市日的前置條件見 [`architecture.md`](../architecture.md)「休市日的行為」。要點：

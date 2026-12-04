@@ -269,6 +269,8 @@ func main() {
 	}
 
 	sched.SetAdjuster(adjuster, cfg.CorporateAction)
+	// daily_close 評估前檢查「最新的 1d K 棒是不是今天」（I-142）。**在 Start() 之前**注入。
+	sched.SetDailyCandles(candleRepo)
 	// **必須在 sched.Start() 之前**：Start() 當下才決定要不要註冊 cron，
 	// 之後再注入不會有任何效果也不會報錯（靜默失效）。
 	sched.SetEvaluationUniverse(evaluationUniverseRepo, candleRepo, stockSymbolRepo, cfg.EvaluationUniverse)

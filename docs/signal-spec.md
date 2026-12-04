@@ -101,9 +101,17 @@ VolRatio >= 3.0
 - BREAKOUT 以 `Resistance` 作為 relevant level。
 - BREAKDOWN / SUPPORT_BOUNCE 以 `Support` 作為 relevant level。
 - VOLUME_SPIKE 不比對價位。
-- 時間：DB 判重比的是兩筆的 K 棒時間 `ts`；保留鎖（本機、Redis）從保留當下起算 15 分鐘。
-- ⚠️ 已知限制：價位量化到 1e-6，但 `signals` 只存兩位小數——DB 判重拿讀回的兩位小數跟六位小數的候選比，
-  支撐沒漂移也比不到，只剩保留鎖擋得住完全相同的價位（I-140）。實際影響：上游日 K 晚發布的標的，`daily_close` 會重送早上已經送過的同一根日 K（`issue.md` I-142）。
+- **價位用兩位小數**（I-142，2026-12）：跟 `signals.support`／`resistance` 的 `DECIMAL(10,2)` 同精度。規則是 `strconv.FormatFloat(f, 'f', 2, 64)`（依浮點的精確值取最近、剛好一半取偶數）；
+  引擎產生候選之後、判重之前，先用同一個規則把 `Support`／`Resistance` **定值**，候選、寫進 `signals` 的列、Redis queue 與 WebSocket 拿到的都是這個值，⛔ 不再交給 DB 的捨入。
+  原本是六位小數：DB 讀回只剩兩位，支撐沒漂移也比不到（I-140 記下的限制、I-142 的重送）。
+- **DB 判重查時間窗、⛔ 沒有筆數上限**（I-142）：查同一檔、同類型、同方向、K 棒時間 `ts` 落在（候選 `ts` − 15 分鐘, 候選 `ts`］的所有列，再比身分鍵。
+  原本只看同一檔最近 20 筆，盤中訊號一多，前一天同一根日 K 的那一筆就被擠出去。⛔ 不篩 `timeframe`（日 K 的 `ts` 是 00:00、盤中是 09:00～13:30，窗口⛔ 不會交錯；`timeframe` 是 NULL 的舊列也比得到）。
+  時間範圍在程式裡依實際時刻判斷（SQLite 的時間是帶時區的文字，字串比較會漏列）；PostgreSQL 另在 SQL 加時間條件縮小範圍。
+- **同一根 K 棒只送一次**：日 K 的 `ts` 相同、時間差是 0，所以⛔ 不論隔多久送出都會被擋下——15:00 `daily_close` 送過的，隔天 08:52 `pre_market` 評估同一根就不再送。
+  身分⛔ 不含籌碼：隔天早上帶了新籌碼（`chip_signal`、`strength` 不同）的版本也會被擋，籌碼的更新看 SR 分析與籌碼頁（明示接受的取捨）。
+- 時間：DB 判重比的是兩筆的 K 棒時間 `ts`；保留鎖（本機、Redis）從保留當下的**牆上時間**起算 15 分鐘。兩者不同：兩根 K 棒的 `ts` 相隔 15 分鐘以上、但送出只隔不到 15 分鐘時（例如前一根延後處理），
+  兩位小數相同就會被保留鎖擋下。上線前估算（live 2026-11-24～12-04 已落盤的盤中訊號）：兩條路徑合計多擋 SUPPORT_BOUNCE 的 3.1%（934 筆中 29 筆）、其他類型 0
+  （`docs/plans/i142-daily-close-stale-candle-and-dedup.md` 6.2；⛔ 不是上限：寫入失敗後的降級送出看不到）。
 
 **B（盤中 1 分 K 的 SUPPORT_BOUNCE，I-140）**：同一檔上一筆**已寫進 `signals`**、`timeframe = '1m'` 的 SUPPORT_BOUNCE
 **送出時間**起算 15 分鐘內，⛔ 不再送出新的 SUPPORT_BOUNCE，**⛔ 不比對支撐價位**——15 分鐘內碰到不同支撐也只提醒一次（明示接受的取捨）。

@@ -179,7 +179,7 @@ DB（signals）
 Frontend（Svelte，由 Go backend 直接 serve）
 ```
 
-收盤後 `daily_close` 會依序執行日 K 更新、日線訊號掃描、SR Zone 驗證與籌碼日結同步。
+收盤後 `daily_close` 會依序執行日 K 更新、日線訊號掃描（只掃最新 1d K 棒是今天的標的，見 `architecture/data-pipeline.md`「收盤批次只評估當天的日 K（I-142）」）、SR Zone 驗證與籌碼日結同步。
 籌碼同步由 `chip.Syncer` 寫入 institutional/margin/broker raw tables 與 `chip_scores`，
 失敗時只影響自己的 `job_runs` 紀錄，不會回滾 K 線或訊號結果。
 

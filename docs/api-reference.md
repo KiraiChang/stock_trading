@@ -886,6 +886,7 @@ SIGTERM 升級成 SIGKILL，一輪 27 分鐘的 job 等不到自己收尾。**�
 | `evaluation_universe_sync` | 池大小（135） | 不計入失敗，只記進 log 的 `skipped` |
 | `candle_gap_detection` | 本輪有效池大小 | `symbols_failed` **固定 0**；缺漏與不可用一律走 `degraded`，見下方 `partial` 的第四種成因 |
 | `sr_analysis` / `sr_analysis_chip` | watchlist 大小（11） | 同上 |
+| `daily_close` | watchlist 大小（11） | 最新 1d K 棒不是今天（或一根都沒有）的標的⛔ 不評估、⛔ 不算失敗；只有它時仍是 `success`，**`error` 也會有字**：`stale_candle:N (代號:not_today, …)`（I-142，見 `architecture/data-pipeline.md`「收盤批次只評估當天的日 K（I-142）」）。讀 K 棒的查詢故障另記 `evaluate_failed`、算失敗 |
 | `delisting_reconcile` | **本次 CSV 解析出的 distinct 代號數**（2026-09-04 實測 265） | `symbols_failed` **恆為 0**——這個 job 沒有「逐檔失敗」的概念，抓取／解析／縮水防護／依賴不成立都是**整輪** `failed` |
 
 **分母不能換成「實際處理數」**：那會讓狀態頁的數字每天浮動（11 / 10 / 11 …），

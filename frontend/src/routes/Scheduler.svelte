@@ -275,7 +275,13 @@
             </div>
 
             {#if job.error}
-              <p class="text-rise text-xs mt-3 font-mono break-all">{job.error}</p>
+              <!-- I-142：success 也可能帶 error 文字（daily_close 的 stale_candle：沒有當天日 K 而未評估的標的，⛔ 不是失敗）。
+                   成功時用一般色、標成附註，⛔ 不用失敗的紅字，免得被誤讀成失敗。 -->
+              {#if job.status === 'success'}
+                <p class="text-muted text-xs mt-3 font-mono break-all">附註：{job.error}</p>
+              {:else}
+                <p class="text-rise text-xs mt-3 font-mono break-all">{job.error}</p>
+              {/if}
             {/if}
 
             {#if job.job_name === 'daily_close'}

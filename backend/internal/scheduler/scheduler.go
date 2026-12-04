@@ -158,6 +158,9 @@ type Scheduler struct {
 	srAnalysisCfg    config.SRAnalysisConfig
 	// srAnalysisCandles 用來檢查「今天的 K 棒到了沒」。
 	srAnalysisCandles store.CandleRepo
+	// dailyCandles 是 daily_close 評估前檢查「最新的 1d K 棒是不是今天」用的（I-142）。
+	// 沒接線（nil，舊測試）時照舊評估每一檔。⛔ 不借用 srAnalysisCandles（那個只在 SR 分析開啟時才有）。
+	dailyCandles store.CandleRepo
 	// **兩個時段共用一個併發所有權**（現況規格見
 	// docs/architecture.md「SR 分析的兩個時段共用一個執行所有權」）。
 	//
@@ -711,12 +714,54 @@ func (s *Scheduler) RunDailyClose() {
 			s.log.Warn("daily fetch failed", zap.String("symbol", sym), zap.Error(err))
 			tally.addFetchFailure(sym, err)
 		}
+		if !s.dailyCloseCandleIsToday(ctx, runID, tally, sym, today) {
+			continue
+		}
 		s.evaluateSymbol(ctx, tally, sym, "1d")
 	}
 	failed := tally.failedCount()
-	s.log.Info("daily close job completed", zap.Int("symbols", len(symbols)), zap.Int("failed", failed))
+	s.log.Info("daily close job completed", zap.Int("symbols", len(symbols)), zap.Int("failed", failed),
+		zap.Int("stale", tally.staleCount()))
 	s.finishRunWithTally(ctx, runID, "daily_close", len(symbols), tally)
 	s.runDailyCloseTail(ctx)
+}
+
+// dailyCloseCandleIsToday：daily_close 評估這一檔之前，確認最新的 1d K 棒是今天的（I-142）。
+//
+// 上游晚發布的標的，15:00 抓完最新一根仍是前一天的；拿它評估會重送早上 pre_market 已經送過的同一根 K 棒的訊號。
+// 這種標的⛔ 不評估、⛔ 不補評估（那根 K 棒由隔天 08:52 的 pre_market 評估）。三種結果：
+//   - 最新一根是今天 → 評估；
+//   - 不是今天（not_today）或一根都沒有（sql.ErrNoRows → no_candle）→ ⛔ 不評估，記 staleCandle（⛔ 不算失敗）；
+//   - 其他查詢錯誤 → ⛔ 不評估，記 evaluateFailed（**算失敗**：查詢故障⛔ 不能被記成收盤成功）。
+//
+// 每一檔都記一則 `daily close candle check`（帶 run_id），上線驗收用它逐檔核對（docs/plans/i142-daily-close-stale-candle-and-dedup.md 6.3）。
+// 沒接線（dailyCandles 是 nil）時照舊評估、⛔ 不記 log。
+func (s *Scheduler) dailyCloseCandleIsToday(ctx context.Context, runID uint64, tally *jobFailureTally, symbol string, today time.Time) bool {
+	if s.dailyCandles == nil {
+		return true
+	}
+	candle, err := s.dailyCandles.GetLatest(ctx, symbol, "1d")
+	latest, reason, evaluate := "", "today", true
+	switch {
+	case errors.Is(err, sql.ErrNoRows) || (err == nil && candle == nil):
+		reason, evaluate = string(staleNoCandle), false
+		tally.addStaleCandle(symbol, staleNoCandle)
+	case err != nil:
+		reason, evaluate = "lookup_failed", false
+		s.log.Warn("daily close candle lookup failed", zap.String("symbol", symbol), zap.Error(err))
+		tally.addEvaluateFailure(symbol, err)
+	default:
+		d := taipeiDate(candle.Timestamp)
+		latest = d.Format("2006-01-02")
+		if !d.Equal(today) {
+			reason, evaluate = string(staleNotToday), false
+			tally.addStaleCandle(symbol, staleNotToday)
+		}
+	}
+	s.log.Info("daily close candle check",
+		zap.Uint64("run_id", runID), zap.String("symbol", symbol), zap.String("latest", latest),
+		zap.Bool("evaluate", evaluate), zap.String("reason", reason))
+	return evaluate
 }
 
 // runDailyCloseTail 是收盤尾端、跟當日取數無關的部分。休市日 daily_close 記 skipped 之後照樣執行（I-139）。
@@ -1658,6 +1703,9 @@ func transientOnlySymbols(failures []market.SyncFailure) []string {
 	}
 	return out
 }
+
+// SetDailyCandles 注入 daily_close 檢查當天 K 棒用的 candle repo（I-142）。在 Start() 之前呼叫。
+func (s *Scheduler) SetDailyCandles(candles store.CandleRepo) { s.dailyCandles = candles }
 
 // SetSRAnalysis 注入 SR 分析 runner 與其排程設定（現況見 docs/architecture.md「SR 分析的兩個時段共用一個執行所有權」）。
 // 未呼叫或 cfg.Enabled=false 時不註冊，行為與導入前完全相同（比照 SetEvaluationUniverse）。

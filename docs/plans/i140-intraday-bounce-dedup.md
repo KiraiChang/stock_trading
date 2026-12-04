@@ -46,6 +46,8 @@
 * **觸發**：先 `CheckBreakout`（含 BREAKOUT、BREAKDOWN、VOLUME_SPIKE），沒觸發才 `CheckSupportBounce`。支撐壓力由最近 100 根 K 棒的群集平均算出，盤中每一輪重算。
 * **判重兩層**，共用身分鍵 `signalIdentityKey`（`symbol|signal_type|direction|價位`，價位由 `canonicalPrice` 量化到 1e-6；`SUPPORT_BOUNCE` 帶 `Support`）：
   1. **DB 路徑**：`GetBySymbol` 取同一檔最近 20 筆（不分類型、不分時間框架），身分相同且 **K 棒時間** `ts` 相差未滿 15 分鐘就抑制。
+     ⚠️ **I-142（2026-12）改掉了**：改成查時間窗（同一檔、同類型、同方向、`ts` 在 15 分鐘內，⛔ 沒有筆數上限）、價位用兩位小數；
+     本計畫書裡「最近 20 筆」的邊界案例與 `explainRecent20` 已隨 I-142 移除（現況見 `signal-spec.md`「訊號去重」、`docs/plans/i142-daily-close-stale-candle-and-dedup.md`）。
      `signals.support` 在 PostgreSQL 是 `DECIMAL(10,2)`，讀回只剩兩位小數，跟六位小數的候選比——**支撐沒漂移也比不到**。DB 讀取失敗時 fail-open（標 `dedup_degraded`）。
      ⚠️ SQLite 的 `DECIMAL` 以浮點存、⛔ 不會四捨五入到兩位，同一段程式在 SQLite 上判重結果會不同（重播要注意，見 7.3）。
   2. **保留鎖**：先本機（`localReservations`，原子 reserve、重啟即失憶，到期＝本機取樣的時刻＋15 分鐘），

@@ -47,7 +47,18 @@ type jobFailureTally struct {
 	// ⛔ 不進 symbols_failed（行情與評估本身可能都成功了），但讓該輪至少收成 partial，
 	// ⛔ 不讓「整輪 success、卻缺逐檔證據」出現。
 	evidenceFailed int
+
+	// staleCandle 是 daily_close **沒有評估**的標的：最新的 1d K 棒不是今天（not_today），或一根都沒有（no_candle）（I-142）。
+	// ⛔ 不進 symbols_failed、⛔ 不讓該輪收成 partial（上游晚發布是常態），只在摘要多一段 stale_candle:N。
+	// 讀 K 棒的查詢**故障**⛔ 不算這裡，記 evaluateFailed（走 partial／failed）。
+	staleCandle map[string]reasonCode
 }
+
+// daily_close 沒有評估的原因（I-142；摘要裡的 reason code，封閉值域）。
+const (
+	staleNotToday reasonCode = "not_today"
+	staleNoCandle reasonCode = "no_candle"
+)
 
 func newJobFailureTally() *jobFailureTally {
 	return &jobFailureTally{
@@ -55,6 +66,7 @@ func newJobFailureTally() *jobFailureTally {
 		storeFailed:    map[string]reasonCode{},
 		evaluateFailed: map[string]reasonCode{},
 		degraded:       map[string]map[string]reasonCode{},
+		staleCandle:    map[string]reasonCode{},
 	}
 }
 
@@ -83,6 +95,14 @@ func (t *jobFailureTally) addEvidenceFailures(n int) {
 func (t *jobFailureTally) addEvaluateFailure(symbol string, err error) {
 	t.evaluateFailed[symbol] = safeJobErrorReason(err)
 }
+
+// addStaleCandle 記 daily_close 因為沒有當天的 K 棒而⛔ 沒有評估的標的（I-142）。
+func (t *jobFailureTally) addStaleCandle(symbol string, reason reasonCode) {
+	t.staleCandle[symbol] = reason
+}
+
+// staleCount 回傳沒有評估的檔數（I-142）。
+func (t *jobFailureTally) staleCount() int { return len(t.staleCandle) }
 
 // addDegraded 記一檔的降級：stage 名稱 → 原始 cause，內部轉成安全 reason code。
 //
@@ -120,12 +140,14 @@ func (t *jobFailureTally) failedCount() int {
 
 // summary 產生 job_runs.error 的內容。
 //
-// 格式：`fetch_failed:3 (…); store_failed:1 (…); evaluate_failed:2 (2454:numeric_overflow, 6182:insufficient_data); degraded:…; evidence_failed:N`
+// 格式：`fetch_failed:3 (…); store_failed:1 (…); evaluate_failed:2 (2454:numeric_overflow, 6182:insufficient_data); stale_candle:2 (2330:not_today, 3630:not_today); degraded:…; evidence_failed:N`
+//
+// stale_candle（I-142）⛔ 不是失敗：只有它時，該輪仍是 success，error 欄位帶這一段。
 //
 // **只含 stage、symbol 與封閉值域的 reason code**，不含任何原始錯誤文字。
 // 明細以 symbol 排序，讓同一組失敗每次產生相同字串（測試與人眼比對都需要）。
 func (t *jobFailureTally) summary() string {
-	parts := make([]string, 0, 5)
+	parts := make([]string, 0, 6)
 	if n := len(t.fetchFailed); n > 0 {
 		parts = append(parts, fmt.Sprintf("fetch_failed:%d (%s)", n, formatReasons(t.fetchFailed)))
 	}
@@ -134,6 +156,9 @@ func (t *jobFailureTally) summary() string {
 	}
 	if n := len(t.evaluateFailed); n > 0 {
 		parts = append(parts, fmt.Sprintf("evaluate_failed:%d (%s)", n, formatReasons(t.evaluateFailed)))
+	}
+	if n := len(t.staleCandle); n > 0 {
+		parts = append(parts, fmt.Sprintf("stale_candle:%d (%s)", n, formatReasons(t.staleCandle)))
 	}
 	if n := len(t.degraded); n > 0 {
 		parts = append(parts, fmt.Sprintf("degraded:%d (%s)", n, formatStageCounts(t.degraded)))

@@ -120,11 +120,12 @@ func newGuardEngine(redis emissionStore, now func() time.Time) *Engine {
 // ── 5-1 canonical identity ───────────────────────────────────────
 
 func TestSignalIdentityKeyQuantisesPriceAndPicksFieldByType(t *testing.T) {
-	t.Run("量化到 1e-6，邊界內視為同一個", func(t *testing.T) {
-		a := &store.Signal{Symbol: "2330", SignalType: "BREAKOUT", Direction: "BUY", Resistance: 100.0000001}
-		b := &store.Signal{Symbol: "2330", SignalType: "BREAKOUT", Direction: "BUY", Resistance: 100.0000002}
+	t.Run("兩位小數相同就是同一個（I-142）", func(t *testing.T) {
+		// 支撐是價位叢集的平均，通常不止兩位小數；signals 只存兩位。86.754321 寫入後讀回 86.75，要比得到。
+		a := &store.Signal{Symbol: "2330", SignalType: "BREAKOUT", Direction: "BUY", Resistance: 86.754321}
+		b := &store.Signal{Symbol: "2330", SignalType: "BREAKOUT", Direction: "BUY", Resistance: 86.75}
 		if signalIdentityKey(a) != signalIdentityKey(b) {
-			t.Errorf("1e-6 內應視為同一個：%q vs %q", signalIdentityKey(a), signalIdentityKey(b))
+			t.Errorf("兩位小數相同應視為同一個：%q vs %q", signalIdentityKey(a), signalIdentityKey(b))
 		}
 	})
 	t.Run("差異大於量化尺度就是不同訊號", func(t *testing.T) {
@@ -136,11 +137,11 @@ func TestSignalIdentityKeyQuantisesPriceAndPicksFieldByType(t *testing.T) {
 	})
 	t.Run("依型別選欄", func(t *testing.T) {
 		breakout := &store.Signal{Symbol: "2330", SignalType: "BREAKOUT", Direction: "BUY", Resistance: 105, Support: 90}
-		if got := signalIdentityKey(breakout); got != "2330|BREAKOUT|BUY|105.000000" {
+		if got := signalIdentityKey(breakout); got != "2330|BREAKOUT|BUY|105.00" {
 			t.Errorf("BREAKOUT 應取 Resistance，得到 %q", got)
 		}
 		bounce := &store.Signal{Symbol: "2330", SignalType: "SUPPORT_BOUNCE", Direction: "BUY", Resistance: 105, Support: 90}
-		if got := signalIdentityKey(bounce); got != "2330|SUPPORT_BOUNCE|BUY|90.000000" {
+		if got := signalIdentityKey(bounce); got != "2330|SUPPORT_BOUNCE|BUY|90.00" {
 			t.Errorf("SUPPORT_BOUNCE 應取 Support，得到 %q", got)
 		}
 		other := &store.Signal{Symbol: "2330", SignalType: "VOLUME_SPIKE", Direction: "BUY", Resistance: 105, Support: 90}
@@ -149,8 +150,8 @@ func TestSignalIdentityKeyQuantisesPriceAndPicksFieldByType(t *testing.T) {
 		}
 	})
 	t.Run("DB 判重與 Redis key 用同一個定義", func(t *testing.T) {
-		prev := store.Signal{Symbol: "2330", SignalType: "BREAKOUT", Direction: "BUY", Resistance: 100.0000001}
-		next := &store.Signal{Symbol: "2330", SignalType: "BREAKOUT", Direction: "BUY", Resistance: 100.0000002}
+		prev := store.Signal{Symbol: "2330", SignalType: "BREAKOUT", Direction: "BUY", Resistance: 100.00}
+		next := &store.Signal{Symbol: "2330", SignalType: "BREAKOUT", Direction: "BUY", Resistance: 100.004}
 		if !sameSignalIdentity(prev, next) {
 			t.Error("sameSignalIdentity 必須與 signalIdentityKey 同調")
 		}
@@ -173,7 +174,7 @@ func TestLocalReserveIsAtomicUnderConcurrency(t *testing.T) {
 	for i := 0; i < n; i++ {
 		go func() {
 			defer wg.Done()
-			if _, ok := e.tryReserveEmission(context.Background(), "2330|BREAKOUT|BUY|100.000000", &EvaluateResult{}); ok {
+			if _, ok := e.tryReserveEmission(context.Background(), "2330|BREAKOUT|BUY|100.00", &EvaluateResult{}); ok {
 				mu.Lock()
 				allowed++
 				mu.Unlock()
@@ -195,7 +196,7 @@ func TestRedisRecoveryDoesNotBypassLocalReservation(t *testing.T) {
 	redis := newFakeRedis()
 	redis.reserveS = &store.ReserveOutcome{Status: store.ReserveDisabled}
 	e := newGuardEngine(redis, clock)
-	id := "2330|BREAKOUT|BUY|100.000000"
+	id := "2330|BREAKOUT|BUY|100.00"
 
 	if _, ok := e.tryReserveEmission(context.Background(), id, &EvaluateResult{}); !ok {
 		t.Fatal("第一次應該放行")
@@ -320,7 +321,7 @@ func TestReleaseDoesNotDeleteReplacementToken(t *testing.T) {
 	now := time.Now()
 	redis := newFakeRedis()
 	e := newGuardEngine(redis, func() time.Time { return now })
-	const id = "2330|BREAKOUT|BUY|100.000000"
+	const id = "2330|BREAKOUT|BUY|100.00"
 	key := emissionKey(id)
 
 	oldHeld, ok := e.tryReserveEmission(ctx, id, &EvaluateResult{})

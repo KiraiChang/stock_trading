@@ -400,6 +400,10 @@ func (f *failingSignalRepo) GetBySymbol(context.Context, string, int) ([]store.S
 	return nil, nil
 }
 
+func (f *failingSignalRepo) ListForDedup(context.Context, string, string, string, time.Time, time.Time) ([]store.Signal, error) {
+	return nil, nil
+}
+
 type noopIndicatorRepo struct{ store.IndicatorRepo }
 
 func (noopIndicatorRepo) Upsert(context.Context, *store.IndicatorSnapshot) error { return nil }

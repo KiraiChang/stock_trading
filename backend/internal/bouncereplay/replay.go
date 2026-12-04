@@ -208,10 +208,7 @@ func (r *Runner) Run(ctx context.Context) error {
 			return err
 		}
 		rec := Record{Eval: e, Day: day(e.DataAt), Withhold: withhold(e), LiveSent: r.attr.byEval[e.key()]}
-		r.classify(ctx, &rec)
-		// 非目標訊號的回歸要能證實「最近 20 筆」的邊界：評估前先記下兩庫較長的歷史。
-		histA, errHA := r.repoA.GetBySymbol(ctx, e.Symbol, 5*RecentLimit)
-		histB, errHB := r.repoB.GetBySymbol(ctx, e.Symbol, 5*RecentLimit)
+		g := r.classify(ctx, &rec)
 
 		r.candles.cutoff = e.LastBarTS
 		r.clock = e.EvalAt
@@ -227,7 +224,10 @@ func (r *Runner) Run(ctx context.Context) error {
 			}
 		}
 
-		markNonTarget(&rec, histA, histB, errHA == nil && errHB == nil)
+		if g != nil {
+			r.finishClassify(&rec, g)
+		}
+		markNonTarget(&rec)
 
 		fpSame := e.Fingerprint != "" && fingerprintAt(r.in.Candles[e.Symbol], e.LastBarTS) == e.Fingerprint
 		if fpSame && rec.A.Status == "signal_sent" && rec.LiveSent != nil && sameSend(rec.A.Sent, rec.LiveSent) == "" {
@@ -272,16 +272,15 @@ func nonTargetType(a, b Outcome) string {
 	return "?"
 }
 
-// markNonTarget：A、B **任一邊**有非目標訊號就比對（複審 2026-11-24：⛔ 不能只從 A 那一邊啟動——A 沒有候選、B 卻送出也要記）；
-// 有差異時只在逐筆證實來自最近 20 筆的邊界才算已解釋。重播這一側的降級、評估失敗或產生了卻沒寫入，另記成執行異常（⛔ 不算差異）。
-func markNonTarget(rec *Record, histA, histB []store.Signal, histOK bool) {
+// markNonTarget：A、B **任一邊**有非目標訊號就比對（複審 2026-11-24：⛔ 不能只從 A 那一邊啟動——A 沒有候選、B 卻送出也要記）。
+// I-142 之後 A 的 DB 判重是依類型與方向篩選的時間窗、⛔ 沒有筆數上限：B 少寫的 SUPPORT_BOUNCE ⛔ 不會改變其他類型的判重，
+// 所以非目標訊號的 A、B **必須完全相同**，有差異一律是未解釋（原本的「最近 20 筆邊界」解釋已移除）。
+// 重播這一側的降級、評估失敗或產生了卻沒寫入，另記成執行異常（⛔ 不算差異）。
+func markNonTarget(rec *Record) {
 	if !isNonTarget(rec.A) && !isNonTarget(rec.B) {
 		return
 	}
-	if d := nonTargetDiff(rec.A, rec.B); d != "" {
-		rec.NonTargetDiff = d
-		rec.NonTargetExplained = histOK && explainRecent20(rec.A, rec.B, histA, histB)
-	}
+	rec.NonTargetDiff = nonTargetDiff(rec.A, rec.B)
 	rec.NonTargetAnomaly = execAnomaly(rec.A, rec.B)
 }
 
@@ -331,146 +330,152 @@ func execAnomaly(a, b Outcome) string {
 	return strings.Join(out, "、")
 }
 
-// explainRecent20 逐筆證實差異來自「最近 20 筆」的邊界（7.2 的那一種原因）：一邊被 DB 判重擋下、另一邊寫入 signals（降級但寫入成功的也算）；
-// 擋下的那一邊，讓它擋下的那一列（同一個身分、K 棒時間 15 分鐘內）在最近 20 筆之內；寫入的那一邊也有同一列，但落在第 20 筆之外，
-// 而且寫入方的前 20 筆⛔ 沒有任何一列會擋下這個候選。
-func explainRecent20(a, b Outcome, histA, histB []store.Signal) bool {
-	sup, sent, hs, ht := a, b, histA, histB
-	if b.Status == "signal_suppressed" {
-		sup, sent, hs, ht = b, a, histB, histA
+// grouping 是一次評估的分群判定（評估前開始、評估後用 A 的候選補上 DB 路徑再定案）。
+type grouping struct {
+	group   string
+	reasons []string
+	until   time.Time
+	// 評估前的 DB 判重歷史快照（I-142）：重播庫 A 與 live 同一時間線上、同一檔、K 棒時間在 (from, to] 的列。
+	// 評估前取，⛔ 不會混進這一次自己寫入的列；評估後再用候選的身分鍵篩。
+	rep, live []store.Signal
+	from, to  time.Time
+}
+
+func (g *grouping) mark(gr, reason string, offending time.Time) {
+	if gr == GroupDiverged || g.group == GroupReconcilable {
+		g.group = gr
 	}
-	if sup.Status != "signal_suppressed" || sup.SuppressedBy != string(signal.SuppressedByDB) || written(sent) == nil ||
-		sup.Candidate == nil || sent.Candidate == nil || sup.Key != sent.Key {
-		return false
+	g.reasons = append(g.reasons, reason)
+	if t := offending.Add(Cooldown); t.After(g.until) {
+		g.until = t
 	}
-	c := sup.Candidate
-	blocker := func(rows []store.Signal) []int {
-		var idx []int
-		for i := range rows {
-			d := c.Timestamp.Sub(rows[i].Timestamp)
-			if signal.PriceKeyIdentity(&rows[i]) == sup.Key && d >= 0 && d < Cooldown {
-				idx = append(idx, i)
-			}
-		}
-		return idx
-	}
-	// 寫入方的前 20 筆⛔ 不能有任何一筆會擋下這個候選：有的話，正常的 DB 判重本來就會擋下，這次寫入可能是判重查詢失敗後放行的（複審 2026-11-25）。
-	bt := blocker(ht)
-	for _, j := range bt {
-		if j < RecentLimit {
-			return false
-		}
-	}
-	for _, i := range blocker(hs) {
-		if i >= RecentLimit {
-			continue
-		}
-		for _, j := range bt {
-			if j >= RecentLimit && ht[j].Timestamp.Equal(hs[i].Timestamp) && ht[j].SignalType == hs[i].SignalType {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // classify 決定這一次評估屬於哪一群（第 7.3 節「判重歷史」與「對帳與覆蓋率」）。
-func (r *Runner) classify(ctx context.Context, rec *Record) {
+// 輸入指紋不同、或仍在重新核對的時段內：直接定案、回 nil。其餘回 grouping，由 finishClassify 在評估後補上 DB 路徑（I-142）。
+func (r *Runner) classify(ctx context.Context, rec *Record) *grouping {
 	e := rec.Eval
 	if e.Fingerprint == "" || fingerprintAt(r.in.Candles[e.Symbol], e.LastBarTS) != e.Fingerprint {
 		rec.Group, rec.GroupReason = GroupInputChanged, "輸入指紋不同"
-		return
+		return nil
 	}
 	if h := r.holds[e.Symbol]; e.DataAt.Before(h.until) {
 		rec.Group, rec.GroupReason = h.group, "待重新核對："+h.reason
-		return
+		return nil
 	}
-	group, reasons, until := GroupReconcilable, []string{}, time.Time{}
-	mark := func(g, reason string, offending time.Time) {
-		if g == GroupDiverged || group == GroupReconcilable {
-			group = g
-		}
-		reasons = append(reasons, reason)
-		if t := offending.Add(Cooldown); t.After(until) {
-			until = t
-		}
-	}
+	g := &grouping{group: GroupReconcilable}
 
-	// 1. DB 路徑：重播實際取到的最近 20 筆 vs live 同一時刻應該取到的。
-	got, err := r.repoA.GetBySymbol(ctx, e.Symbol, RecentLimit+1)
+	// 1. DB 路徑的快照（評估前）：同一檔、K 棒時間落在（這一輪最後一根 − 15 分鐘, 最後一根］的列——候選的 ts 就是這一輪的最後一根。
+	//    重播庫 A 那一邊用 windowBySymbol；live 那一邊跟重播庫走同一條時間線（created_at 不晚於 eval_at，扣掉這一次自己寫的那一筆）。
+	//    比對在 finishClassify（要 A 的候選）。
+	wFrom, wTo := e.LastBarTS.Add(-Cooldown), e.LastBarTS
+	g.from, g.to = wFrom, wTo
+	rows, err := windowBySymbol(ctx, r.dbA, e.Symbol, wFrom, wTo)
 	if err != nil {
-		mark(GroupUnconfirmed, "讀重播庫失敗："+err.Error(), e.DataAt)
+		g.mark(GroupUnconfirmed, "讀重播庫失敗："+err.Error(), e.DataAt)
 	} else {
-		// live 那一邊：跟重播庫走同一條時間線（created_at 不晚於 eval_at，扣掉這一次自己寫的那一筆）。
-		var live []histRow
-		for _, s := range r.in.Signals {
-			if s.Symbol == e.Symbol && !s.CreatedAt.After(e.EvalAt) && (rec.LiveSent == nil || s.ID != rec.LiveSent.ID) {
-				live = append(live, histRow{s.SignalType, s.Direction, round2(s.Resistance), round2(s.Support), s.TS.UnixNano(), s.CreatedAt})
-			}
-		}
-		sort.SliceStable(live, func(i, j int) bool { return live[i].ts > live[j].ts })
-		var rep []histRow
-		for _, s := range got {
-			rep = append(rep, histRow{s.SignalType, s.Direction, round2(s.Resistance), round2(s.Support), s.Timestamp.UnixNano(), s.CreatedAt})
-		}
-		if t, tie := boundaryTie(live); tie {
-			mark(GroupUnconfirmed, "第 20 筆邊界同 ts（live）", t)
-		} else if t, tie := boundaryTie(rep); tie {
-			mark(GroupUnconfirmed, "第 20 筆邊界同 ts（重播）", t)
-		}
-		lt, rt := top(live), top(rep)
-		if a, b := normalize(lt), normalize(rt); strings.Join(a, ",") != strings.Join(b, ",") {
-			mark(GroupDiverged, "DB 判重歷史不同", latestDiff(lt, rt))
-		}
-		// (a) data_at～eval_at 之間同一檔另有寫入
-		for _, s := range r.in.Signals {
-			if s.Symbol == e.Symbol && !s.CreatedAt.Before(e.DataAt) && !s.CreatedAt.After(e.EvalAt) &&
-				(rec.LiveSent == nil || s.ID != rec.LiveSent.ID) {
-				mark(GroupUnconfirmed, "data_at～eval_at 之間同一檔另有寫入", s.CreatedAt)
-			}
+		g.rep = rows
+	}
+	for _, s := range r.in.Signals {
+		if s.Symbol == e.Symbol && !s.CreatedAt.After(e.EvalAt) && (rec.LiveSent == nil || s.ID != rec.LiveSent.ID) &&
+			s.TS.After(wFrom) && !s.TS.After(wTo) {
+			g.live = append(g.live, s.asSignal())
 		}
 	}
 
 	// 2. 保留鎖：前 15 分鐘內 live 的每一筆送出，都要對應到重播裡輸入相同、結果一致的送出。
 	from := e.DataAt.Add(-Cooldown - lockMargin)
 	for _, s := range r.sends[e.Symbol] {
+		// 這一次評估自己的送出⛔ 不算「前 15 分鐘」：created_at 截到整秒之後可能早於 data_at（見 attribute）。
+		if !s.external && s.key == e.key() {
+			continue
+		}
 		if !s.createdAt.After(from) || !s.createdAt.Before(e.DataAt) {
 			continue
 		}
 		switch {
 		case s.external:
-			mark(GroupUnconfirmed, "前 15 分鐘內有 live 的外部送出（保留鎖驗不了）", s.createdAt)
+			g.mark(GroupUnconfirmed, "前 15 分鐘內有 live 的外部送出（保留鎖驗不了）", s.createdAt)
 		case !r.aSentOK[s.key]:
-			mark(GroupUnconfirmed, "前 15 分鐘內有 live 的送出對應不到重播", s.createdAt)
+			g.mark(GroupUnconfirmed, "前 15 分鐘內有 live 的送出對應不到重播", s.createdAt)
 		}
 	}
 	if h := r.unconfirm[e.Symbol]; e.DataAt.Before(h.until) {
-		mark(GroupUnconfirmed, h.reason, h.until.Add(-Cooldown))
+		g.mark(GroupUnconfirmed, h.reason, h.until.Add(-Cooldown))
 	}
+	return g
+}
 
-	rec.Group, rec.GroupReason = group, strings.Join(reasons, "；")
-	if group != GroupReconcilable {
-		r.extendHold(e.Symbol, until, group, rec.GroupReason)
+// finishClassify 在評估之後用 A 的候選補上 DB 路徑，再定案（I-142；docs/plans/i142-daily-close-stale-candle-and-dedup.md 第三節「重播的對帳」）。
+//
+//   - 只比**會影響這一次判重**的列：K 棒時間落在（候選 ts − 15 分鐘, 候選 ts］、身分鍵跟候選相同（signal.PriceKeyIdentity，
+//     引擎用的同一個定義）。窗口裡無關類型或不同價位的列⛔ 不讓整筆離開可對帳樣本。⛔ 沒有筆數上限（引擎也沒有）。
+//   - 相關的併發寫入：同一檔、created_at 在 data_at～eval_at 之間、ts 在候選窗口內、身分鍵相同（扣掉這一次自己寫的）——
+//     live 判重當時看不到它、兩邊快照卻可能都有 → 歷史未確認。
+//   - 沒有候選（這一輪沒有觸發）：DB 判重沒有發生，DB 路徑⛔ 不影響分群。
+func (r *Runner) finishClassify(rec *Record, g *grouping) {
+	e := rec.Eval
+	if c := rec.A.Candidate; c != nil && rec.A.Key != "" && !c.Timestamp.Equal(g.to) {
+		// 候選的 K 棒時間不是這一輪的最後一根：快照的窗口對不上，⛔ 不猜。
+		g.mark(GroupUnconfirmed, "候選的 K 棒時間不是這一輪的最後一根（判重窗口對不上）", e.DataAt)
+	} else if c != nil && rec.A.Key != "" {
+		relevant := func(s store.Signal) bool {
+			d := c.Timestamp.Sub(s.Timestamp)
+			return d >= 0 && d < Cooldown && signal.PriceKeyIdentity(&s) == rec.A.Key
+		}
+		var lt, rt []histRow
+		for _, s := range g.live {
+			if relevant(s) {
+				lt = append(lt, histOf(s))
+			}
+		}
+		for _, s := range g.rep {
+			if relevant(s) {
+				rt = append(rt, histOf(s))
+			}
+		}
+		if a, b := normalize(lt), normalize(rt); strings.Join(a, ",") != strings.Join(b, ",") {
+			g.mark(GroupDiverged, "DB 判重歷史不同", latestDiff(lt, rt))
+		}
+		// 併發寫入沿用評估前的 live 快照（同一檔、窗口內、created_at 不晚於 eval_at、已扣掉這一次自己寫的那一筆），⛔ 不再掃一次全部輸入。
+		for _, s := range g.live {
+			if !s.CreatedAt.Before(createdLowerBound(s.CreatedAt, e.DataAt)) && relevant(s) {
+				g.mark(GroupUnconfirmed, "data_at～eval_at 之間同一檔另有相關寫入（同一個身分鍵、候選窗口內）", s.CreatedAt)
+			}
+		}
+	}
+	rec.Group, rec.GroupReason = g.group, strings.Join(g.reasons, "；")
+	if g.group != GroupReconcilable {
+		r.extendHold(e.Symbol, g.until, g.group, rec.GroupReason)
 	}
 }
 
-func top(rows []histRow) []histRow {
-	if len(rows) > RecentLimit {
-		return rows[:RecentLimit]
+// windowBySymbol 讀重播庫同一檔、K 棒時間 from < ts ≤ to 的列（⛔ 沒有筆數上限）。跟 store.SignalRepo.ListForDedup 同一個做法：
+// 時間範圍一律在 Go 依實際時刻判斷；SQL 的時間條件只在 PostgreSQL（timestamptz）用（SQLite 的時間是帶時區的文字，字串比較會漏列）。
+func windowBySymbol(ctx context.Context, db *sqlx.DB, symbol string, from, to time.Time) ([]store.Signal, error) {
+	const cols = `SELECT id, symbol, signal_type, direction, price, volume, vol_ratio, resistance, support, trend, note, strength, chip_signal, ts, timeframe, created_at
+		FROM signals WHERE symbol=?`
+	var rows []store.Signal
+	var err error
+	if db.DriverName() == "pgx" {
+		err = db.SelectContext(ctx, &rows, db.Rebind(cols+` AND ts > ? AND ts <= ?`), symbol, from, to)
+	} else {
+		err = db.SelectContext(ctx, &rows, db.Rebind(cols), symbol)
 	}
-	return rows
+	if err != nil {
+		return nil, err
+	}
+	out := rows[:0]
+	for _, s := range rows {
+		if s.Timestamp.After(from) && !s.Timestamp.After(to) {
+			out = append(out, s)
+		}
+	}
+	return out, nil
 }
 
-// boundaryTie：第 20 筆與第 21 筆的 ts 相同（查詢只依 ts 排序，取到哪幾筆不確定）。
-func boundaryTie(rows []histRow) (time.Time, bool) {
-	if len(rows) <= RecentLimit || rows[RecentLimit-1].ts != rows[RecentLimit].ts {
-		return time.Time{}, false
-	}
-	t := rows[RecentLimit-1].createdAt
-	if rows[RecentLimit].createdAt.After(t) {
-		t = rows[RecentLimit].createdAt
-	}
-	return t, true
+func histOf(s store.Signal) histRow {
+	return histRow{s.SignalType, s.Direction, round2(s.Resistance), round2(s.Support), s.Timestamp.UnixNano(), s.CreatedAt}
 }
 
 // latestDiff 是兩邊不同的列裡最晚寫入的時間（重新核對從它起算 15 分鐘）。
@@ -523,8 +528,11 @@ func (r *Runner) reconcile(rec *Record) {
 	case e.EvalStatus == "evaluate_failed" || e.EvalStatus == "degraded":
 		rec.AMatch = MatchLiveAbnormal
 		persisted := "未落盤"
-		if rec.LiveSent != nil {
+		switch {
+		case rec.LiveSent != nil:
 			persisted = "已落盤"
+		case evalPersistEvidence(e) == persistUnknown:
+			persisted = "存證⛔ 不能證明有沒有落盤"
 		}
 		rec.MatchDetail = fmt.Sprintf("live %s（%s，%s）；重播 A %s", e.EvalStatus, e.EvalCause, persisted, rec.A.Status)
 		return

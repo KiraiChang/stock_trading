@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"math"
 	"strconv"
 	"strings"
 	"sync"
@@ -519,12 +520,12 @@ func TestIntradayBounceRedisAndRestart(t *testing.T) {
 	})
 }
 
-// ── 非目標訊號的「最近 20 筆」邊界（review D4）─────────────────────────
+// ── A 的 DB 判重⛔ 沒有筆數上限（I-142；原本是 review D4 的「最近 20 筆」邊界）─────────────────
 //
-// A 的 DB 判重只看同一檔最近 20 筆。B 少寫幾筆 SUPPORT_BOUNCE 時，原本排第 21 筆、跟候選同身分的 BREAKDOWN
-// 會落進 20 筆內——這是 B 對 A 唯一的間接影響（要同一檔 15 分鐘內超過 20 筆訊號才會發生）。這裡鎖住兩種結果。
+// 原本 A 只看同一檔最近 20 筆：B 少寫幾筆 SUPPORT_BOUNCE 時，排第 21 筆、跟候選同身分的 BREAKDOWN 會落進 20 筆內。
+// I-142 之後 A 查時間窗、⛔ 沒有筆數上限：不管前面有多少筆其他類型的訊號，同身分、15 分鐘內的那一筆都擋得下。
 
-func TestPriceKeyDedupRecent20Boundary(t *testing.T) {
+func TestPriceKeyDedupHasNoRowLimit(t *testing.T) {
 	ts := t0
 	breakdown := store.Signal{Symbol: dedupSymbol, SignalType: "BREAKDOWN", Direction: "SELL", Support: 90, Timestamp: ts}
 	candidate := &store.Signal{Symbol: dedupSymbol, SignalType: "BREAKDOWN", Direction: "SELL", Support: 90, Timestamp: ts.Add(10 * time.Minute)}
@@ -537,13 +538,112 @@ func TestPriceKeyDedupRecent20Boundary(t *testing.T) {
 		return repo
 	}
 	e := &Engine{}
-	e.signals = build(20) // BREAKDOWN 是第 21 筆
-	if s, _ := e.shouldSuppressDuplicate(context.Background(), dedupSymbol, candidate); s {
-		t.Fatal("第 21 筆在最近 20 筆之外，A 放行（現行行為）")
+	for _, n := range []int{0, 15, 20, 60} {
+		e.signals = build(n)
+		if s, err := e.shouldSuppressDuplicate(context.Background(), dedupSymbol, candidate); err != nil || !s {
+			t.Fatalf("前面有 %d 筆其他訊號，同身分的 BREAKDOWN 都要擋下：suppress=%v err=%v", n, s, err)
+		}
 	}
-	e.signals = build(15) // B 少寫之後落進 20 筆內
-	if s, _ := e.shouldSuppressDuplicate(context.Background(), dedupSymbol, candidate); !s {
-		t.Fatal("落進最近 20 筆之後，A 會擋下同身分的 BREAKDOWN")
+}
+
+// 同一根日 K（ts 相同）隔多久送出都擋得下：15:00 送過、隔天 08:52 的 pre_market 又評估同一根（I-142 的 15→08 重送）。
+func TestPriceKeyDedupSameDailyCandleAnyAge(t *testing.T) {
+	candle := time.Date(2026, 12, 2, 16, 0, 0, 0, time.UTC) // 台北 12-03 00:00 的日 K
+	prev := store.Signal{Symbol: dedupSymbol, SignalType: "VOLUME_SPIKE", Direction: "WATCH", Timestamp: candle,
+		CreatedAt: candle.Add(15 * time.Hour)}
+	repo := &dedupSignalRepo{inserted: []store.Signal{prev}}
+	// 同一檔之後還有 30 筆盤中訊號（ts 比日 K 新）：原本會把那一筆擠出最近 20 筆（12-03 5490 的情形）。
+	for i := 0; i < 30; i++ {
+		repo.inserted = append(repo.inserted, store.Signal{Symbol: dedupSymbol, SignalType: "VOLUME_SPIKE", Direction: "WATCH",
+			Timeframe: tf("1m"), Timestamp: candle.Add(25*time.Hour + time.Duration(i)*time.Minute)})
+	}
+	e := &Engine{signals: repo}
+	cand := &store.Signal{Symbol: dedupSymbol, SignalType: "VOLUME_SPIKE", Direction: "WATCH", Timestamp: candle}
+	if s, err := e.shouldSuppressDuplicate(context.Background(), dedupSymbol, cand); err != nil || !s {
+		t.Fatalf("同一根日 K 要擋下：suppress=%v err=%v", s, err)
+	}
+	// 前一根日 K（ts 早 1 天）⛔ 不擋。
+	cand.Timestamp = candle.Add(24 * time.Hour)
+	repo.inserted = []store.Signal{prev}
+	if s, _ := e.shouldSuppressDuplicate(context.Background(), dedupSymbol, cand); s {
+		t.Fatal("不同的日 K ⛔ 不擋")
+	}
+}
+
+// 六位小數不同、兩位小數相同的支撐要擋下（11-24 5490 BREAKDOWN 的情形）；兩位小數也不同就放行。窗口邊界照舊（剛好 15 分鐘不擋）。
+func TestPriceKeyDedupTwoDecimalsAndWindowEdge(t *testing.T) {
+	prev := store.Signal{Symbol: dedupSymbol, SignalType: "BREAKDOWN", Direction: "SELL", Support: 25.38, Timestamp: t0}
+	e := &Engine{signals: &dedupSignalRepo{inserted: []store.Signal{prev}}}
+	cases := []struct {
+		name    string
+		support float64
+		after   time.Duration
+		want    bool
+	}{
+		{"同一根 K 棒、六位小數不同", 25.381234, 0, true},
+		{"14 分 59 秒後、兩位小數相同", 25.379999, 15*time.Minute - time.Second, true},
+		{"剛好 15 分鐘", 25.38, 15 * time.Minute, false},
+		{"兩位小數不同", 25.39, time.Minute, false},
+	}
+	for _, c := range cases {
+		cand := &store.Signal{Symbol: dedupSymbol, SignalType: "BREAKDOWN", Direction: "SELL", Support: quantizePrice(c.support), Timestamp: t0.Add(c.after)}
+		if s, err := e.shouldSuppressDuplicate(context.Background(), dedupSymbol, cand); err != nil || s != c.want {
+			t.Errorf("%s：suppress=%v err=%v，要 %v", c.name, s, err, c.want)
+		}
+	}
+}
+
+// 兩位小數的規則（跟 DB 的 DECIMAL(10,2) 同精度；剛好一半依浮點精確值、取偶數）。
+func TestCanonicalPriceTwoDecimals(t *testing.T) {
+	cases := map[float64]string{
+		86.754321: "86.75",
+		25.375:    "25.38", // 精確的一半，取偶數 → 8
+		0.125:     "0.12",  // 精確的一半，取偶數 → 2
+		2.675:     "2.67",  // 浮點是 2.67499999…，⛔ 不是一半
+		100:       "100.00",
+		-1.004:    "-1.00",
+	}
+	for in, want := range cases {
+		if got := canonicalPrice(in); got != want {
+			t.Errorf("canonicalPrice(%v) = %q，要 %q", in, got, want)
+		}
+		if q := quantizePrice(in); canonicalPrice(q) != want || strconv.FormatFloat(q, 'f', -1, 64) != strconv.FormatFloat(mustParse(t, want), 'f', -1, 64) {
+			t.Errorf("quantizePrice(%v) = %v，要等於 %s", in, q, want)
+		}
+	}
+	if canonicalPrice(math.NaN()) != "nan" || !math.IsNaN(quantizePrice(math.NaN())) {
+		t.Error("NaN 照舊")
+	}
+}
+
+func mustParse(t *testing.T, s string) float64 {
+	t.Helper()
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+// 保留鎖從送出的牆上時間起算 15 分鐘：兩根 K 棒的 ts 相隔 16 分鐘、送出只隔 8 分鐘、兩位小數相同 → 保留鎖擋下（I-142 的新行為）；
+// 兩位小數不同 → 放行。
+func TestReservationUsesTwoDecimalKey(t *testing.T) {
+	now := t0
+	redis := newFakeRedis()
+	redis.reserveS = &store.ReserveOutcome{Status: store.ReserveDisabled}
+	e := newGuardEngine(redis, func() time.Time { return now })
+	first := &store.Signal{Symbol: dedupSymbol, SignalType: "SUPPORT_BOUNCE", Direction: "WATCH", Support: quantizePrice(100.004), Timestamp: t0}
+	if _, ok := e.tryReserveEmission(context.Background(), signalIdentityKey(first), &EvaluateResult{}); !ok {
+		t.Fatal("第一筆要拿到保留")
+	}
+	now = t0.Add(8 * time.Minute)
+	same := &store.Signal{Symbol: dedupSymbol, SignalType: "SUPPORT_BOUNCE", Direction: "WATCH", Support: quantizePrice(99.996), Timestamp: t0.Add(16 * time.Minute)}
+	if _, ok := e.tryReserveEmission(context.Background(), signalIdentityKey(same), &EvaluateResult{}); ok {
+		t.Fatal("兩位小數相同（100.00）、送出隔 8 分鐘：保留鎖要擋下")
+	}
+	other := &store.Signal{Symbol: dedupSymbol, SignalType: "SUPPORT_BOUNCE", Direction: "WATCH", Support: 100.01, Timestamp: t0.Add(16 * time.Minute)}
+	if _, ok := e.tryReserveEmission(context.Background(), signalIdentityKey(other), &EvaluateResult{}); !ok {
+		t.Fatal("兩位小數不同：放行")
 	}
 }
 

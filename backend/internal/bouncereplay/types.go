@@ -20,8 +20,6 @@ const (
 	Cooldown = 15 * time.Minute
 	// StaleAfter 跟 scheduler.IntradayStaleAfter 相同：data_at − last_bar_ts 超過它就 Withhold。
 	StaleAfter = 10 * time.Minute
-	// RecentLimit 是 A 的 DB 判重讀的最近筆數（signal 套件的 recentSignalLimit）。
-	RecentLimit = 20
 	// Lookback 是評估實際會讀的 K 棒根數（indicator.Lookback）。
 	Lookback = 120
 	// BoundaryWindow 是時鐘邊界的篩選寬度（只用來篩選，見 explainClockBoundary）。
@@ -66,6 +64,12 @@ type LiveSignal struct {
 	ChipSignal store.NullString `db:"chip_signal"`
 	TS         time.Time        `db:"ts"`
 	CreatedAt  time.Time        `db:"created_at"`
+}
+
+// asSignal 轉成 store.Signal（判重比對用的欄位：身分鍵、ts、created_at）。
+func (s LiveSignal) asSignal() store.Signal {
+	return store.Signal{ID: s.ID, Symbol: s.Symbol, SignalType: s.SignalType, Direction: s.Direction, Price: s.Price,
+		Resistance: s.Resistance, Support: s.Support, Timestamp: s.TS, CreatedAt: s.CreatedAt}
 }
 
 // Input 是重播的全部輸入（由 Load 從隔離的來源庫讀出，或測試自己造）。
@@ -119,7 +123,7 @@ type Outcome struct {
 	// Persisted：引擎的 DBPersisted（訊號成功寫進重播庫的 signals）。報表的送出統計（送出數、短時間重複對數、非目標訊號的送出集合）
 	// 一律以它為準；A 與 live 的逐筆對帳、Withhold 的回歸檢查仍看 Sent（有沒有產生訊號）。
 	Persisted bool
-	// ReadErr：重播庫的讀取失敗（判重歷史、B 的錨點）。補充重播把它算成比較不完整。
+	// ReadErr：重播庫的讀取失敗（B 的錨點；I-142 之後補充重播⛔ 不再預讀判重歷史）。補充重播把它算成比較不完整。
 	ReadErr string
 }
 
@@ -138,9 +142,8 @@ type Record struct {
 	// LiveSent 是這一列在 live 寫進 signals 的那一筆（唯一配對；沒有就是 nil）。
 	LiveSent *LiveSignal
 	// NonTargetDiff：非目標訊號（⛔ 不是 SUPPORT_BOUNCE）在 A、B 的結果不同（第 7.3 節衡量口徑 4）。
-	// 只有逐筆證實來自「最近 20 筆」的邊界才算已解釋（NonTargetExplained）。
-	NonTargetDiff      string
-	NonTargetExplained bool
+	// I-142 之後一律是未解釋：A 的 DB 判重⛔ 不再有「最近 20 筆」的邊界，A、B 必須完全相同。
+	NonTargetDiff string
 	// NonTargetAnomaly：非目標訊號的那一次評估，重播這一側有執行異常（降級、評估失敗、產生了卻沒寫入）——另列、⛔ 不算差異。
 	NonTargetAnomaly string
 }

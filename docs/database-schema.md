@@ -192,7 +192,7 @@ from adj where prev > 0 and abs(p/prev-1) > 0.15 order by abs(p/prev-1) desc;
 | signal_type | `BREAKOUT`, `BREAKDOWN`, `VOLUME_SPIKE` |
 | direction | `BUY`, `SELL`, `WATCH` |
 | vol_ratio | 觸發時的量比。`DECIMAL(23,4)`，與 `indicator_snapshots.vol_ratio` **同一個來源、同一個型別**——只放寬其中一張表等於沒放寬 |
-| resistance / support | 觸發的阻力 / 支撐價位 |
+| resistance / support | 觸發的阻力 / 支撐價位。`DECIMAL(10,2)`；**I-142 起由程式先定成兩位小數再寫入**（跟訊號判重的身分鍵同一個規則，`signal-spec.md`「訊號去重」），⛔ 不再交給 DB 的捨入（SQLite 以前會存到六位小數） |
 | trend | 當時趨勢狀態（`BULLISH`, `BEARISH`, `SIDEWAYS`） |
 | strength | 訊號強度，預設 1.0；有籌碼資料時會依 `chip_scores.signal` 上修或下修 |
 | chip_signal | 評估當下使用的籌碼訊號；空值代表查無籌碼資料 |

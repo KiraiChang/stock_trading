@@ -1,6 +1,6 @@
 # I-142 計畫書 v1.3：`daily_close` 跳過沒有當日日 K 的標的、訊號判重改成「時間窗查詢＋兩位小數價位」
 
-> 狀態：**v1.3（2026-12-04，併入 v1.2 複審的 P2×2、P3×1），2026-12-04 複審通過、可進實作**；複審附帶的 P3×3 已併入（手動入口的未落盤紀錄、`lookup_failed` 從逐檔 log 計數、重播測試清單）。v1.0 的方向 review 確認適切；v1.1、v1.2 複審確認 A＋B＋C 的範圍維持。對應：`docs/issue.md` I-142。
+> 狀態：**已實作、dev 驗證通過、2026-12-04 review 通過、待上版（第九節）**；⛔ 未上 live。v1.3（2026-12-04，併入 v1.2 複審的 P2×2、P3×1），2026-12-04 複審通過、可進實作；複審附帶的 P3×3 已併入（手動入口的未落盤紀錄、`lookup_failed` 從逐檔 log 計數、重播測試清單）。v1.0 的方向 review 確認適切；v1.1、v1.2 複審確認 A＋B＋C 的範圍維持。對應：`docs/issue.md` I-142。
 > 來源：使用者 2026-12-04 裁決範圍 A＋B＋C 一次做完（「B 也一次做好不要再等」）；A 跳過的標的⛔ 不補評估（留給隔天 `pre_market`）；`daily_close` 維持 `success`、在 `error` 帶出跳過的檔。
 
 ## 一、目標與不做的範圍
@@ -202,6 +202,35 @@
 * `database-schema.md`：`signals.support`／`resistance` 由程式定成兩位小數再寫入。
 * `docs/plans/i140-intraday-bounce-dedup.md`／`todo.md` T-091：A 的基準在本案上線後改變（重播的 A 用新規則）。
 
+## 九、實作紀錄（2026-12-04）
+
+**狀態：已實作、dev 驗證通過、2026-12-04 review 通過、待上版；⛔ 未上 live。** 實作經過三輪靜態審查（實作審查、兩輪複審），最後一輪通過。
+
+### 9.1 跟計畫的差異（實作審查提出、都已併入）
+
+1. **重播的配對下界（審查 P2）**：I-140 起 `created_at` 由程式寫入、截到整秒。09:15:00.300 送出的那一筆落盤成 09:15:00，比帶小數秒的 `data_at`（09:15:00.200）早；照原本「`created_at` 落在 `data_at`～`eval_at`」配對會失敗，那一筆被當成外部訊號注入，再用同一根 K 棒擋掉重播自己的候選。改成：**只對整秒落盤的列**把下界放寬到「`data_at` 截到整秒」；有小數秒的舊列照舊用 `data_at`（複審 P2：⛔ 不能讓 `data_at` 之前寫入的舊列被認領）。
+2. **認領的落盤證據（兩輪複審 P2）**：`intraday_symbol_runs.eval_cause` 只存「依階段名稱排序的第一個」降級階段，`signal_persist_failed` 排在 `dedup_degraded`、`queue_failed` 之後。所以：
+   * `signal_sent`：一定已落盤，照常認領配對到的那一筆；
+   * `degraded` 且 `eval_cause` 是 `signal_persist_failed`：唯一的降級就是寫入失敗，⛔ 沒有落盤，⛔ 不參與配對；
+   * `degraded` 且是別的階段：存證⛔ 不能證明有沒有落盤（例如寫入和入列同時失敗，只留下 `queue_failed`）。唯一配對到的那一筆改列**來源不明**（寫進 notes、注入成外部、該檔進未確認），⛔ 不認領。代價是這類輪次（多半其實有落盤）離開可對帳樣本。
+   * 只影響重播工具；`job_runs.error` 的 `degraded:` 段記每一檔的**所有**階段，6.2／6.3 用 `signal_persist_failed` 數未落盤的查詢⛔ 不受影響。
+3. **保留鎖檢查跳過這一次自己的送出（審查 P2）**：逐輪重播的保留鎖檢查⛔ 不把這一次評估自己寫的那一筆算成「更早的送出」。
+4. **併發寫入的檢查沿用評估前的快照（複審 P3）**：同一檔、窗口內、已扣掉這一次自己寫的那一筆，⛔ 不再每輪掃一次全部輸入。
+
+### 9.2 dev 驗證（2026-12-04 14:24～14:36；live 當時 `job_runs` 與四張工作表 running／pending 都是 0）
+
+* `backend/scripts/test.sh`：受影響的套件（`signal`、`store`、`scheduler`、`bouncereplay`、`api`、`cmd`）與全部套件都通過；新增的測試逐一確認有執行、⛔ 沒有被跳過。
+* `scripts/test-postgres-migrations.sh`：通過，含 `TestPostgresMigrationsSignalListForDedup`（MySQL 版只在 `scripts/test-mysql-migrations.sh` 跑，這次⛔ 沒有跑，見 I-054）。
+* `scripts/test-bouncereplay-pg.sh`：`TestPostgresBounceReplay` 通過（走到重播的 pgx 時間窗查詢）。
+* `frontend/scripts/test.sh`：svelte-check 0 錯誤、vitest 267 項通過；排程頁的「附註」改動讓打包入口從 `index-CSwPR6Hd.js` 變成 `index-Cvfda--r.js`，dist 要一起 commit（守門檢查因新檔還沒加入版控而回 1，是預期的提醒）。
+* dev 實跑 `POST /scheduler/daily-close/run`（自選清單 2 檔，dev 的上游抓取都失敗）：`daily_close` 是 `failed`，`error` 為 `fetch_failed:2 (0050:internal_error, 2330:internal_error); stale_candle:2 (0050:no_candle, 2330:not_today)`、`symbols_failed` 2（聯集、⛔ 沒有重複計數）；兩檔各一則 `daily close candle check`（`2330` 的 `latest` 是 `2026-11-12`、`reason` `not_today`；`0050` 的 `reason` `no_candle`），`evaluate` 都是 `false`，⛔ 沒有產生訊號；接著的 `sr_zone_verify` 是 `success`。舊版這裡會拿 `2330` 11-12 的日 K 評估。
+* `scripts/check-doc-refs.py` 0 問題；`git diff --check` 通過；新增行的禁止符號後面都接否定詞。
+
+### 9.3 還沒做
+
+* live 上版（第七節；⛔ 不跟其他 live 變更同一個窗口）與 6.3 的上版後驗收。
+* 第八節的歸檔已在實作時一起改了；6.3 的上版後驗收通過後，再收斂本計畫書與 `issue.md` 的條目。
+
 ## 版本紀錄
 
 | 版本 | 日期 | 內容 |
@@ -211,3 +240,5 @@
 | v1.2 | 2026-12-04 | 併入 v1.1 複審：P2-1 逐輪重播的 DB 路徑對帳改成評估前取窗口快照、評估後用候選的 `Timestamp` 與共用身分鍵篩出會擋下候選的列再比（沒有候選就⛔ 不影響分群），補「第 21 筆是有效阻擋列」「只有無關類型不同」兩個案例；補充重播只驗引擎與 A／B 回歸；P2-2 3.1% 改標「已落盤樣本的估算」（寫入失敗後的降級送出仍佔保留鎖、查詢看不到），上版驗收另列未落盤的降級送出；P3 收盤驗收依 `run_id` 核對：log 筆數＝`symbols_total`、依 reason 分流、`stale_candle` 的總數與截斷後的前 10 檔明細 |
 | v1.3 | 2026-12-04 | 併入 v1.2 複審：P2-1 保留「`data_at`～`eval_at` 之間另有寫入」的未確認，只看同一個身分鍵、`ts` 在候選窗口內的寫入；「只差一筆 BREAKOUT」案例斷言 DB 歷史一致、避開保留鎖檢查，另加相關／無關併發寫入的案例；P2-2 查詢結果改寫成「排程摘要未見」，手動評估入口⛔ 不在 `job_runs`，3.1% 維持已落盤樣本的估算，第三節與 6.2 表格的「上限」修掉；P3 `evaluate_failed` 的明細也有 10 檔上限（11 檔都查詢失敗的驗收），零檔跳過為 `success` 加上「沒有其他失敗或降級」的條件 |
 | v1.3（複審通過） | 2026-12-04 | 複審通過、可進實作；併入附帶的 P3×3：手動評估入口的未落盤送出加帶 `timeframe` 的 log、`lookup_failed` 從同一個 `run_id` 的逐檔 log 計數（摘要只核對合計與截斷後的明細）、6.1 的重播測試清單補併發寫入案例、無關寫入只斷言 DB 路徑 |
+| 實作 | 2026-12-04 | 實作完成、dev 驗證通過、待 review（第九節）；併入實作審查與兩輪複審：整秒落盤列的配對下界、認領只認 `signal_sent`（`degraded` 的落盤無法證明時改列來源不明）、保留鎖檢查跳過自己的送出、併發寫入沿用評估前快照 |
+| review 通過 | 2026-12-04 | 實作 review 通過，待上版 |

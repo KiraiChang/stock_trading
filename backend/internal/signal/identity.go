@@ -8,22 +8,34 @@ import (
 	"github.com/trading/backend/internal/store"
 )
 
-// identityPriceScale 是價位正規化的量化尺度，與原本 samePrice 的 1e-6 容差同級。
-const identityPriceScale = 1e6
+// identityPriceDecimals 是身分鍵的價位小數位數：跟 signals.support／resistance 的 DECIMAL(10,2) 相同（I-142）。
+//
+// 原本是 1e-6：DB 讀回只剩兩位小數，候選卻是六位，支撐沒漂移也比不到（DB 判重形同失效，只剩 15 分鐘的保留鎖）。
+const identityPriceDecimals = 2
 
-// canonicalPrice 把浮點價位量化成穩定字串。
+// canonicalPrice 把浮點價位定成穩定字串（兩位小數）。DB 判重與保留鎖（本機、Redis）**共用這一個定義**。
 //
-// **為什麼需要它**：DB 判重用容差比較（math.Abs(a-b) < 1e-6），Redis key 卻需要
-// 離散字串。兩套定義各自為政時，同一組價位可能 DB 判「同一訊號」、Redis 判「不同訊號」，
-// 判重就出現破口。**現在只有一個定義**——sameSignalIdentity 也改成比較這個 key。
-//
-// ⚠️ 這在 1e-6 邊界上會微幅改變原本的容差語意（剛好差約 1e-6 時可能不同調）。
-// **那是刻意的取捨**：一個定義的可預測性，勝過兩個定義在邊界上各自正確。
+// 規則：strconv.FormatFloat(f, 'f', 2, 64)——依浮點的精確值取最近，剛好一半時取偶數。
+// ⛔ 不用 math.Round(f*100)/100（2.675*100 是 267.49999…，跟其他捨入方式在邊界上分歧）。
+// 寫入 signals 之前，引擎先用 quantizePrice（同一個規則）把 support／resistance 定值，DB 存到的就是這個值，
+// ⛔ 不再交給 DB 的捨入（docs/signal-spec.md「訊號去重」）。
 func canonicalPrice(f float64) string {
 	if math.IsNaN(f) || math.IsInf(f, 0) {
 		return "nan"
 	}
-	return strconv.FormatFloat(math.Round(f*identityPriceScale)/identityPriceScale, 'f', 6, 64)
+	return strconv.FormatFloat(f, 'f', identityPriceDecimals, 64)
+}
+
+// quantizePrice 把價位定成跟 canonicalPrice 相同的兩位小數（NaN／Inf 原樣回傳）。
+func quantizePrice(f float64) float64 {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return f
+	}
+	v, err := strconv.ParseFloat(canonicalPrice(f), 64)
+	if err != nil {
+		return f
+	}
+	return v
 }
 
 // signalIdentityKey 產生訊號的身分字串。
@@ -47,7 +59,7 @@ func signalIdentityKey(sig *store.Signal) string {
 	return strings.Join(parts, "|")
 }
 
-// PriceKeyIdentity 是 A 規則的身分鍵（保留鎖的鍵，見 signalIdentityKey）。只給 I-140 的離線重播核對「同一個保留鍵」用。
+// PriceKeyIdentity 是 A 規則的身分鍵（DB 判重與保留鎖共用，見 signalIdentityKey）。給 I-140 的離線重播用同一個定義對帳（I-142）。
 func PriceKeyIdentity(sig *store.Signal) string { return signalIdentityKey(sig) }
 
 // signalIdentityKeyOf 是 store.Signal（值）版本，給 DB 判重比對用。

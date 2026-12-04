@@ -75,6 +75,17 @@ func (h *SignalHandler) Evaluate(c *gin.Context) {
 	if stages == nil {
 		stages = []signal.Stage{}
 	}
+	// I-142：手動入口的「送出了、但⛔ 沒有寫進 signals」⛔ 不會出現在任何排程的 job_runs，
+	// 卻跟排程一樣佔保留鎖（15 分鐘內可能擋下同一個身分鍵的訊號）。記一則帶來源與時間框架的 log，讓它能單獨計數。
+	if res.SignalGenerated && !res.DBPersisted && res.Signal != nil {
+		stageNames := make([]string, 0, len(stages))
+		for _, st := range stages {
+			stageNames = append(stageNames, string(st))
+		}
+		h.log.Warn("manual signal not persisted",
+			zap.String("symbol", symbol), zap.String("timeframe", timeframe),
+			zap.String("type", res.Signal.SignalType), zap.Strings("stages", stageNames))
+	}
 	body := gin.H{
 		"signal":              res.Signal,
 		"signal_generated":    res.SignalGenerated,

@@ -2174,7 +2174,7 @@ G_new 的平均 R −0.170306 是這個混合口徑的模擬值，⛔ 不是已�
 
 | 欄位 | 內容 |
 |---|---|
-| 狀態 | 規劃中：計畫書 [`docs/plans/i142-daily-close-stale-candle-and-dedup.md`](./plans/i142-daily-close-stale-candle-and-dedup.md) v1.3（2026-12-04 複審通過、可進實作）；使用者 2026-12-04 裁決範圍 A＋B＋C 一次做完 |
+| 狀態 | 已實作、review 通過（2026-12-04）、待上版：計畫書 [`docs/plans/i142-daily-close-stale-candle-and-dedup.md`](./plans/i142-daily-close-stale-candle-and-dedup.md) 第九節（2026-12-04 實作、dev 驗證通過；⛔ 未上 live）；使用者 2026-12-04 裁決範圍 A＋B＋C 一次做完 |
 | 嚴重度 | 低～中：⛔ 不是資料錯誤，但 15:0x 送出的那筆看起來是新訊號，其實是早上已經送過的同一根日 K，會誤導判讀 |
 | 分類 | Go／訊號引擎、排程 |
 | 建立日期 | 2026-12-03 |

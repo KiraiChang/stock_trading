@@ -64,6 +64,21 @@ func fixedTiming(int, string) (time.Duration, time.Duration) {
 // （created_at＝data_at＋100ms，比照 live 由 DB 在寫入當下產生）。
 func simulateLive(t *testing.T, syms []string, rounds int, tm timing) *Input {
 	t.Helper()
+	return simulateLiveWith(t, syms, rounds, tm, nil)
+}
+
+// simulateLiveWith 同 simulateLive，另外在 live 的時間線上寫入 extras（外部或併發的訊號）：
+// created_at 不晚於那一次評估的判重時刻（data_at＋100ms）的，在評估之前寫進模擬的 live 庫；之後才寫的那次評估看不到（I-142 的併發寫入案例）。
+// extras 也會出現在 in.Signals（重播照 created_at 注入）。
+func simulateLiveWith(t *testing.T, syms []string, rounds int, tm timing, extras []LiveSignal) *Input {
+	t.Helper()
+	all := append([]LiveSignal(nil), extras...)
+	extras = append([]LiveSignal(nil), extras...)
+	for i := 1; i < len(extras); i++ { // 依 created_at 寫入
+		for j := i; j > 0 && extras[j].CreatedAt.Before(extras[j-1].CreatedAt); j-- {
+			extras[j], extras[j-1] = extras[j-1], extras[j]
+		}
+	}
 	in := &Input{From: base, To: base.Add(24 * time.Hour), Candles: map[string][]store.Candle{}, ExpectedDays: []string{"2026-11-23"}}
 	for _, s := range syms {
 		in.Candles[s] = synthCandles(s, rounds*5+5)
@@ -80,6 +95,12 @@ func simulateLive(t *testing.T, syms []string, rounds int, tm timing) *Input {
 			e := Eval{RunID: uint64(100 + k), Symbol: sym, DataAt: at.Add(off), LastBarTS: at}
 			e.EvalAt = e.DataAt.Add(dur + time.Duration(i)*time.Millisecond)
 			cc.cutoff, now = e.LastBarTS, e.DataAt.Add(100*time.Millisecond)
+			for len(extras) > 0 && !extras[0].CreatedAt.After(now) {
+				if err := insertRaw(context.Background(), db, extras[0]); err != nil {
+					t.Fatal(err)
+				}
+				extras = extras[1:]
+			}
 			res, err := eng.EvaluateWithOptions(context.Background(), sym, Timeframe, signal.EvaluateOptions{Withhold: withhold(e)})
 			o := statusOf(res, err)
 			e.EvalStatus, e.Fingerprint = o.Status, fingerprintAt(in.Candles[sym], e.LastBarTS)
@@ -93,6 +114,13 @@ func simulateLive(t *testing.T, syms []string, rounds int, tm timing) *Input {
 			in.Evals = append(in.Evals, e)
 		}
 	}
+	return withExtras(in, all)
+}
+
+// withExtras 把 extras 併進 in.Signals（依 created_at 排序）。
+func withExtras(in *Input, extras []LiveSignal) *Input {
+	in.Signals = append(in.Signals, extras...)
+	sortSignals(in)
 	return in
 }
 
@@ -233,8 +261,9 @@ func TestUnexplainedMismatchStopsAndHistoryDiverges(t *testing.T) {
 	if x := find(t, r, 103, "2330"); x.AMatch != MatchUnexplained {
 		t.Fatalf("live 沒送出、重播送出，要原因不明：%+v", x)
 	}
-	if x := find(t, r, 104, "2330"); x.Group != GroupDiverged {
-		t.Fatalf("重播多了一筆，下一輪 DB 判重歷史要分歧：%s %s", x.Group, x.GroupReason)
+	// I-142：09:20 這一輪⛔ 沒有候選（合成資料只在 15 分鐘的倍數觸發），DB 判重沒有發生，重播多出的那一筆⛔ 不影響分群。
+	if x := find(t, r, 104, "2330"); x.A.Candidate != nil || strings.Contains(x.GroupReason, "DB 判重歷史不同") {
+		t.Fatalf("沒有候選的那一輪，DB 路徑⛔ 不影響分群：%s %s", x.Group, x.GroupReason)
 	}
 	var buf bytes.Buffer
 	if s := WriteReport(&buf, r.Records, in.ExpectedDays, r.Notes, nil); s.Comparable || !strings.Contains(buf.String(), "⛔ 不進入 A／B 比較") {
@@ -422,64 +451,10 @@ func TestBRegressionsFailVerdict(t *testing.T) {
 		recs := mkRecs(10, "d")
 		recs[0].A = Outcome{Candidate: &store.Signal{SignalType: "BREAKDOWN"}}
 		recs[0].NonTargetDiff = "A signal_sent、B signal_suppressed"
-		if s := Summarize(recs, []string{"d"}); s.Pass {
-			t.Fatal("無法證實的非目標差異要判失敗")
-		}
-		recs[0].NonTargetExplained = true
-		if s := Summarize(recs, []string{"d"}); !s.Pass {
-			t.Fatalf("證實來自最近 20 筆的邊界才通過：%+v", s.Failures)
+		if s := Summarize(recs, []string{"d"}); s.Pass || !strings.Contains(strings.Join(s.Failures, ""), "非目標訊號") {
+			t.Fatalf("I-142 之後非目標差異一律判失敗（⛔ 沒有最近 20 筆的邊界可以解釋）：%+v", s.Failures)
 		}
 	})
-}
-
-func TestExplainRecent20(t *testing.T) {
-	cand := &store.Signal{Symbol: "2330", SignalType: "BREAKDOWN", Direction: "SELL", Support: 99.5, Timestamp: base.Add(10 * time.Minute)}
-	key := signal.PriceKeyIdentity(cand)
-	blocker := store.Signal{Symbol: "2330", SignalType: "BREAKDOWN", Direction: "SELL", Support: 99.5, Timestamp: base}
-	filler := func(n int) []store.Signal {
-		var out []store.Signal
-		for i := 0; i < n; i++ {
-			out = append(out, store.Signal{Symbol: "2330", SignalType: "SUPPORT_BOUNCE", Direction: "WATCH", Support: 100, Timestamp: base.Add(time.Duration(9-i) * time.Second)})
-		}
-		return out
-	}
-	// B 少了幾筆 SUPPORT_BOUNCE：blocker 落在第 6 筆（20 筆內）→ B 擋下；A 多了 SUPPORT_BOUNCE，blocker 在第 26 筆（20 筆外）→ A 送出。
-	histB := append(filler(5), blocker)
-	histA := append(filler(25), blocker)
-	a := Outcome{Status: "signal_sent", Candidate: cand, Key: key, Sent: cand, Persisted: true}
-	b := Outcome{Status: "signal_suppressed", SuppressedBy: string(signal.SuppressedByDB), Candidate: cand, Key: key}
-	if !explainRecent20(a, b, histA, histB) {
-		t.Fatal("這正是最近 20 筆的邊界，要證實")
-	}
-	// 送出那一邊降級但寫入成功：例外照樣成立；產生了卻沒寫入：⛔ 不是（也不會是差異）
-	if da := (Outcome{Status: "degraded", Candidate: cand, Key: key, Sent: cand, Persisted: true}); !explainRecent20(da, b, histA, histB) {
-		t.Fatal("降級但寫入成功的那一邊，最近 20 筆的邊界照樣要證實")
-	}
-	if na := (Outcome{Status: "degraded", Candidate: cand, Key: key, Sent: cand}); explainRecent20(na, b, histA, histB) {
-		t.Fatal("沒寫入的那一邊⛔ 不能用來證實")
-	}
-	// 反例（複審 2026-11-25）：寫入方第 20 筆之外有共同的那一列，但前 20 筆內還有另一列同鍵、冷卻期內的——正常查詢本來就會擋下，⛔ 不能證實
-	other := store.Signal{Symbol: "2330", SignalType: "BREAKDOWN", Direction: "SELL", Support: 99.5, Timestamp: base.Add(5 * time.Minute)}
-	histA2 := append(append(filler(3), other), append(filler(22), blocker)...)
-	if i := len(histA2) - 1; i < RecentLimit {
-		t.Fatalf("共同的那一列要在第 20 筆之外：%d", i)
-	}
-	if explainRecent20(a, b, histA2, histB) {
-		t.Fatal("寫入方前 20 筆內還有會擋下候選的那一列：⛔ 不是最近 20 筆的邊界")
-	}
-	// 同一列但落在冷卻期外（K 棒時間早 15 分鐘以上）：⛔ 不會擋下，例外照樣成立
-	far := other
-	far.Timestamp = cand.Timestamp.Add(-Cooldown)
-	if histA3 := append(append(filler(3), far), append(filler(22), blocker)...); !explainRecent20(a, b, histA3, histB) {
-		t.Fatal("前 20 筆內那一列在冷卻期外：⛔ 不擋，例外要成立")
-	}
-	if explainRecent20(a, b, histB, histB) {
-		t.Fatal("送出那一邊的 blocker 也在 20 筆內：⛔ 不是邊界")
-	}
-	b.SuppressedBy = string(signal.SuppressedByReservation)
-	if explainRecent20(a, b, histA, histB) {
-		t.Fatal("被保留鎖擋下：⛔ 不是最近 20 筆的邊界")
-	}
 }
 
 func TestInjectionFollowsEvalClock(t *testing.T) {
@@ -491,13 +466,14 @@ func TestInjectionFollowsEvalClock(t *testing.T) {
 		}
 	}
 	daily := time.Date(2026, 11, 22, 16, 0, 0, 0, time.UTC)
-	// data_at 之後、eval_at 之前寫入的外部訊號：要在這一輪評估之前就進庫（跟引擎的時鐘同一條時間線），而且這一輪標未確認。
+	// data_at 之後、eval_at 之前寫入的外部訊號：要在這一輪評估之前就進庫（跟引擎的時鐘同一條時間線）。
+	// I-142 之後只有「相關」的併發寫入（同一個身分鍵、候選窗口內）才標未確認；這一筆是日 K 的 BREAKDOWN，跟這一輪的 SUPPORT_BOUNCE 無關。
 	in.Signals = append(in.Signals, LiveSignal{ID: 700, Symbol: "2330", SignalType: "BREAKDOWN", Direction: "SELL", Price: 99, Support: 99.5,
 		Strength: 1, TS: daily, CreatedAt: e.DataAt.Add(50 * time.Millisecond)})
 	sortSignals(in)
 	r := replay(t, in)
-	if x := find(t, r, 103, "2330"); x.Group != GroupUnconfirmed || !strings.Contains(x.GroupReason, "data_at～eval_at") {
-		t.Fatalf("data_at～eval_at 之間的寫入要保留未確認：%s %s", x.Group, x.GroupReason)
+	if x := find(t, r, 103, "2330"); strings.Contains(x.GroupReason, "相關寫入") || x.A.Status != "signal_sent" {
+		t.Fatalf("無關的併發寫入⛔ 不標未確認、⛔ 不影響候選：%s %s（A %s）", x.Group, x.GroupReason, x.A.Status)
 	}
 	var ext, own uint64
 	db := r.dbA
@@ -630,8 +606,8 @@ func TestNonTargetDiffFromEitherSide(t *testing.T) {
 	bo := &store.Signal{Symbol: "2330", SignalType: "BREAKOUT", Direction: "BUY", Price: 106, Resistance: 105, Timestamp: base}
 	rec := Record{Eval: Eval{RunID: 1, Symbol: "2330"}, Day: "d", Group: GroupReconcilable, AMatch: MatchOK,
 		A: Outcome{Status: "no_signal"}, B: Outcome{Status: "signal_sent", Candidate: bo, Sent: bo, Persisted: true}}
-	markNonTarget(&rec, nil, nil, true)
-	if rec.NonTargetDiff == "" || rec.NonTargetExplained {
+	markNonTarget(&rec)
+	if rec.NonTargetDiff == "" {
 		t.Fatalf("A 沒有候選、B 送出 BREAKOUT 要記差異且未解釋：%+v", rec)
 	}
 	recs := append(mkRecs(9, "d"), rec)
@@ -654,8 +630,8 @@ func TestNonTargetDiffOneSidedSendWithSameStatus(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			rec := Record{Eval: Eval{RunID: 1, Symbol: "2330"}, Day: "d", Group: GroupReconcilable, AMatch: MatchOK, A: ab[0], B: ab[1]}
-			markNonTarget(&rec, nil, nil, true)
-			if !strings.Contains(rec.NonTargetDiff, "只有") || rec.NonTargetExplained {
+			markNonTarget(&rec)
+			if !strings.Contains(rec.NonTargetDiff, "只有") {
 				t.Fatalf("單側送出要記差異且未解釋：%+v", rec)
 			}
 			if s := Summarize(append(mkRecs(9, "d"), rec), []string{"d"}); s.Pass {
@@ -664,11 +640,11 @@ func TestNonTargetDiffOneSidedSendWithSameStatus(t *testing.T) {
 		})
 	}
 	same := Record{Eval: Eval{RunID: 2, Symbol: "2330"}, Day: "d", A: Outcome{Status: "degraded", Candidate: bo, Sent: bo}, B: Outcome{Status: "degraded", Candidate: bo, Sent: bo}}
-	if markNonTarget(&same, nil, nil, true); same.NonTargetDiff != "" || same.NonTargetAnomaly == "" {
+	if markNonTarget(&same); same.NonTargetDiff != "" || same.NonTargetAnomaly == "" {
 		t.Fatalf("兩邊都產生、都沒寫入：⛔ 不是差異、要列執行異常：%+v", same)
 	}
 	both := Record{Eval: Eval{RunID: 3, Symbol: "2330"}, Day: "d", A: Outcome{Status: "degraded", Candidate: bo, Sent: bo, Persisted: true}, B: Outcome{Status: "degraded", Candidate: bo, Sent: bo, Persisted: true}}
-	if markNonTarget(&both, nil, nil, true); both.NonTargetDiff != "" {
+	if markNonTarget(&both); both.NonTargetDiff != "" {
 		t.Fatalf("兩邊都寫入成功、內容相同：⛔ 不是差異：%q", both.NonTargetDiff)
 	}
 }
@@ -682,8 +658,8 @@ func TestNonTargetDiffOneSidedPersist(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			rec := Record{Eval: Eval{RunID: 1, Symbol: "2330"}, Day: "d", Group: GroupReconcilable, AMatch: MatchOK, A: ab[0], B: ab[1]}
-			markNonTarget(&rec, nil, nil, true)
-			if !strings.Contains(rec.NonTargetDiff, "寫入 signals") || rec.NonTargetExplained {
+			markNonTarget(&rec)
+			if !strings.Contains(rec.NonTargetDiff, "寫入 signals") {
 				t.Fatalf("單側寫入要記差異且未解釋：%+v", rec)
 			}
 			recs := append(mkRecs(9, "d"), rec)
@@ -741,7 +717,7 @@ func TestNonTargetStatusOnlyDiffIsAnomaly(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			rec := Record{Eval: Eval{RunID: 1, Symbol: "2330"}, Day: "d", Group: GroupReconcilable, AMatch: MatchOK, A: c.a, B: c.b}
-			markNonTarget(&rec, nil, nil, true)
+			markNonTarget(&rec)
 			if rec.NonTargetDiff != "" || rec.NonTargetAnomaly != c.want {
 				t.Fatalf("只比寫入、執行狀態另列：diff=%q anomaly=%q", rec.NonTargetDiff, rec.NonTargetAnomaly)
 			}
@@ -764,7 +740,7 @@ func TestNonTargetStatusOnlyDiffIsAnomaly(t *testing.T) {
 	bo2 := *bo
 	bo2.Price = 107
 	rec := Record{Eval: Eval{RunID: 2, Symbol: "2330"}, Day: "d", A: Outcome{Status: "signal_sent", Candidate: bo, Sent: bo, Persisted: true}, B: Outcome{Status: "signal_sent", Candidate: &bo2, Sent: &bo2, Persisted: true}}
-	if markNonTarget(&rec, nil, nil, true); !strings.Contains(rec.NonTargetDiff, "寫入的內容不同") {
+	if markNonTarget(&rec); !strings.Contains(rec.NonTargetDiff, "寫入的內容不同") {
 		t.Fatalf("寫入的內容不同要記差異：%q", rec.NonTargetDiff)
 	}
 }

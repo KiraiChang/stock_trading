@@ -162,12 +162,12 @@ type Summary struct {
 	Unexplained []Record
 	Explained   []Record
 	Abnormal    []Record
-	NonTarget   []Record // 非目標訊號 A、B 寫入 signals 的紀錄不同的評估（已解釋與未解釋都列）
+	NonTarget   []Record // 非目標訊號 A、B 寫入 signals 的紀錄不同的評估（I-142 之後一律未解釋）
 	Anomalies   []Record // 非目標訊號的評估裡，重播這一側的執行異常（另列、⛔ 不算差異）
 	CoverageOK  bool
 	// Comparable：覆蓋率達到門檻、⛔ 沒有原因不明的不一致——才輸出 A／B 比較。
 	Comparable bool
-	// Pass：Comparable，而且 B 的回歸檢查都通過（B 的短時間重複 0、Withhold 違規 0、非目標差異全部證實來自最近 20 筆的邊界）。
+	// Pass：Comparable，而且 B 的回歸檢查都通過（B 的短時間重複 0、Withhold 違規 0、非目標訊號 A、B 的差異 0——I-142）。
 	Pass     bool
 	Failures []string
 }
@@ -243,14 +243,8 @@ func Summarize(recs []Record, expected []string) Summary {
 		if len(m.WithholdViol) > 0 {
 			s.Failures = append(s.Failures, fmt.Sprintf("B 有 %d 筆在資料延遲時送出（應扣住）", len(m.WithholdViol)))
 		}
-		n := 0
-		for _, r := range s.NonTarget {
-			if !r.NonTargetExplained {
-				n++
-			}
-		}
-		if n > 0 {
-			s.Failures = append(s.Failures, fmt.Sprintf("非目標訊號 A、B 有 %d 筆差異無法證實來自最近 20 筆的邊界", n))
+		if n := len(s.NonTarget); n > 0 {
+			s.Failures = append(s.Failures, fmt.Sprintf("非目標訊號 A、B 有 %d 筆差異（I-142 之後 A 的判重⛔ 沒有筆數邊界，應為 0）", n))
 		}
 	}
 	s.Pass = s.Comparable && len(s.Failures) == 0
@@ -313,11 +307,7 @@ func WriteReport(w io.Writer, recs []Record, expected, notes, selfCheck []string
 	if len(s.NonTarget) > 0 {
 		fmt.Fprintf(w, "\n### 非目標訊號 A、B 的差異（逐筆）\n\n")
 		for _, r := range s.NonTarget {
-			ex := "⛔ 無法證實來自最近 20 筆的邊界"
-			if r.NonTargetExplained {
-				ex = "已證實：最近 20 筆的邊界"
-			}
-			fmt.Fprintf(w, "* run %d %s %s %s：%s（%s）\n", r.RunID, r.Symbol, r.EvalAt.Format(time.RFC3339), nonTargetType(r.A, r.B), r.NonTargetDiff, ex)
+			fmt.Fprintf(w, "* run %d %s %s %s：%s\n", r.RunID, r.Symbol, r.EvalAt.Format(time.RFC3339), nonTargetType(r.A, r.B), r.NonTargetDiff)
 		}
 	}
 	if len(s.Anomalies) > 0 {

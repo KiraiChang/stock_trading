@@ -960,7 +960,7 @@ history_append() {
   fileop history 'umask 077; printf "%s\n" "$2" >> "$1" && tail -n 200 "$1" | grep -xF -- "$2" >/dev/null' "$HISTORY_FILE" "$line" 2>/dev/null
 }
 
-# ── 停機預算與可部署時段（T-094 計畫書 3.1）──
+# ── 停機預算與可部署時段（T-094；規格見 development-workflow.md「部署閘門、回滾清單的歸屬與部署後驗證」）──
 # 停機預算：最後一次時段判斷到「最終檢查通過（含排程器已啟動）」，每一步的硬上限（含 timeout -k 的寬限）加總
 ceil_div() { echo $(( ($1 + $2 - 1) / $2 )); }
 # 停止確認裡一段等待的上限：第一次查詢＋⌈W／P⌉ 輪 ×（P＋查詢上限）（wait_sessions_zero 在累計等待 < W 時再等一輪）
@@ -1058,7 +1058,7 @@ window_report() {
   if window_check final "$b1"; then echo "==> 時段（有 migration）：$WIN_MSG"; else echo "==> ⚠️ 時段（有 migration）：$WIN_MSG"; fi
 }
 
-# ── 工作表與 backend 的 log（T-094 計畫書 3.2）──
+# ── 工作表與 backend 的 log（T-094；規格見 development-workflow.md「部署閘門、回滾清單的歸屬與部署後驗證」）──
 DEPLOY_PGOPTIONS=""
 # db_query SQL：唯讀查詢（timezone 是 DEPLOY_TZ），成功時把原始輸出（含結尾的換行）放進 DBQ_OUT；失敗回 docker／timeout 的結束碼
 DBQ_OUT=""
@@ -1111,7 +1111,7 @@ check_start_failed_log() {
   echo "==> backend 最近 $DEPLOY_LOG_LOOKBACK 的 log：⛔ 沒有 $LOG_START_FAILED"
 }
 
-# ── 部署後驗證用的讀取（T-094 計畫書 3.5）──
+# ── 部署後驗證用的讀取（T-094；規格見 development-workflow.md「部署閘門、回滾清單的歸屬與部署後驗證」）──
 # env_hash 容器ID：容器 Config.Env 裡「compose 交給 backend 的鍵」（ENV_KEYS，preflight 用 config_env_keys 讀一次）的完整項目排序後的 SHA-256（⛔ 不印出值）。
 # T-094 複審：每個項目用 {{json .}} 印成一行（值內的換行是 \n），多行值的後續行⛔ 不會被略過；compose 的 null（只寫鍵名、shell 沒設定）在容器裡是沒有 = 的項目
 ENV_TEMPLATE='{{range .Config.Env}}{{json .}}{{println}}{{end}}'
@@ -1994,7 +1994,7 @@ echo "==> 回滾清單 run_id $RUN_ID（$(ids_line CUR_ID)）；出問題時 ./d
 write_last "done" || echo "==> ⚠️ 寫不進最近一次部署的紀錄 $LAST_FILE（停在 manifest；一般 --rollback 照樣可以用）"
 HIST_STARTED=0
 
-# ── 8. 部署後驗證與摘要（T-094 計畫書 3.5；服務已經恢復，⛔ 不算在停機預算裡）──
+# ── 8. 部署後驗證與摘要（T-094；規格見 development-workflow.md「部署閘門、回滾清單的歸屬與部署後驗證」；服務已經恢復，⛔ 不算在停機預算裡）──
 post_verify
 print_summary
 if [ "${#VFAIL[@]}" -gt 0 ]; then

@@ -996,9 +996,12 @@ Redis 卻從 11-02 17:39 停用到 11-03 10:58 才在下一次重啟時恢復。
     `candle_gap_detection` 只有已知的 `2867` `partial`（`issue.md` I-113）⛔ 不用補；其他異常就手動補跑 `evaluation_universe_sync`（尾端會接著跑缺漏偵測）。
   - 補跑的端點：`POST /scheduler/sr-analysis/run`（不帶 `with_chip`）、`POST /scheduler/evaluation-universe-sync/run`；部署或回滾越過恢復期限、漏了 15:00 收盤批次時用
     `POST /scheduler/daily-close/run`（完整的 `RunDailyClose`，尾端照樣跑 `sr_zone_verify`；T-094）。後者要在 22:00 籌碼採集前結束；前者要在 23:00 含籌碼那輪之前結束（兩輪共用執行所有權）。
-  - 跟新 image 一起上時：**先**只切 `.env`（只重建 backend，⛔ 不 build；時段與 `running` 的檢查緊接在重建之前），**之後**才用一般部署上新 image。
-    ⛔ 不在同一個部署窗口「先改 `.env` 再跑 `./deploy.sh`」：T-094 版之前的 `deploy.sh` 在 `down` 之前只複查回測，⛔ 不複查時段與排程，build 的耗時沒有上限
-    （T-094 版會在 `down` 之前複查，但閘門的時段是照改之前的 `DEPLOY_WINDOWS`，仍要先切 `.env`、再同步時段、最後才部署）。
+  - 跟新 image 一起上時：**先**只切 `.env`（只重建 backend，⛔ 不 build；時段與 `running` 的檢查緊接在重建之前），切換成功**之後**才跑 `./deploy.sh` 上新 image。
+    兩步可以在同一個部署窗口（2026-12-04 T-093 v1.4 的切換接著部署 `8b18e53`，rc 0）。
+    ⛔ 不「改完 `.env` 直接跑 `./deploy.sh`」：`deploy.sh` 在 `down` 之前記下**納入比對的鍵**（這一次 compose 交給 backend 的鍵：兩個 `env_file` 加上
+    `compose.yml` 的 `environment`）在容器裡的值的雜湊、部署後再比；這些鍵只在 `.env` 改了值、還沒進容器，部署後驗證就不成立（rc 3），而 `--rollback` 只換回 image、⛔ 不還原 `.env`。
+    已經從 compose 設定移除的鍵⛔ 不在這一次的比對範圍，它的差異不會讓 rc 3，要另外確認。改的是排程時刻時，閘門的時段照的是改之前的 `DEPLOY_WINDOWS`，
+    要先切 `.env`、再看 `DEPLOY_WINDOWS` 要不要同步，最後才部署。
 - ⚠️ **2026-10-28 的載入指令已經作廢**：當時從 live 的 `deploy.sh` 用 `eval "$(LC_ALL=C grep -aE '^(export [A-Z_]+|PROJECT_DIR)=' deploy.sh)"`
   載入 `export` 的設定；2026-11-03 起 `REDIS_PASSWORD` ⛔ 不是 `export X=` 的寫法，照抄會讓它變成空的，2026-11-13 起設定也都不在 `deploy.sh` 了。
   ⛔ 不要再用。（當時另一個坑：live 的 `deploy.sh` ⛔ 不是有效的 UTF-8，GNU grep 要 `LC_ALL=C grep -a` 才會輸出。）
@@ -1012,16 +1015,22 @@ repo 的 `deploy.sh` 是範本（I-132 的 A3，2026-11-16）：複製到 script
 ⚠️ **live 的 scripts 目錄⛔ 沒有裝 `dc.sh`**（2026-11-30 實查）：給 live 的手動 compose 指令要寫成
 `DC=(docker compose -f compose.yml --project-directory "$PD")`、`"${DC[@]}" …`（跟 `deploy.sh` 相同，project 名稱才會是 `stock_trading`）。
 
-**live 的 `deploy.sh` 現況**（2026-12-03 16:55 換上 T-094 版；換檔紀錄在 `docs/plans/t094-deploy-gates-and-post-checks.md` 第八節，前一版 2026-12-02 的在 `git show 2962099:docs/plans/t087-migration-in-deploy.md` 第七節）：
+**live 的 `deploy.sh` 現況**（2026-12-03 16:55 換上 T-094 版；換檔紀錄在 `git show 1095500:docs/plans/t094-deploy-gates-and-post-checks.md` 第八節，前一版 2026-12-02 的在 `git show 2962099:docs/plans/t087-migration-in-deploy.md` 第七節）：
 * SHA-256 `f0462b149898…`：`init` `df7d872` 的範本（`3a569100…`）只改「要填的值」的 6 行（跟前一版相同）——
   `PROJECT_DIR="/opt/stacks/deploy/stock_trading/build/stock_trading/"`、`DEPLOY_BRANCH="init"`、`REDIS_ENV_FILE="/opt/stacks/scripts/redis/.env"`、
   `DB_CONTAINER="postgres-postgres-1"`、`DB_USER="trading_user"`、`BACKUP_DIR="/opt/stacks/deploy/db-backups"`；`DB_NAME`（`trading`）、`TRIAL_PG_IMAGE`（`postgres:16-alpine`）用範本的預設值。
 * 前一版（T-084＋T-087＋T-092，`8baf84f041c7`）備份在同目錄的 `deploy.sh.bak-202612031655`；更早的 `deploy.sh.bak-202612021612`（`abcf1c019b25`）⛔ 沒有 migration 的步驟，換回去之後只能在⛔ 沒有待套用的 migration 時拿它部署。
-* ⚠️ `.deploy-last` 要等第一次用 T-094 版部署才會產生；在那之前一般 `--rollback` 會停下，要用 `./deploy.sh --rollback --run-id <清單的 run_id>`（`.deploy-rollback` 第一行）。
+* `.deploy-last` 從 2026-12-04 第一次用 T-094 版部署起就有了，一般回滾用 `./deploy.sh --rollback`；`--run-id` 只在清單的歸屬不明時用（見下方「部署閘門、回滾清單的歸屬與部署後驗證」）。
+* **T-094 版的實機紀錄**：
+  - 時段閘門的反證：2026-12-03 17:03、17:05 時段外跑 `./deploy.sh`，停在 pull 之前（rc 1、⛔ 沒有寫 `.deploy-last`、狀態檔不變）。
+  - 第一次部署：2026-12-04 14:11（run_id `20261204T061126Z-342e05`）`03b364e` → `8b18e53`，rc 0；同一個窗口先跑了 T-093 v1.4 的 `.env` 切換，設定鍵的雜湊前後都是 `beaf3b5d3a5d`。
+  - 第二次：同日 15:13（run_id `20261204T071320Z-8e9df4`，`1-5 1512-1550 1850 after_close` 的窗口）`8b18e53` → `199cd5e`（I-142），rc 0。
+  - 兩次的摘要（版本、三個 image、migration、設定鍵雜湊、前端入口、時段）跟手寫的部署前後確認（部署前 live 與遠端 `init` 的版本、部署後的版本、`SR_ANALYSIS_CRON`、`scheduler started`、`panic`／`cron register failed`）都對得上，部署後驗證都是警告 0；T-094 依此收斂（2026-12-04）。
 * 備份目錄 `/opt/stacks/deploy/db-backups`（`app`、700）。scripts 目錄的狀態檔：`.deploy.lock`（部署鎖）、`.deploy-rollback`（回滾清單）、`.deploy-dbcheck`；
   套用過 migration 才有 `.deploy-db-after`；出現 `.deploy-incomplete` 表示上一次部署或回滾沒有完成（見下方「回滾」）。
   T-094 版起另有 `.deploy-last`（最近一次部署進行到哪一步）與 `.deploy-history`（部署紀錄，追加）；見下方「部署閘門、回滾清單的歸屬與部署後驗證」。
 * 範本改版之後，live 的檔照同一個程序重做：範本與新檔的 SHA-256 重算、6 行逐一替換（每行剛好 1 行）、先用暫存檔試跑 `--preflight` 再換檔，換之前先備份。
+  只改註解的範本改版⛔ 不用重做（例如 2026-12-04 T-094 收斂時把註解裡的計畫書節次改指本檔），等下一次有實質修改時一起換；live 的檔仍是上面記的 `df7d872` 範本。
 * ⚠️ **已知限制**（T-092 實作複審時發現，⛔ 沒有改）：`deploy.sh` 會繼承操作者 shell 的 `COMPOSE_PROJECT_NAME`（compose 讓它優先於資料夾名稱），⛔ 沒有擋。
   live 的 project 名稱來自 build 目錄的資料夾名（`stock_trading`），在 live 執行 `deploy.sh` 之前⛔ 不要設這個變數。
 
@@ -1157,7 +1166,7 @@ repo 的 `deploy.sh` 是範本（I-132 的 A3，2026-11-16）：複製到 script
 2026-11-16 live 第一次用新版部署就因此停在第 5 步的探測（120 秒後被 `timeout` 砍掉，當時的訊息誤報成「不認得 `-check-config`」；
 ⛔ 還沒 down）；readiness 的 `compose exec` 也會卡住，而且是在 down 之後。測試在偽終端機（`script`）裡執行 `deploy.sh` 重現這個情況。
 
-**部署閘門、回滾清單的歸屬與部署後驗證**（T-094；計畫書 `docs/plans/t094-deploy-gates-and-post-checks.md`）：取代每次上版手寫的部署前盤點、閘門、回滾前核對與部署後確認。
+**部署閘門、回滾清單的歸屬與部署後驗證**（T-094；計畫書原文 `git show 1095500:docs/plans/t094-deploy-gates-and-post-checks.md`）：取代每次上版手寫的部署前盤點、閘門、回滾前核對與部署後確認。
 之後的上版只要「業務前提的確認（例如前一案的觀察通過）＋`./deploy.sh`＋功能面的判讀」；功能面（訊號量級、排程實際觸發）仍由人查。
 
 * **可部署時段** `DEPLOY_WINDOWS`（預設 `1-5 1405-1450 1458;1-5 1512-1550 1850 after_close;6-7 0845-2350 2359`，`DEPLOY_TZ=Asia/Taipei`）：每段「星期 開始-結束 恢復期限 [after_close]」。
@@ -1179,6 +1188,14 @@ repo 的 `deploy.sh` 是範本（I-132 的 A3，2026-11-16）：複製到 script
   一般 `--rollback`：**有未完成標記時以標記為準**（標記的 `run_id` 要等於清單；上一輪在 `down` 之後失敗、新的嘗試被標記擋下時，`.deploy-last` 仍是上一輪的）；
   沒有標記時只接受 `.deploy-last` 是清單的 `run_id` 而且停在 `manifest`／`done`，其他情況（停在 `started`、別的 `run_id`、不存在、讀不懂）停下，
   只陳述事實並印出清單的目標與三個服務目前的狀態，要用 `./deploy.sh --rollback --run-id <清單的 run_id>` 明確指定才退回；`--schema-checked` 視同明確指定。
+  ⚠️ **開始前的檢查擋下的部署⛔ 不要回滾**：時段、`after_close`、排程與工作表、舊 backend 的 log、`run_id` 重用等檢查都在寫 `.deploy-last` 的 `started` **之前**，
+  擋下時訊息是「…停止部署（還沒 pull、還沒 down）」、⛔ 沒有未完成標記、服務⛔ 沒有動過，`.deploy-last` 與回滾清單都還是**上一輪的部署**——
+  上一輪的 `.deploy-last` 跟清單的 `run_id` 相同、而且停在 `manifest`／`done` 時（例如上一輪部署成功），一般 `--rollback` 的歸屬檢查會放行，
+  退回的是上一輪部署**之前**的 image（等於把上一輪的部署退掉）。處理：保留現況、照訊息查明原因後重跑 `./deploy.sh`；
+  真的懷疑要回滾，先拿這一次輸出開頭「部署鎖」那行的 `run_id` 對照 `.deploy-rollback` 第一行與 `.deploy-last`——兩者都不是這一次的 `run_id`，
+  就代表這一次⛔ 沒有留回滾目標、服務仍是上一輪部署的版本，⛔ 不回滾。
+  （2026-12-03 17:03、17:05 時段外被擋下的兩次只證明起始閘門會保留原狀：當時還⛔ 沒有 `.deploy-last`，一般 `--rollback` 本來就會停下；
+  2026-12-04 第一次部署之後才有會被放行的前提。）
 * **接手指令依當下實際的未完成標記**（⛔ 不依停在哪一步推定）：⛔ 沒有標記＝還沒 `down`、不用恢復；`deploy stopped`＝`down` 之後用 `./deploy.sh --rollback`，`down` 之前用 `--clear-incomplete`；
   `deploy migrating`＝T-087 的三步（`--confirm-migrator-stopped` → 核對 schema → `--rollback --schema-checked`；⛔ 不能 `--clear-incomplete`）——**有 migration 時 `down` 失敗留下的就是它**；
   `deploy starting`＝`./deploy.sh --rollback`。`down` 之前寫標記失敗（含已換檔、讀回逾時）時先刪掉這一次的標記（只刪內容是這個 `run_id` 的），再依實際標記提示。
@@ -1186,6 +1203,14 @@ repo 的 `deploy.sh` 是範本（I-132 的 A3，2026-11-16）：複製到 script
   最終檢查的接手指令在失敗那一刻才產生（成功路徑⛔ 不讀標記，讀標記的上限⛔ 不在停機預算裡）。
 * **log 的判斷**：讀進來的 log 用字串比對找，⛔ 不用 `printf | grep -q`——`set -o pipefail` 底下 `grep -q` 找到就結束，前面的 `printf` 可能因 broken pipe 失敗，
   整條管線被當成「沒找到」，長 log 會讓 `job_runs start failed`、`cron register failed` 的閘門錯誤放行（T-094 實作複審 P1；用約 90 KB 的假 log 回歸測試）。
+* **`.deploy-history`**（scripts 目錄，追加、`umask 077`）：一行「時刻 `run_id` 事件」，時刻是 `TZ="$DEPLOY_TZ" date '+%Y-%m-%dT%H:%M:%S%:z'`（偏移照 `DEPLOY_TZ`，預設 `Asia/Taipei` 才是 `+08:00`），寫入後讀回最後 200 行核對有這一行才算成功。事件：
+  * `start window=<時段>`（一般部署）或 `start outside-window`，在 `.deploy-last` 寫 `started` 之後；
+  * `outside-window <理由>`：只有 `--outside-window`，排在 `start outside-window` 之前；
+  * `manifest <三個服務的 image ID>`：回滾清單換上、`.deploy-last` 改 `manifest` 之後；
+  * `done verify=ok`／`done verify=failed <不成立的項數>`：部署後驗證之後；
+  * `stopped`：寫過 `started` 之後在任何一步停下（`die`）。開始前的檢查擋下的⛔ 不寫任何一行。
+  寫入失敗的語意：**時段外的理由**（`outside-window <理由>`）寫不進去或讀回不符就停止部署（還沒 pull、還沒 down）；其他事件寫不進去只印警告、部署照常；`stopped` 寫不進去⛔ 不印任何訊息（輸出與錯誤都丟掉），結束碼照原本停下的 1。
+  `todo.md` T-096 要在這份格式上加 `down`／`up` 的時刻。
 * **硬上限**：狀態檔（標記、`.deploy-last`、`.deploy-db-after`、備份前檢查與收尾、`.deploy-history`）每次操作 `FILE_OP_TIMEOUT_SEC` 5 秒；
   備份的建檔與 `pg_dump` 輸出、`pg_restore -l`（`RESTORE_LIST_TIMEOUT_SEC` 300 秒）的輸入，開檔都在受限的子程序裡；`down` 之後與回滾路徑上的 docker 呼叫都是 `timeout -k`。
 * **部署後驗證**（不成立 rc 3，history 記 `verify=failed`；⛔ 不保留標記，下一次部署⛔ 不會被擋）：新 backend 的 log ⛔ 沒有設定錯誤與 `panic`、有 `redis connected`
@@ -1324,7 +1349,7 @@ scripts 目錄試跑（腳本只認自己所在的目錄）。
 換上之前另要唯讀核對 `DB_CONTAINER`／`DB_NAME` 就是三個服務正在用的 DB：三個服務 `DATABASE_DSN` 的 host 與 database 要對得上（只取這兩項比對，⛔ 不印 DSN 與密碼），
 再從 python-server 用它自己的 DSN 唯讀查實例識別（SQL 同 `deploy.sh` 的 `INSTANCE_SQL`），跟用 `DB_CONTAINER`／`DB_USER`／`DB_NAME` 查到的逐字比對；不一致就⛔ 不換檔。
 2026-12-02 換檔時用的腳本是 repo 外的 `~/t092_swap/t087swap_dbcheck.sh`（T-084 計畫書第八節，原文 `git show 79f6ef0:docs/plans/t084-deploy-backtest-check.md`）。
-2026-12-03 換 T-094 版時，值都沒有變，DB 核對改成在產生新檔時比對「8 個要填的值跟正在用的 `deploy.sh` 完全相同」（T-094 計畫書第八節）。
+2026-12-03 換 T-094 版時，值都沒有變，DB 核對改成在產生新檔時比對「8 個要填的值跟正在用的 `deploy.sh` 完全相同」（`git show 1095500:docs/plans/t094-deploy-gates-and-post-checks.md` 第八節）。
 
 **換檔程序**（live 由專人執行；在 scripts 目錄、用部署帳號 `app`；指令每行 ≤ 80 字元、多行腳本用 base64 加 SHA-256 核對交付）：
 1. 核對 live 現在的 `deploy.sh` 的 SHA-256，確認暫存檔名都不存在、scripts 目錄的狀態檔（`.deploy*`）沒有多出未完成標記。
@@ -1335,7 +1360,7 @@ scripts 目錄試跑（腳本只認自己所在的目錄）。
 4. 用暫存檔跑 `--preflight`，rc 不是 0 就⛔ 不換檔。
 5. 備份舊檔（`deploy.sh.bak-<日期時間>`，已經存在就整串停下）、換上新檔，再跑一次 `./deploy.sh --preflight`，刪掉範本與產生腳本。
    換回舊檔：把備份複製回 `deploy.sh`，核對 SHA-256。
-各次的紀錄：2026-12-02（T-084＋T-087＋T-092）見 `git show 2962099:docs/plans/t087-migration-in-deploy.md` 第七節；2026-12-03（T-094）見 `docs/plans/t094-deploy-gates-and-post-checks.md` 第八節。
+各次的紀錄：2026-12-02（T-084＋T-087＋T-092）見 `git show 2962099:docs/plans/t087-migration-in-deploy.md` 第七節；2026-12-03（T-094）見 `git show 1095500:docs/plans/t094-deploy-gates-and-post-checks.md` 第八節。
 
 ### python 的套件版本與升級（T-083）
 

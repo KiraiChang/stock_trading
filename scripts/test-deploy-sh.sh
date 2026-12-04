@@ -1832,7 +1832,7 @@ else
   ng "（測試本身）run 沒寫執行檔沒有被擋：rc $RC"
 fi
 
-# ── 部署閘門、回滾清單的歸屬與部署後驗證（T-094；規格見 docs/plans/t094-deploy-gates-and-post-checks.md）──
+# ── 部署閘門、回滾清單的歸屬與部署後驗證（T-094；規格見 docs/development-workflow.md「部署閘門、回滾清單的歸屬與部署後驗證」）──
 echo "== 一之二、部署閘門與部署後驗證（T-094）"
 ep() { date -d "$1 +0800" +%s; }
 THU=2026-12-03   # 週四（平日）

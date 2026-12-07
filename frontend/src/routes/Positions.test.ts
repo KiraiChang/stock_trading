@@ -45,7 +45,7 @@ function portfolio(id: number, canWrite = true): Portfolio {
 const SHARES: Record<string, number> = { '1|2330': 100, '1|2454': 200, '2|2330': 300 }
 
 function position(symbol: string, pid: number, version = 0): Position {
-  return { portfolio_id: pid, symbol, shares: SHARES[`${pid}|${symbol}`] ?? 0, avg_cost: 10, realized_pnl: 0, version }
+  return { portfolio_id: pid, symbol, shares: String(SHARES[`${pid}|${symbol}`] ?? 0), avg_cost: '10', realized_pnl: '0', version }
 }
 
 function ds(over: Partial<TradeDataStatus> = {}): TradeDataStatus {
@@ -303,7 +303,7 @@ describe('Positions 寫入回應晚到（T-089 D5）', () => {
     await fireEvent.input(screen.getByTestId('trade-shares'), { target: { value: '1000' } })
     await fireEvent.input(screen.getByTestId('trade-price'), { target: { value: '50' } })
     await fireEvent.click(screen.getByTestId('save-trade'))
-    expect(addPositionTransaction).toHaveBeenCalledWith('2330', expect.objectContaining({ portfolio_id: 1, shares: 1000, expected_version: 0 }))
+    expect(addPositionTransaction).toHaveBeenCalledWith('2330', expect.objectContaining({ portfolio_id: 1, shares: '1000', expected_version: 0 }))
     await switchSymbol('2454')
     await fireEvent.input(screen.getByTestId('adjust-reason'), { target: { value: 'B 填到一半' } })
     const calls = vi.mocked(getPosition).mock.calls.length

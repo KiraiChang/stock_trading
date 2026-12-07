@@ -3,6 +3,8 @@ package store
 import (
 	"database/sql"
 	"time"
+
+	"github.com/shopspring/decimal"
 )
 
 type Candle struct {
@@ -911,31 +913,37 @@ type GroupMember struct {
 
 // Position is the materialized AVG-cost projection rebuilt transactionally
 // from immutable PositionTransaction events.
+// Position 是持股帳的投影。股數、平均成本與已實現損益用 decimal（T-098：DB 為 NUMERIC(18,4)，
+// JSON 輸出十進位字串）；持倉分析（portfolio.Analyzer、PositionAnalysis）照舊用 float64。
 type Position struct {
-	PortfolioID uint64    `db:"portfolio_id" json:"portfolio_id"`
-	Symbol      string    `db:"symbol"       json:"symbol"`
-	Shares      float64   `db:"shares"       json:"shares"`
-	AvgCost     float64   `db:"avg_cost"     json:"avg_cost"`
-	RealizedPnL float64   `db:"realized_pnl" json:"realized_pnl"`
-	Version     int64     `db:"version"      json:"version"`
-	LastEventID uint64    `db:"last_event_id" json:"last_event_id"`
-	UpdatedAt   time.Time `db:"updated_at"   json:"updated_at"`
+	PortfolioID uint64          `db:"portfolio_id" json:"portfolio_id"`
+	Symbol      string          `db:"symbol"       json:"symbol"`
+	Shares      decimal.Decimal `db:"shares"       json:"shares"`
+	AvgCost     decimal.Decimal `db:"avg_cost"     json:"avg_cost"`
+	RealizedPnL decimal.Decimal `db:"realized_pnl" json:"realized_pnl"`
+	Version     int64           `db:"version"      json:"version"`
+	LastEventID uint64          `db:"last_event_id" json:"last_event_id"`
+	UpdatedAt   time.Time       `db:"updated_at"   json:"updated_at"`
 }
 
 type PositionTransaction struct {
-	ID            uint64      `db:"id"              json:"id"`
-	PortfolioID   uint64      `db:"portfolio_id"    json:"portfolio_id"`
-	Symbol        string      `db:"symbol"          json:"symbol"`
-	EventType     string      `db:"event_type"      json:"event_type"`
-	OccurredAt    time.Time   `db:"occurred_at"     json:"occurred_at"`
-	Shares        NullFloat64 `db:"shares"          json:"shares,omitempty"`
-	Price         NullFloat64 `db:"price"           json:"price,omitempty"`
-	Fee           float64     `db:"fee"             json:"fee"`
-	Tax           float64     `db:"tax"             json:"tax"`
-	TargetShares  NullFloat64 `db:"target_shares"   json:"target_shares,omitempty"`
-	TargetAvgCost NullFloat64 `db:"target_avg_cost" json:"target_avg_cost,omitempty"`
-	Note          string      `db:"note"            json:"note"`
-	CreatedAt     time.Time   `db:"created_at"      json:"created_at"`
+	ID            uint64              `db:"id"              json:"id"`
+	PortfolioID   uint64              `db:"portfolio_id"    json:"portfolio_id"`
+	Symbol        string              `db:"symbol"          json:"symbol"`
+	EventType     string              `db:"event_type"      json:"event_type"`
+	OccurredAt    time.Time           `db:"occurred_at"     json:"occurred_at"`
+	Shares        decimal.NullDecimal `db:"shares"          json:"shares,omitempty"`
+	Price         decimal.NullDecimal `db:"price"           json:"price,omitempty"`
+	Fee           decimal.Decimal     `db:"fee"             json:"fee"`
+	Tax           decimal.Decimal     `db:"tax"             json:"tax"`
+	TargetShares  decimal.NullDecimal `db:"target_shares"   json:"target_shares,omitempty"`
+	TargetAvgCost decimal.NullDecimal `db:"target_avg_cost" json:"target_avg_cost,omitempty"`
+	Note          string              `db:"note"            json:"note"`
+	// CancelsEventID 只有 TRADE_CANCELLED 有值：被撤銷的 BUY／SELL 事件 ID（T-098）。
+	CancelsEventID NullInt64 `db:"cancels_event_id" json:"cancels_event_id"`
+	// CancelledByEventID 是查詢時推導的欄位：撤銷這筆成交的 TRADE_CANCELLED 事件 ID；⛔ 不是資料表欄位。
+	CancelledByEventID NullInt64 `db:"cancelled_by_event_id" json:"cancelled_by_event_id"`
+	CreatedAt          time.Time `db:"created_at"      json:"created_at"`
 }
 
 type PositionAnalysis struct {

@@ -3,11 +3,11 @@ package store
 import (
 	"context"
 	"errors"
-	"math"
 	"os"
 	"testing"
 	"time"
 
+	"github.com/shopspring/decimal"
 	"go.uber.org/zap"
 
 	"github.com/trading/backend/internal/config"
@@ -33,6 +33,10 @@ func newTestPositionRepo(t *testing.T) PositionRepo {
 	return NewPositionRepo(db)
 }
 
+func mustDec(s string) decimal.Decimal { return decimal.RequireFromString(s) }
+
+func nullDec(s string) decimal.NullDecimal { return decimal.NewNullDecimal(mustDec(s)) }
+
 func createTestPortfolio(t *testing.T, repo PositionRepo, id uint64) uint64 {
 	t.Helper()
 	sqlRepo := repo.(*positionRepo)
@@ -53,56 +57,56 @@ func TestPositionRepoAVGEventsAndAdjustment(t *testing.T) {
 
 	p, err := repo.ApplyEvent(ctx, portfolioID, &PositionTransaction{
 		Symbol: "2330", EventType: PositionEventBuy, OccurredAt: now,
-		Shares: NewNullFloat64(100), Price: NewNullFloat64(10), Fee: 10,
+		Shares: nullDec("100"), Price: nullDec("10"), Fee: mustDec("10"),
 	}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.Shares != 100 || math.Abs(p.AvgCost-10.1) > 1e-9 || p.Version != 1 {
+	if !p.Shares.Equal(mustDec("100")) || !p.AvgCost.Equal(mustDec("10.1")) || p.Version != 1 {
 		t.Fatalf("unexpected first BUY: %+v", p)
 	}
 	p, err = repo.ApplyEvent(ctx, portfolioID, &PositionTransaction{
 		Symbol: "2330", EventType: PositionEventBuy, OccurredAt: now.Add(time.Minute),
-		Shares: NewNullFloat64(100), Price: NewNullFloat64(20),
+		Shares: nullDec("100"), Price: nullDec("20"),
 	}, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if math.Abs(p.AvgCost-15.05) > 1e-9 {
+	if !p.AvgCost.Equal(mustDec("15.05")) {
 		t.Fatalf("unexpected AVG: %+v", p)
 	}
 	p, err = repo.ApplyEvent(ctx, portfolioID, &PositionTransaction{
 		Symbol: "2330", EventType: PositionEventSell, OccurredAt: now.Add(2 * time.Minute),
-		Shares: NewNullFloat64(50), Price: NewNullFloat64(30), Fee: 5, Tax: 2,
+		Shares: nullDec("50"), Price: nullDec("30"), Fee: mustDec("5"), Tax: mustDec("2"),
 	}, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.Shares != 150 || math.Abs(p.RealizedPnL-740.5) > 1e-9 || math.Abs(p.AvgCost-15.05) > 1e-9 {
+	if !p.Shares.Equal(mustDec("150")) || !p.RealizedPnL.Equal(mustDec("740.5")) || !p.AvgCost.Equal(mustDec("15.05")) {
 		t.Fatalf("unexpected SELL: %+v", p)
 	}
 	p, err = repo.ApplyEvent(ctx, portfolioID, &PositionTransaction{
 		Symbol: "2330", EventType: PositionEventAdjustment, OccurredAt: now.Add(3 * time.Minute),
-		TargetShares: NewNullFloat64(120), TargetAvgCost: NewNullFloat64(16), Note: "broker reconciliation",
+		TargetShares: nullDec("120"), TargetAvgCost: nullDec("16"), Note: "broker reconciliation",
 	}, 3)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.Shares != 120 || p.AvgCost != 16 || p.Version != 4 {
+	if !p.Shares.Equal(mustDec("120")) || !p.AvgCost.Equal(mustDec("16")) || p.Version != 4 {
 		t.Fatalf("unexpected ADJUSTMENT: %+v", p)
 	}
-	if math.Abs(p.RealizedPnL-740.5) > 1e-9 {
+	if !p.RealizedPnL.Equal(mustDec("740.5")) {
 		t.Fatalf("ADJUSTMENT must not invent cash flow or change realized PnL: %+v", p)
 	}
 	if _, err := repo.ApplyEvent(ctx, portfolioID, &PositionTransaction{
 		Symbol: "2330", EventType: PositionEventSell, OccurredAt: now,
-		Shares: NewNullFloat64(121), Price: NewNullFloat64(20),
+		Shares: nullDec("121"), Price: nullDec("20"),
 	}, 4); !errors.Is(err, ErrPositionInvalidEvent) {
 		t.Fatalf("expected invalid-event oversell rejection, got %v", err)
 	}
 	if _, err := repo.ApplyEvent(ctx, portfolioID, &PositionTransaction{
 		Symbol: "2330", EventType: PositionEventBuy, OccurredAt: now,
-		Shares: NewNullFloat64(1), Price: NewNullFloat64(20),
+		Shares: nullDec("1"), Price: nullDec("20"),
 	}, 2); err != ErrPositionVersionConflict {
 		t.Fatalf("expected version conflict, got %v", err)
 	}
@@ -117,22 +121,22 @@ func TestPositionRepoScopesSameSymbolByPortfolio(t *testing.T) {
 
 	first, err := repo.ApplyEvent(ctx, 1, &PositionTransaction{
 		Symbol: "2330", EventType: PositionEventBuy, OccurredAt: now,
-		Shares: NewNullFloat64(100), Price: NewNullFloat64(10),
+		Shares: nullDec("100"), Price: nullDec("10"),
 	}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	second, err := repo.ApplyEvent(ctx, 2, &PositionTransaction{
 		Symbol: "2330", EventType: PositionEventBuy, OccurredAt: now,
-		Shares: NewNullFloat64(50), Price: NewNullFloat64(20),
+		Shares: nullDec("50"), Price: nullDec("20"),
 	}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if first.PortfolioID != 1 || first.Shares != 100 || first.AvgCost != 10 {
+	if first.PortfolioID != 1 || !first.Shares.Equal(mustDec("100")) || !first.AvgCost.Equal(mustDec("10")) {
 		t.Fatalf("unexpected first scoped position: %+v", first)
 	}
-	if second.PortfolioID != 2 || second.Shares != 50 || second.AvgCost != 20 {
+	if second.PortfolioID != 2 || !second.Shares.Equal(mustDec("50")) || !second.AvgCost.Equal(mustDec("20")) {
 		t.Fatalf("unexpected second scoped position: %+v", second)
 	}
 	firstTransactions, err := repo.ListTransactions(ctx, 1, "2330", 10)

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/shopspring/decimal"
 	"go.uber.org/zap"
 
 	"github.com/trading/backend/internal/store"
@@ -97,7 +98,7 @@ func (h *PositionHandler) Get(c *gin.Context) {
 	row, err := h.repo.Get(c.Request.Context(), portfolioID, symbol)
 	if errors.Is(err, sql.ErrNoRows) {
 		c.JSON(http.StatusOK, gin.H{"position": gin.H{
-			"portfolio_id": portfolioID, "symbol": symbol, "shares": 0, "avg_cost": 0, "realized_pnl": 0, "version": 0,
+			"portfolio_id": portfolioID, "symbol": symbol, "shares": "0", "avg_cost": "0", "realized_pnl": "0", "version": 0,
 		}})
 		return
 	}
@@ -112,12 +113,13 @@ type positionEventRequest struct {
 	EventType       string   `json:"event_type"`
 	PortfolioID     uint64   `json:"portfolio_id"`
 	OccurredAt      string   `json:"occurred_at"`
-	Shares          *float64 `json:"shares"`
-	Price           *float64 `json:"price"`
-	Fee             float64  `json:"fee"`
-	Tax             float64  `json:"tax"`
-	ExpectedVersion int64    `json:"expected_version"`
-	Note            string   `json:"note"`
+	// 股數與金額接受十進位字串或 JSON 數字（照字面解析、⛔ 不經過浮點）；小數最多 4 位（T-098）。
+	Shares          *decimal.Decimal `json:"shares"`
+	Price           *decimal.Decimal `json:"price"`
+	Fee             decimal.Decimal  `json:"fee"`
+	Tax             decimal.Decimal  `json:"tax"`
+	ExpectedVersion int64            `json:"expected_version"`
+	Note            string           `json:"note"`
 }
 
 func (h *PositionHandler) AddTransaction(c *gin.Context) {
@@ -132,7 +134,7 @@ func (h *PositionHandler) AddTransaction(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "event_type must be BUY or SELL"})
 		return
 	}
-	if body.Fee < 0 || body.Tax < 0 {
+	if body.Fee.IsNegative() || body.Tax.IsNegative() {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "fee and tax must be >= 0"})
 		return
 	}
@@ -158,10 +160,10 @@ func (h *PositionHandler) AddTransaction(c *gin.Context) {
 		Fee: body.Fee, Tax: body.Tax, Note: strings.TrimSpace(body.Note),
 	}
 	if body.Shares != nil {
-		event.Shares = store.NewNullFloat64(*body.Shares)
+		event.Shares = decimal.NewNullDecimal(*body.Shares)
 	}
 	if body.Price != nil {
-		event.Price = store.NewNullFloat64(*body.Price)
+		event.Price = decimal.NewNullDecimal(*body.Price)
 	}
 	position, err := h.repo.ApplyEvent(c.Request.Context(), portfolioID, event, body.ExpectedVersion)
 	if errors.Is(err, store.ErrPositionVersionConflict) {
@@ -183,8 +185,8 @@ func (h *PositionHandler) Adjust(c *gin.Context) {
 	symbol := normalizePositionSymbol(c.Param("symbol"))
 	var body struct {
 		PortfolioID     uint64  `json:"portfolio_id"`
-		TargetShares    float64 `json:"target_shares"`
-		TargetAvgCost   float64 `json:"target_avg_cost"`
+		TargetShares    decimal.Decimal `json:"target_shares"`
+		TargetAvgCost   decimal.Decimal `json:"target_avg_cost"`
 		ExpectedVersion int64   `json:"expected_version"`
 		Reason          string  `json:"reason"`
 		OccurredAt      string  `json:"occurred_at"`
@@ -212,8 +214,8 @@ func (h *PositionHandler) Adjust(c *gin.Context) {
 	}
 	event := &store.PositionTransaction{
 		Symbol: symbol, EventType: store.PositionEventAdjustment, OccurredAt: occurredAt,
-		TargetShares:  store.NewNullFloat64(body.TargetShares),
-		TargetAvgCost: store.NewNullFloat64(body.TargetAvgCost), Note: strings.TrimSpace(body.Reason),
+		TargetShares:  decimal.NewNullDecimal(body.TargetShares),
+		TargetAvgCost: decimal.NewNullDecimal(body.TargetAvgCost), Note: strings.TrimSpace(body.Reason),
 	}
 	position, err := h.repo.ApplyEvent(c.Request.Context(), portfolioID, event, body.ExpectedVersion)
 	if errors.Is(err, store.ErrPositionVersionConflict) {

@@ -1,17 +1,21 @@
 import { apiFetch } from './client'
 
+// 持股帳的股數與金額是十進位字串（T-098：後端 NUMERIC(18,4)＋decimal，小數最多 4 位）；
+// 顯示前才轉成 number，送出時送字串、⛔ 不經過浮點運算。持倉分析（TradePlan）照舊是 number。
+export type DecimalString = string
+
 export interface Position {
   portfolio_id: number
   symbol: string
-  shares: number
-  avg_cost: number
-  realized_pnl: number
+  shares: DecimalString
+  avg_cost: DecimalString
+  realized_pnl: DecimalString
   version: number
   last_event_id?: number
   updated_at?: string
 }
 
-export type PositionEventType = 'OPENING_BALANCE' | 'BUY' | 'SELL' | 'ADJUSTMENT'
+export type PositionEventType = 'OPENING_BALANCE' | 'BUY' | 'SELL' | 'ADJUSTMENT' | 'TRADE_CANCELLED'
 
 export interface PositionTransaction {
   id: number
@@ -19,13 +23,16 @@ export interface PositionTransaction {
   symbol: string
   event_type: PositionEventType
   occurred_at: string
-  shares: number | null
-  price: number | null
-  fee: number
-  tax: number
-  target_shares: number | null
-  target_avg_cost: number | null
+  shares: DecimalString | null
+  price: DecimalString | null
+  fee: DecimalString
+  tax: DecimalString
+  target_shares: DecimalString | null
+  target_avg_cost: DecimalString | null
   note: string
+  // TRADE_CANCELLED 指向被撤銷的原成交；被撤銷的原成交帶 cancelled_by_event_id（T-098）
+  cancels_event_id?: number | null
+  cancelled_by_event_id?: number | null
   created_at: string
 }
 
@@ -166,10 +173,10 @@ export async function listPositionTransactions(symbol: string, portfolioID: numb
 export async function addPositionTransaction(symbol: string, input: {
   portfolio_id: number
   event_type: 'BUY' | 'SELL'
-  shares: number
-  price: number
-  fee?: number
-  tax?: number
+  shares: DecimalString
+  price: DecimalString
+  fee?: DecimalString
+  tax?: DecimalString
   occurred_at?: string
   expected_version: number
   note?: string
@@ -182,8 +189,8 @@ export async function addPositionTransaction(symbol: string, input: {
 
 export async function adjustPosition(symbol: string, input: {
   portfolio_id: number
-  target_shares: number
-  target_avg_cost: number
+  target_shares: DecimalString
+  target_avg_cost: DecimalString
   expected_version: number
   reason: string
   occurred_at?: string

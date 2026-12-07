@@ -1,6 +1,6 @@
-# T-098 現金與資金異動帳本 v0.6
+# T-098 現金與資金異動帳本 v0.7
 
-> v0.6 計畫審查通過、待實作。已確認首版採 stock_trading 本地帳、成交先記待交割、正式現金維持非負，估值匯率由 T-097 統一提供。對應 [待辦清單](../todo.md) 與 [T-081 第 10.1 節](./t081-layered-asset-allocation-and-rebalancing.md)。
+> v0.6 計畫審查通過；v0.7（2026-12-07）實作中，在 `t098` 分支（⛔ 不在 `init`），7.1 的裁決與 schema 見 7.1.1。已確認首版採 stock_trading 本地帳、成交先記待交割、正式現金維持非負，估值匯率由 T-097 統一提供。對應 [待辦清單](../todo.md) 與 [T-081 第 10.1 節](./t081-layered-asset-allocation-and-rebalancing.md)。
 
 ## 一、目標與範圍
 
@@ -81,6 +81,66 @@ T-081 以同一估值切點計算 **淨值＝已入帳現金＋已成交持倉�
 
 先核准 schema、定點精度、舊帳啟用與更正邊界。新增現金及待交割表，驗證重放、鎖、權限與唯一鍵。
 
+#### 7.1.1 裁決與 schema（v0.7，2026-12-07）
+
+**裁決**（使用者 2026-12-07）
+
+| 項目 | 結果 |
+|---|---|
+| 金額型別 | DB 一律 `DECIMAL(18,4)`（PostgreSQL `NUMERIC(18,4)`），Go 用 `github.com/shopspring/decimal` v1.4.0——跟 Akatengu（`97c5e8b` 的 backend 用同一套、同一版）一致 |
+| 小數位數 | **全部一致 4 位**：現金、待交割、股數、單價、費、稅、平均成本、已實現損益。輸入超過 4 位小數就拒絕（⛔ 不再讓 DB 靜默取整）。美股評估：美元交割到分、報價到 4 位，4 位都容得下；超過 4 位的碎股留給 T-097 |
+| 持股帳一起改 | `position_transactions`／`positions` 的 Go 型別與 API 一起改成 decimal（帳本目前⛔ 沒有實際使用，live 交易事件 0 筆） |
+| 成交額取整 | 股數 × 單價四捨五入（half-up）到 4 位，只取整這一次；費、稅照登錄值 |
+| 非零買入稅 | 首版拒絕（台股買進沒有證交稅） |
+| 已交割成交的更正 | 首版⛔ 不做；只開放未交割的撤銷（`TRADE_CANCELLED`）與現金差額更正 |
+| 人工現金股利（C5） | 首版延後；T-081 的 ROR 標示「股利未涵蓋」 |
+| 預計交割日 | 使用者輸入，系統⛔ 不推算 |
+
+**持股帳改成 decimal 的範圍與規則**
+
+* 改：`Position`、`PositionTransaction` 的金額與股數欄位、AVG 重放（`applyPositionEvent`）、`position_repo`、部位的 API（`position.go`）、前端的 `positions.ts` 與部位頁。
+* 重放的取整：BUY 之後平均成本 ＝ 總成本 ÷ 股數，四捨五入到 4 位；SELL 的已實現損益 ＝ 股數 ×（賣價 − 平均成本）− 費 − 稅，四捨五入到 4 位。每一步都取整，重放結果可重現。
+  原本 `float64` 算完由 PostgreSQL 存 4 位時才取整，帳本⛔ 沒有資料，⛔ 不用處理新舊口徑的差異。
+* ⛔ 不改：持倉分析（`portfolio/analyzer.go`）與 `position_analyses`。分析是估算（風險、RR、目標股數），在讀取持倉時把 decimal 轉成 `float64`，快照欄位照舊。
+* API 契約：金額與股數在 JSON 改成十進位字串（shopspring 的預設）；輸入接受字串或數字（數字照字面解析，⛔ 不經過浮點）。前端型別與顯示一起改。
+* DB：PostgreSQL／MySQL 的持股帳本來就是 `NUMERIC(18,4)`／`DECIMAL(18,4)`，⛔ 不用改型別。SQLite 的持股帳是 `REAL`，**照舊不改**（只用在單元測試；有效數字 15 位以內讀回轉 decimal 是原值，計畫書記為測試環境的限制）。
+
+**schema**（migration 083，三種 DB；PostgreSQL 型別，MySQL 用 `DECIMAL(18,4)`、SQLite 宣告 `DECIMAL(18,4)`）
+
+* `portfolio_cash_accounts`：`id`、`portfolio_id`（FK `portfolios`）、`currency`（`VARCHAR(3)`，首版只收 `TWD`）、`balance NUMERIC(18,4) NOT NULL CHECK (balance >= 0)`、`version BIGINT`、
+  `last_event_id`、`opening_effective_at`（期初切點）、`created_by_user_id`、`created_at`／`updated_at`；`UNIQUE(portfolio_id, currency)`。**沒有這一列＝尚未初始化**（期初確認為零也會有一列、餘額 0）。
+* `portfolio_cash_events`：`id`、`account_id`（FK）、`portfolio_id`、`currency`、`event_type`（`OPENING`／`DEPOSIT`／`WITHDRAWAL`／`CORRECTION`／`SETTLEMENT`）、
+  `amount NUMERIC(18,4) NOT NULL`（帶正負的實際變動；`DEPOSIT`、`WITHDRAWAL` 由 API 收正數再依類型定號）、`effective_at`（實際現金生效時間）、`effective_seq INT NOT NULL DEFAULT 0`（同時事件次序）、
+  `recorded_at`、`actor_user_id`、`idempotency_key VARCHAR(64)`、`request_hash CHAR(64)`（同鍵異內容判定）、`reason TEXT`、`evidence TEXT`、`settlement_id`（`SETTLEMENT` 才有）、`ref_event_id`（更正引用的事件）；
+  `UNIQUE(account_id, idempotency_key)`、`UNIQUE(settlement_id)`（一筆待交割最多一筆交割現金事件）；索引 `(account_id, effective_at, effective_seq, id)`。
+* `position_trade_settlements`：`id`、`portfolio_id`、`trade_event_id`（FK `position_transactions`，`UNIQUE`）、`currency`、`direction`（`PAY`／`RECEIVE`）、`amount NUMERIC(18,4) NOT NULL CHECK (amount > 0)`、
+  `expected_settle_date DATE`、`status`（`PENDING`／`SETTLED`／`CANCELLED`）、`cash_event_id`、`cancel_event_id`（`position_transactions` 的 `TRADE_CANCELLED`）、`idempotency_key`、`request_hash`、`version`、`created_at`／`updated_at`；
+  `UNIQUE(portfolio_id, idempotency_key)`（成交登錄的重送）。
+* `position_transactions` 加一欄 `cancels_event_id BIGINT NULL`（FK 自己，`UNIQUE`；只有 `TRADE_CANCELLED` 有值）。可為 NULL、舊版的 INSERT 有列欄位名，⛔ 不受影響。
+* 非負：`balance` 的 CHECK 守現況；歷史上每一點的非負由重放檢查（第三節第 3 點）守。加總與比較都在 Go 用 decimal 做，⛔ 不在 SQL 裡加總金額（SQLite 會變浮點）。
+
+**現金帳尚未初始化時登錄成交**：照現在的行為只寫持股帳、⛔ 不建待交割；初始化時由第三節第 4、6 點的盤點處理切點之後的成交。
+
+**7.1 的交付**：`go.mod` 加 shopspring/decimal；持股帳改 decimal（store、API、前端）；migration 083（三種 DB）；store 層的現金帳戶、現金事件、待交割、撤銷與排除撤銷的持股重放、鎖與冪等；單元測試。現金與交割的 API 和前端在 7.2。
+⚠️ migration 編號：`init` 上 T-091 已用 082；本分支合併前若 `init` 又多了 migration，要重新編號。
+
+#### 7.1.2 實作紀錄（2026-12-07，已實作／待 review）
+
+已完成 7.1.1 的交付；`backend/scripts/test.sh` 的 store、portfolio、handler 三個套件通過（SQLite）。PostgreSQL／MySQL 的 migration 與 PostgreSQL 的鎖和並行案例留在 7.3 的隔離驗證。
+store 介面：`PositionRepo` ⛔ 不變（handler 測試有 stub）；新增 `CashLedgerRepo`，跟持股帳同一個實作，成交與待交割才能同一事務寫入。
+
+實作時的取捨（計畫書沒寫到細節的部分，請 review 一起確認）：
+
+| 項目 | 做法 |
+|---|---|
+| 同時事件次序不明（1.1 第 4 點） | 同一（生效時間、期初、次序）的一組只靠事件 ID 排序。改用保守順序（組內先扣款後入帳）再驗一次，保守順序會不足就回「次序不明」，要求補 `effective_seq`；照實際順序就不足的回「餘額不足」並帶最早不足時點與差額 |
+| 撤銷的冪等 | 識別鍵是原成交 ID；內容是理由。同理由重送回原結果、不同理由回衝突，⛔ 不另存撤銷用的冪等鍵。操作者存在待交割列（`cancelled_by_user_id`），`position_transactions` 只加 `cancels_event_id` 一欄 |
+| 缺待交割列的錯登成交（第三節第 6 點） | 現金帳已初始化、成交在切點之後才可撤銷；同一事務補一列 `CANCELLED` 的對應列（冪等鍵 `cancel-gap:<成交 ID>`、預計日期填成交日）。有效成交用 `CreateSettlementForTrade` 補建 |
+| 版本 | 交割確認與撤銷檢查待交割列的版本（必填）；入金、出金、更正的帳戶版本為選填，非負由重放把關 |
+| 時間 | 交割的生效時間⛔ 不能早於成交時間或期初切點；所有時間存 UTC、截到微秒；排序在 Go 端做（SQLite 的時間字串⛔ 不保證可依字面排序） |
+| 未初始化時附了待交割資料 | 忽略、⛔ 不建待交割（照現在的行為），回傳的待交割為 null |
+| API 契約 | 部位的 JSON：股數與金額改成十進位字串；輸入接受字串或數字。前端送字面字串、顯示到 4 位小數。歷史頁的「已撤銷」標示留在 7.2 |
+
 ### 7.2 成交及交割入口
 
 沿用既有成交表單，加上預計日期與待交割狀態；交割用獨立確認入口。完成資金不足提示、保留輸入、重送及未交割清單。加入未交割成交撤銷與原子重放。
@@ -106,6 +166,7 @@ T-081 以同一估值切點計算 **淨值＝已入帳現金＋已成交持倉�
 
 ## 修訂紀錄
 
+* v0.7（2026-12-07）：7.1 已實作／待 review（7.1.2）。在 `t098` 分支開始實作；7.1.1 記使用者裁決——金額一律 `DECIMAL(18,4)`、小數全部 4 位、Go 用 shopspring/decimal（跟 Akatengu 同一套）、持股帳一起改成 decimal（分析與 `position_analyses` 照舊用 `float64`）、其餘照建議；schema（migration 083）。
 * v0.6（2026-12-07）：指定撤銷事件存放位置及重放規則，補舊版回退防護與重升版盤點（C8），以及交易歷史跨頁撤銷標記（C9）。計畫審查通過，併入第八節 migration 欄位及約束描述的 P3 修正（C8）。
 * v0.5（2026-12-07）：補撤銷未交割成交（C9）、啟用及重升版盤點（C3、C8）、資料庫驗證範圍（C2～C4、C8、C9）及修訂日期。
 * v0.4（2026-12-07）：依 review 確認本地帳及待交割，明定非負判定時間、T-081 淨值及 T-097 匯率責任。補操作、時序、回滾驗收（C2～C4、C6～C8）。

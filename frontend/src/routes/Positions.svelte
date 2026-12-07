@@ -268,10 +268,10 @@
     const input = {
       portfolio_id: s.portfolioID,
       event_type: eventType,
-      shares: Number(trade.shares),
-      price: Number(trade.price),
-      fee: Number(trade.fee || 0),
-      tax: Number(trade.tax || 0),
+      shares: decimalInput(trade.shares),
+      price: decimalInput(trade.price),
+      fee: decimalInput(trade.fee, '0'),
+      tax: decimalInput(trade.tax, '0'),
       expected_version: current.version,
       note: trade.note.trim(),
     }
@@ -309,8 +309,8 @@
     if (busyByKey[k]) return
     const input = {
       portfolio_id: s.portfolioID,
-      target_shares: Number(adjustment.shares),
-      target_avg_cost: Number(adjustment.avgCost),
+      target_shares: decimalInput(adjustment.shares, '0'),
+      target_avg_cost: decimalInput(adjustment.avgCost, '0'),
       expected_version: current.version,
       reason: adjustment.reason.trim(),
     }
@@ -332,6 +332,15 @@
 
   function num(value?: number | null): string {
     return value == null ? '—' : value.toLocaleString('zh-TW', { maximumFractionDigits: 2 })
+  }
+  // 持股帳的十進位字串：顯示到 4 位小數（跟帳本一致）
+  function dec(value?: string | null): string {
+    return value == null || value === '' ? '—' : Number(value).toLocaleString('zh-TW', { maximumFractionDigits: 4 })
+  }
+  // type=number 的輸入綁定出來是 number；送出前轉回字面字串（後端照字面解析，小數超過 4 位會被拒絕）
+  function decimalInput(value: unknown, fallback = ''): string {
+    const s = value == null ? '' : String(value).trim()
+    return s === '' ? fallback : s
   }
   function pct(value?: number | null): string {
     return value == null ? '—' : `${(value * 100).toFixed(2)}%`
@@ -459,12 +468,12 @@
         <h2 class="text-white text-sm font-semibold mb-3">目前持股狀態</h2>
         {#if current}
           <div class="grid grid-cols-2 gap-3 text-sm" data-testid="position-card">
-            <div><p class="text-muted text-xs">狀態</p><p class="text-white">{current.shares > 0 ? 'LONG' : 'FLAT'}</p></div>
+            <div><p class="text-muted text-xs">狀態</p><p class="text-white">{Number(current.shares) > 0 ? 'LONG' : 'FLAT'}</p></div>
             <div><p class="text-muted text-xs">Portfolio</p><p class="text-white">{current.portfolio_id}</p></div>
             <div><p class="text-muted text-xs">版本</p><p class="text-white">{current.version}</p></div>
-            <div><p class="text-muted text-xs">股數</p><p class="text-white" data-testid="position-shares">{num(current.shares)}</p></div>
-            <div><p class="text-muted text-xs">AVG 成本</p><p class="text-white">{num(current.avg_cost)}</p></div>
-            <div class="col-span-2"><p class="text-muted text-xs">已實現損益</p><p class={current.realized_pnl >= 0 ? 'text-rise' : 'text-fall'}>{num(current.realized_pnl)}</p></div>
+            <div><p class="text-muted text-xs">股數</p><p class="text-white" data-testid="position-shares">{dec(current.shares)}</p></div>
+            <div><p class="text-muted text-xs">AVG 成本</p><p class="text-white">{dec(current.avg_cost)}</p></div>
+            <div class="col-span-2"><p class="text-muted text-xs">已實現損益</p><p class={Number(current.realized_pnl) >= 0 ? 'text-rise' : 'text-fall'}>{dec(current.realized_pnl)}</p></div>
           </div>
         {:else}<p class="text-muted text-sm">輸入股票代號載入；沒有交易時視為 FLAT。</p>{/if}
       </div>
@@ -584,7 +593,7 @@
         <div class="space-y-2 max-h-80 overflow-auto">
           {#each transactions as tx}
             <div class="border border-border rounded p-2 text-xs flex justify-between">
-              <span class="text-white">{tx.event_type} {num(tx.shares ?? tx.target_shares)} @ {num(tx.price ?? tx.target_avg_cost)}</span>
+              <span class="text-white">{tx.event_type} {dec(tx.shares ?? tx.target_shares)} @ {dec(tx.price ?? tx.target_avg_cost)}</span>
               <span class="text-muted">{dt(tx.occurred_at)}</span>
             </div>
           {/each}

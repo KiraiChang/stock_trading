@@ -34,8 +34,8 @@ describe('positions api portfolio scope', () => {
     await addPositionTransaction('2330', {
       portfolio_id: 7,
       event_type: 'BUY',
-      shares: 100,
-      price: 10,
+      shares: '100',
+      price: '10',
       expected_version: 0,
     })
 

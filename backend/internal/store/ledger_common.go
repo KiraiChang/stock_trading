@@ -1,0 +1,88 @@
+package store
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/shopspring/decimal"
+)
+
+// LedgerScale 是持股帳、現金帳與待交割金額共用的小數位數（T-098：DB 一律 NUMERIC(18,4)）。
+const LedgerScale int32 = 4
+
+// ledgerMaxAbs 是 NUMERIC(18,4) 的上界（整數部分最多 14 位）。
+var ledgerMaxAbs = decimal.New(1, 14)
+
+// checkLedgerDecimal 檢查一個帳務數值：小數超過 4 位或超出 NUMERIC(18,4) 就拒絕，
+// ⛔ 不讓 DB 靜默取整。
+func checkLedgerDecimal(name string, d decimal.Decimal) error {
+	if !d.Equal(d.Round(LedgerScale)) {
+		return fmt.Errorf("%s has more than %d decimal places", name, LedgerScale)
+	}
+	if d.Abs().GreaterThanOrEqual(ledgerMaxAbs) {
+		return fmt.Errorf("%s exceeds NUMERIC(18,4)", name)
+	}
+	return nil
+}
+
+func checkLedgerNullDecimal(name string, d decimal.NullDecimal) error {
+	if !d.Valid {
+		return nil
+	}
+	return checkLedgerDecimal(name, d.Decimal)
+}
+
+// ledgerTime 把時間統一成 UTC、截到微秒（PostgreSQL 的精度），讓重送比對與排序在三種 DB 一致。
+func ledgerTime(t time.Time) time.Time {
+	return t.UTC().Truncate(time.Microsecond)
+}
+
+// ledgerDate 只保留日期（UTC 零時），用於 DATE 欄位。
+func ledgerDate(t time.Time) time.Time {
+	y, m, d := t.Date()
+	return time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+}
+
+func lockClauseFor(driver string) string {
+	if driver == "pgx" || driver == "mysql" {
+		return " FOR UPDATE"
+	}
+	return ""
+}
+
+// ledgerRequestHash 以固定順序的欄位算請求內容的指紋，用來判定「同鍵異內容」。
+// decimal 用 String()（去掉尾端的 0），時間用 RFC3339Nano（UTC）。
+func ledgerRequestHash(parts ...any) string {
+	var b strings.Builder
+	for i, p := range parts {
+		if i > 0 {
+			b.WriteByte(0x1f)
+		}
+		switch v := p.(type) {
+		case decimal.Decimal:
+			b.WriteString(v.String())
+		case decimal.NullDecimal:
+			if v.Valid {
+				b.WriteString(v.Decimal.String())
+			} else {
+				b.WriteString("null")
+			}
+		case time.Time:
+			b.WriteString(ledgerTime(v).Format(time.RFC3339Nano))
+		default:
+			fmt.Fprint(&b, v)
+		}
+	}
+	sum := sha256.Sum256([]byte(b.String()))
+	return hex.EncodeToString(sum[:])
+}
+
+func checkIdempotencyKey(key string) error {
+	if key == "" || len(key) > 64 {
+		return fmt.Errorf("idempotency key must be 1-64 characters")
+	}
+	return nil
+}

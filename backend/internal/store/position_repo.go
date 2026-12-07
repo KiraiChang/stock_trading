@@ -5,10 +5,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"math"
+	"sort"
 	"time"
 
 	"github.com/jmoiron/sqlx"
+	"github.com/shopspring/decimal"
 )
 
 const (
@@ -16,6 +17,10 @@ const (
 	PositionEventBuy            = "BUY"
 	PositionEventSell           = "SELL"
 	PositionEventAdjustment     = "ADJUSTMENT"
+	// PositionEventTradeCancelled 撤銷一筆未交割的 BUY／SELL（T-098）。只能由 CancelTrade 寫入；
+	// 本身⛔ 不計算股數、成本或損益，重放時排除它指向的原成交。舊版遇到這個類型會回
+	// unsupported 而整筆失敗（fail-closed）。
+	PositionEventTradeCancelled = "TRADE_CANCELLED"
 )
 
 var (
@@ -50,13 +55,18 @@ func requirePortfolioID(portfolioID uint64) error {
 	return nil
 }
 
+const positionColumns = `portfolio_id,symbol,shares,avg_cost,realized_pnl,version,last_event_id,updated_at`
+
+const positionTransactionColumns = `id,portfolio_id,symbol,event_type,occurred_at,shares,price,fee,tax,
+	target_shares,target_avg_cost,note,cancels_event_id,created_at`
+
 func (r *positionRepo) List(ctx context.Context, portfolioID uint64) ([]Position, error) {
 	if err := requirePortfolioID(portfolioID); err != nil {
 		return nil, err
 	}
 	var rows []Position
 	err := r.db.SelectContext(ctx, &rows, r.db.Rebind(`
-			SELECT portfolio_id,symbol,shares,avg_cost,realized_pnl,version,last_event_id,updated_at
+			SELECT `+positionColumns+`
 			FROM positions WHERE portfolio_id=? AND shares>0 ORDER BY updated_at DESC,symbol
 		`), portfolioID)
 	return rows, err
@@ -68,7 +78,7 @@ func (r *positionRepo) Get(ctx context.Context, portfolioID uint64, symbol strin
 	}
 	var row Position
 	err := r.db.GetContext(ctx, &row, r.db.Rebind(`
-			SELECT portfolio_id,symbol,shares,avg_cost,realized_pnl,version,last_event_id,updated_at
+			SELECT `+positionColumns+`
 			FROM positions WHERE portfolio_id=? AND symbol=?
 		`), portfolioID, symbol)
 	if err != nil {
@@ -77,116 +87,178 @@ func (r *positionRepo) Get(ctx context.Context, portfolioID uint64, symbol strin
 	return &row, nil
 }
 
+// ListTransactions 回傳原成交與撤銷事件；被撤銷的原成交帶 cancelled_by_event_id。
+// 撤銷關係用 LEFT JOIN 從完整事件帳取得，撤銷事件分在另一頁也能標示原成交（T-098 C9）。
 func (r *positionRepo) ListTransactions(ctx context.Context, portfolioID uint64, symbol string, limit int) ([]PositionTransaction, error) {
 	if err := requirePortfolioID(portfolioID); err != nil {
 		return nil, err
 	}
 	var rows []PositionTransaction
 	err := r.db.SelectContext(ctx, &rows, r.db.Rebind(`
-			SELECT id,portfolio_id,symbol,event_type,occurred_at,shares,price,fee,tax,
-			       target_shares,target_avg_cost,note,created_at
-			FROM position_transactions WHERE portfolio_id=? AND symbol=?
-			ORDER BY occurred_at DESC,id DESC LIMIT ?
+			SELECT t.id,t.portfolio_id,t.symbol,t.event_type,t.occurred_at,t.shares,t.price,t.fee,t.tax,
+			       t.target_shares,t.target_avg_cost,t.note,t.cancels_event_id,
+			       c.id AS cancelled_by_event_id,t.created_at
+			FROM position_transactions t
+			LEFT JOIN position_transactions c ON c.cancels_event_id=t.id
+			WHERE t.portfolio_id=? AND t.symbol=?
+			ORDER BY t.occurred_at DESC,t.id DESC LIMIT ?
 		`), portfolioID, symbol, limit)
 	return rows, err
 }
 
 func (r *positionRepo) ApplyEvent(ctx context.Context, portfolioID uint64, event *PositionTransaction, expectedVersion int64) (*Position, error) {
-	if err := requirePortfolioID(portfolioID); err != nil {
-		return nil, err
-	}
-	event.PortfolioID = portfolioID
-	tx, err := r.db.BeginTxx(ctx, nil)
+	result, err := r.ApplyTrade(ctx, portfolioID, event, expectedVersion, nil)
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
-
-	current := Position{PortfolioID: portfolioID, Symbol: event.Symbol}
-	lockClause := ""
-	if r.driver == "pgx" || r.driver == "mysql" {
-		lockClause = " FOR UPDATE"
-	}
-	err = tx.GetContext(ctx, &current, tx.Rebind(`
-			SELECT portfolio_id,symbol,shares,avg_cost,realized_pnl,version,last_event_id,updated_at
-			FROM positions WHERE portfolio_id=? AND symbol=?
-		`+lockClause), portfolioID, event.Symbol)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return nil, err
-	}
-	existed := !errors.Is(err, sql.ErrNoRows)
-	if !existed {
-		current = Position{PortfolioID: portfolioID, Symbol: event.Symbol}
-	}
-	if current.Version != expectedVersion {
-		return nil, ErrPositionVersionConflict
-	}
-	eventID, err := r.insertEvent(ctx, tx, event)
-	if err != nil {
-		return nil, err
-	}
-	var events []PositionTransaction
-	if err := tx.SelectContext(ctx, &events, tx.Rebind(`
-			SELECT id,portfolio_id,symbol,event_type,occurred_at,shares,price,fee,tax,
-			       target_shares,target_avg_cost,note,created_at
-			FROM position_transactions WHERE portfolio_id=? AND symbol=? ORDER BY occurred_at,id
-		`), portfolioID, event.Symbol); err != nil {
-		return nil, err
-	}
-	nextVersion := current.Version + 1
-	current = Position{PortfolioID: portfolioID, Symbol: event.Symbol}
-	for i := range events {
-		if err := applyPositionEvent(&current, &events[i]); err != nil {
-			return nil, fmt.Errorf("replay position event %d: %w", events[i].ID, err)
-		}
-	}
-	current.Version = nextVersion
-	current.LastEventID = eventID
-	if err := r.upsertPosition(ctx, tx, &current, existed, expectedVersion); err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return r.Get(ctx, portfolioID, event.Symbol)
+	return result.Position, nil
 }
 
+// validateNewPositionEvent 檢查新寫入的事件（舊事件的重放口徑⛔ 不受影響）。
+func validateNewPositionEvent(event *PositionTransaction) error {
+	switch event.EventType {
+	case PositionEventOpeningBalance, PositionEventBuy, PositionEventSell, PositionEventAdjustment:
+	case PositionEventTradeCancelled:
+		return fmt.Errorf("%w: TRADE_CANCELLED is written by CancelTrade only", ErrPositionInvalidEvent)
+	default:
+		return fmt.Errorf("%w: unsupported position event type %q", ErrPositionInvalidEvent, event.EventType)
+	}
+	for _, f := range []struct {
+		name string
+		v    decimal.NullDecimal
+	}{
+		{"shares", event.Shares}, {"price", event.Price},
+		{"target_shares", event.TargetShares}, {"target_avg_cost", event.TargetAvgCost},
+	} {
+		if err := checkLedgerNullDecimal(f.name, f.v); err != nil {
+			return fmt.Errorf("%w: %v", ErrPositionInvalidEvent, err)
+		}
+	}
+	for _, f := range []struct {
+		name string
+		v    decimal.Decimal
+	}{{"fee", event.Fee}, {"tax", event.Tax}} {
+		if err := checkLedgerDecimal(f.name, f.v); err != nil {
+			return fmt.Errorf("%w: %v", ErrPositionInvalidEvent, err)
+		}
+		if f.v.IsNegative() {
+			return fmt.Errorf("%w: %s must be >= 0", ErrPositionInvalidEvent, f.name)
+		}
+	}
+	// 首版拒絕非零買入稅（台股買進沒有證交稅；AVG 口徑只計手續費）。
+	if (event.EventType == PositionEventBuy || event.EventType == PositionEventOpeningBalance) && !event.Tax.IsZero() {
+		return fmt.Errorf("%w: BUY tax must be 0", ErrPositionInvalidEvent)
+	}
+	if event.CancelsEventID.Valid {
+		return fmt.Errorf("%w: cancels_event_id is only for TRADE_CANCELLED", ErrPositionInvalidEvent)
+	}
+	return nil
+}
+
+func (r *positionRepo) lockPosition(ctx context.Context, tx *sqlx.Tx, portfolioID uint64, symbol string) (Position, bool, error) {
+	current := Position{PortfolioID: portfolioID, Symbol: symbol}
+	err := tx.GetContext(ctx, &current, tx.Rebind(`
+			SELECT `+positionColumns+`
+			FROM positions WHERE portfolio_id=? AND symbol=?
+		`+lockClauseFor(r.driver)), portfolioID, symbol)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Position{PortfolioID: portfolioID, Symbol: symbol}, false, nil
+	}
+	if err != nil {
+		return Position{}, false, err
+	}
+	return current, true, nil
+}
+
+func (r *positionRepo) getPositionTx(ctx context.Context, tx *sqlx.Tx, portfolioID uint64, symbol string) (*Position, error) {
+	var row Position
+	err := tx.GetContext(ctx, &row, tx.Rebind(`SELECT `+positionColumns+` FROM positions WHERE portfolio_id=? AND symbol=?`),
+		portfolioID, symbol)
+	if errors.Is(err, sql.ErrNoRows) {
+		return &Position{PortfolioID: portfolioID, Symbol: symbol}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &row, nil
+}
+
+// replayPosition 依 (occurred_at, id) 重放一檔的全部事件。先收集 TRADE_CANCELLED 指向的原成交，
+// 再按原順序排除被撤銷的成交、重放其餘事件；撤銷事件本身⛔ 不計算。
+func (r *positionRepo) replayPosition(ctx context.Context, tx *sqlx.Tx, portfolioID uint64, symbol string) (Position, error) {
+	var events []PositionTransaction
+	if err := tx.SelectContext(ctx, &events, tx.Rebind(`
+			SELECT `+positionTransactionColumns+`
+			FROM position_transactions WHERE portfolio_id=? AND symbol=?
+		`), portfolioID, symbol); err != nil {
+		return Position{}, err
+	}
+	sort.SliceStable(events, func(i, j int) bool {
+		if !events[i].OccurredAt.Equal(events[j].OccurredAt) {
+			return events[i].OccurredAt.Before(events[j].OccurredAt)
+		}
+		return events[i].ID < events[j].ID
+	})
+	cancelled := make(map[uint64]bool)
+	for i := range events {
+		if events[i].EventType == PositionEventTradeCancelled {
+			if !events[i].CancelsEventID.Valid {
+				return Position{}, fmt.Errorf("%w: TRADE_CANCELLED %d has no cancels_event_id", ErrPositionInvalidEvent, events[i].ID)
+			}
+			cancelled[uint64(events[i].CancelsEventID.Int64)] = true
+		}
+	}
+	current := Position{PortfolioID: portfolioID, Symbol: symbol}
+	for i := range events {
+		if events[i].EventType == PositionEventTradeCancelled || cancelled[events[i].ID] {
+			continue
+		}
+		if err := applyPositionEvent(&current, &events[i]); err != nil {
+			return Position{}, fmt.Errorf("replay position event %d: %w", events[i].ID, err)
+		}
+	}
+	return current, nil
+}
+
+// applyPositionEvent 以 decimal 重放一筆事件。BUY 後的 AVG 與 SELL 的已實現損益都四捨五入
+// （遠離零）到 4 位，每一步取整，重放結果可重現。
 func applyPositionEvent(position *Position, event *PositionTransaction) error {
 	switch event.EventType {
 	case PositionEventOpeningBalance, PositionEventBuy:
-		if !event.Shares.Valid || !event.Price.Valid || event.Shares.Float64 <= 0 || event.Price.Float64 <= 0 {
+		if !event.Shares.Valid || !event.Price.Valid || !event.Shares.Decimal.IsPositive() || !event.Price.Decimal.IsPositive() {
 			return fmt.Errorf("%w: BUY requires positive shares and price", ErrPositionInvalidEvent)
 		}
-		qty := event.Shares.Float64
-		totalCost := position.Shares*position.AvgCost + qty*event.Price.Float64 + event.Fee
-		position.Shares += qty
-		position.AvgCost = totalCost / position.Shares
+		qty := event.Shares.Decimal
+		totalCost := position.Shares.Mul(position.AvgCost).Add(qty.Mul(event.Price.Decimal)).Add(event.Fee)
+		position.Shares = position.Shares.Add(qty)
+		position.AvgCost = totalCost.DivRound(position.Shares, LedgerScale)
 	case PositionEventSell:
-		if !event.Shares.Valid || !event.Price.Valid || event.Shares.Float64 <= 0 || event.Price.Float64 <= 0 {
+		if !event.Shares.Valid || !event.Price.Valid || !event.Shares.Decimal.IsPositive() || !event.Price.Decimal.IsPositive() {
 			return fmt.Errorf("%w: SELL requires positive shares and price", ErrPositionInvalidEvent)
 		}
-		qty := event.Shares.Float64
-		if qty > position.Shares+1e-9 {
+		qty := event.Shares.Decimal
+		if qty.GreaterThan(position.Shares) {
 			return fmt.Errorf("%w: SELL shares exceed current position", ErrPositionInvalidEvent)
 		}
-		position.RealizedPnL += qty*(event.Price.Float64-position.AvgCost) - event.Fee - event.Tax
-		position.Shares -= qty
-		if math.Abs(position.Shares) < 1e-9 {
-			position.Shares = 0
-			position.AvgCost = 0
+		pnl := qty.Mul(event.Price.Decimal.Sub(position.AvgCost)).Sub(event.Fee).Sub(event.Tax).Round(LedgerScale)
+		position.RealizedPnL = position.RealizedPnL.Add(pnl)
+		position.Shares = position.Shares.Sub(qty)
+		if position.Shares.IsZero() {
+			position.Shares = decimal.Zero
+			position.AvgCost = decimal.Zero
 		}
 	case PositionEventAdjustment:
-		if !event.TargetShares.Valid || !event.TargetAvgCost.Valid ||
-			event.TargetShares.Float64 < 0 || event.TargetAvgCost.Float64 < 0 ||
-			(event.TargetShares.Float64 > 0 && event.TargetAvgCost.Float64 <= 0) ||
-			(event.TargetShares.Float64 == 0 && event.TargetAvgCost.Float64 != 0) {
+		ts, ta := event.TargetShares, event.TargetAvgCost
+		if !ts.Valid || !ta.Valid || ts.Decimal.IsNegative() || ta.Decimal.IsNegative() ||
+			(ts.Decimal.IsPositive() && !ta.Decimal.IsPositive()) ||
+			(ts.Decimal.IsZero() && !ta.Decimal.IsZero()) {
 			return fmt.Errorf("%w: ADJUSTMENT requires a valid target shares/AVG state", ErrPositionInvalidEvent)
 		}
 		if event.Note == "" {
 			return fmt.Errorf("%w: ADJUSTMENT reason is required", ErrPositionInvalidEvent)
 		}
-		position.Shares = event.TargetShares.Float64
-		position.AvgCost = event.TargetAvgCost.Float64
+		position.Shares = ts.Decimal
+		position.AvgCost = ta.Decimal
 	default:
 		return fmt.Errorf("%w: unsupported position event type %q", ErrPositionInvalidEvent, event.EventType)
 	}
@@ -194,20 +266,24 @@ func applyPositionEvent(position *Position, event *PositionTransaction) error {
 }
 
 func (r *positionRepo) insertEvent(ctx context.Context, tx *sqlx.Tx, event *PositionTransaction) (uint64, error) {
-	const columns = `portfolio_id,symbol,event_type,occurred_at,shares,price,fee,tax,target_shares,target_avg_cost,note`
+	const columns = `portfolio_id,symbol,event_type,occurred_at,shares,price,fee,tax,target_shares,target_avg_cost,note,cancels_event_id`
 	args := []any{
-		event.PortfolioID, event.Symbol, event.EventType, event.OccurredAt, nullFloat64Value(event.Shares),
-		nullFloat64Value(event.Price), event.Fee, event.Tax,
-		nullFloat64Value(event.TargetShares), nullFloat64Value(event.TargetAvgCost), event.Note,
+		event.PortfolioID, event.Symbol, event.EventType, event.OccurredAt, event.Shares,
+		event.Price, event.Fee, event.Tax,
+		event.TargetShares, event.TargetAvgCost, event.Note, nullInt64Value(event.CancelsEventID),
 	}
-	if r.driver == "pgx" {
+	return insertReturningID(ctx, tx, r.driver, `INSERT INTO position_transactions (`+columns+`)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`, args...)
+}
+
+// insertReturningID 在三種 driver 上插入一列並回傳 id（PostgreSQL 用 RETURNING）。
+func insertReturningID(ctx context.Context, tx *sqlx.Tx, driver, query string, args ...any) (uint64, error) {
+	if driver == "pgx" {
 		var id uint64
-		err := tx.QueryRowContext(ctx, `INSERT INTO position_transactions (`+columns+`)
-				VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`, args...).Scan(&id)
+		err := tx.QueryRowContext(ctx, tx.Rebind(query+` RETURNING id`), args...).Scan(&id)
 		return id, err
 	}
-	res, err := tx.ExecContext(ctx, tx.Rebind(`INSERT INTO position_transactions (`+columns+`)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?)`), args...)
+	res, err := tx.ExecContext(ctx, tx.Rebind(query), args...)
 	if err != nil {
 		return 0, err
 	}

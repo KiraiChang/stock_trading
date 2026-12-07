@@ -103,7 +103,8 @@ func evalPersistEvidence(e Eval) persistEvidence {
 	return persistNone
 }
 
-// attribute 把 live 的每一筆訊號歸到「盤中評估」或「外部」。唯一配對的條件：同一檔、ts＝那一列的 last_bar_ts、
+// attribute 把 live 的每一筆訊號歸到「盤中評估」或「外部」。唯一配對的條件：同一檔、ts＝那一列的候選 K 棒時間
+// （有快照存證時是 snap_last_ts，⛔ 沒有時是 last_bar_ts；T-091）、
 // created_at 落在 data_at～eval_at，而且那一列是 signal_sent。配對到的是「可能落盤也可能沒有」的 degraded
 // （evalPersistEvidence 是 persistUnknown）：那一筆改列來源不明（注入成外部、該檔進未確認），⛔ 不認領。
 //
@@ -128,7 +129,7 @@ func attribute(in *Input) attribution {
 		var hits []int
 		for _, ei := range bySym[s.Symbol] {
 			e := in.Evals[ei]
-			if s.TS.Equal(e.LastBarTS) && !s.CreatedAt.Before(createdLowerBound(s.CreatedAt, e.DataAt)) && !s.CreatedAt.After(e.EvalAt) {
+			if s.TS.Equal(e.CandTS()) && !s.CreatedAt.Before(createdLowerBound(s.CreatedAt, e.DataAt)) && !s.CreatedAt.After(e.EvalAt) {
 				hits = append(hits, ei)
 			}
 		}

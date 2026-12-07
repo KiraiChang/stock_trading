@@ -77,6 +77,18 @@ type IntradaySymbolRun struct {
 	EvalAt        NullTime   `db:"eval_at" json:"eval_at"`
 	EvalStatus    NullString `db:"eval_status" json:"eval_status"`
 	EvalCause     NullString `db:"eval_cause" json:"eval_cause"`
+	// 輸入快照（T-091）：這一輪評估實際用的那一份 K 棒（最近 indicator.Lookback 根）的根數、最後一根與前段指紋。
+	// 重播用「前段取事後的最終值＋最後一根取這裡」重建當時的輸入。只在 written 而且讀到快照時有值。
+	// ⚠️ SnapLastTS 是快照（DB）的最後一根，LastBarTS 是本輪上游回傳的最後一根，兩者可以不同、⛔ 不互相覆蓋：
+	// Withhold 只看 LastBarTS；重建、訊號歸因與判重的對帳窗口看 SnapLastTS。
+	SnapBars       NullInt64   `db:"snap_bars" json:"-"`
+	SnapLastTS     NullTime    `db:"snap_last_ts" json:"-"`
+	SnapLastOpen   NullFloat64 `db:"snap_last_open" json:"-"`
+	SnapLastHigh   NullFloat64 `db:"snap_last_high" json:"-"`
+	SnapLastLow    NullFloat64 `db:"snap_last_low" json:"-"`
+	SnapLastClose  NullFloat64 `db:"snap_last_close" json:"-"`
+	SnapLastVolume NullInt64   `db:"snap_last_volume" json:"-"`
+	SnapPrefixFP   NullString  `db:"snap_prefix_fp" json:"-"`
 }
 
 // ErrIntradayEvidenceNotFound 是 update 找不到那一列（run_id＋symbol 沒有 insert 成功）。
@@ -144,7 +156,8 @@ func (r *intradayEvidenceRepo) LatestRound(ctx context.Context, source string) (
 }
 
 const intradaySymbolRunCols = `run_id, symbol, source, data_at, data_status, data_cause, last_bar_ts, fingerprint,
-	fetch_attempts, http_recovered, eval_at, eval_status, eval_cause`
+	fetch_attempts, http_recovered, eval_at, eval_status, eval_cause,
+	snap_bars, snap_last_ts, snap_last_open, snap_last_high, snap_last_low, snap_last_close, snap_last_volume, snap_prefix_fp`
 
 func (r *intradayEvidenceRepo) InsertSymbolRuns(ctx context.Context, rows []IntradaySymbolRun) error {
 	if len(rows) == 0 {
@@ -153,7 +166,8 @@ func (r *intradayEvidenceRepo) InsertSymbolRuns(ctx context.Context, rows []Intr
 	_, err := r.db.NamedExecContext(ctx, `
 		INSERT INTO intraday_symbol_runs (`+intradaySymbolRunCols+`)
 		VALUES (:run_id, :symbol, :source, :data_at, :data_status, :data_cause, :last_bar_ts, :fingerprint,
-			:fetch_attempts, :http_recovered, :eval_at, :eval_status, :eval_cause)`, rows)
+			:fetch_attempts, :http_recovered, :eval_at, :eval_status, :eval_cause,
+			:snap_bars, :snap_last_ts, :snap_last_open, :snap_last_high, :snap_last_low, :snap_last_close, :snap_last_volume, :snap_prefix_fp)`, rows)
 	return err
 }
 

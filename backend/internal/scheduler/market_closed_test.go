@@ -174,7 +174,7 @@ func TestIntradayClosedDayEveryRoundSkipped(t *testing.T) {
 			if len(h.s.intradayLock) != 0 {
 				t.Fatal("休市日⛔ 不拿鎖")
 			}
-			if h.candles.signalReads.Load() != 0 {
+			if h.inds.upserts.Load() != 0 {
 				t.Fatal("休市日⛔ 不評估")
 			}
 		})

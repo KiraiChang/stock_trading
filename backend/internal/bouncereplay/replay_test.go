@@ -79,7 +79,8 @@ func simulateLiveWith(t *testing.T, syms []string, rounds int, tm timing, extras
 			extras[j], extras[j-1] = extras[j-1], extras[j]
 		}
 	}
-	in := &Input{From: base, To: base.Add(24 * time.Hour), Candles: map[string][]store.Candle{}, ExpectedDays: []string{"2026-11-23"}}
+	in := &Input{From: base, To: base.Add(24 * time.Hour), Candles: map[string][]store.Candle{}, ExpectedDays: []string{"2026-11-23"},
+		Completeness: &Completeness{Extra: map[string]int{}}}
 	for _, s := range syms {
 		in.Candles[s] = synthCandles(s, rounds*5+5)
 	}

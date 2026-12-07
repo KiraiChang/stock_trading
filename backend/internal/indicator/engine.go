@@ -44,6 +44,16 @@ func (e *Engine) Compute(ctx context.Context, symbol, timeframe string) (*store.
 	if err != nil {
 		return nil, fmt.Errorf("load candles for %s/%s: %w", symbol, timeframe, err)
 	}
+	return e.ComputeFrom(ctx, symbol, timeframe, candles)
+}
+
+// ComputeFrom 用呼叫端給的 K 棒（依時間升冪）計算指標，落盤與 Redis 跟 Compute 相同。
+// 盤中一輪（T-091）讀一次 K 棒快照，指紋、存證與評估都用同一份；⛔ 不在這裡另外讀 DB。
+// 超過 lookback 根時只取最後 lookback 根（跟 Compute 讀到的範圍相同）。
+func (e *Engine) ComputeFrom(ctx context.Context, symbol, timeframe string, candles []store.Candle) (*store.IndicatorSnapshot, error) {
+	if len(candles) > lookback {
+		candles = candles[len(candles)-lookback:]
+	}
 	if len(candles) < minCandles {
 		return nil, insufficientCandlesError(symbol, timeframe, len(candles))
 	}

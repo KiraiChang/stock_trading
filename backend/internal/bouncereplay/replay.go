@@ -50,6 +50,9 @@ func statusOf(res *signal.EvaluateResult, err error) Outcome {
 	if res.Candidate != nil {
 		o.Key = signal.PriceKeyIdentity(res.Candidate)
 	}
+	for _, st := range res.DegradedStages {
+		o.Stages = append(o.Stages, string(st))
+	}
 	switch {
 	case res.Degraded:
 		o.Status = "degraded"
@@ -126,10 +129,12 @@ type Runner struct {
 	pending   []LiveSignal // 要注入的外部訊號（依 created_at）
 	sends     map[string][]liveSend
 	holds     map[string]hold
-	unconfirm map[string]hold  // 來源不明、degraded 未落盤等造成的未確認時段
-	aSentOK   map[evalKey]bool // 重播 A 在這一次送出、指紋相同、跟 live 的送出一致
-	lastSend  map[string]Eval  // 重播 A 每個保留鍵最後一次送出的評估
-	recIdx    map[evalKey]int  // 評估 → Records 的位置
+	unconfirm map[string]hold   // 來源不明、degraded 未落盤等造成的未確認時段
+	aSentOK   map[evalKey]bool  // 重播 A 在這一次送出、指紋相同、跟 live 的送出一致
+	lastSend  map[string]Eval   // 重播 A 每個保留鍵最後一次送出的評估
+	recIdx    map[evalKey]int   // 評估 → Records 的位置
+	bstate    map[string]bState // B 的判重狀態不確定（T-091 計畫書 3.4）
+	gaps      []Gap             // 3.5 的缺口（依槽位排序）
 	Records   []Record
 	Notes     []string
 }
@@ -144,6 +149,10 @@ func NewRunner(in *Input, dbA, dbB *sqlx.DB, log *zap.Logger) *Runner {
 		candles: &cutoffCandles{all: in.Candles}, log: log,
 		sends: map[string][]liveSend{}, holds: map[string]hold{}, unconfirm: map[string]hold{},
 		aSentOK: map[evalKey]bool{}, lastSend: map[string]Eval{}, recIdx: map[evalKey]int{},
+		bstate: map[string]bState{},
+	}
+	if in.Completeness != nil {
+		r.gaps = sortGaps(in.Completeness.Gaps)
 	}
 	clock := func() time.Time { return r.clock }
 	r.engA = newEngine(r.candles, r.repoA, store.NewIndicatorRepo(dbA), signal.DedupPriceKey, clock, log)
@@ -183,6 +192,8 @@ func (r *Runner) inject(ctx context.Context, at time.Time) error {
 		}
 		if r.attr.origin[s.ID] == OriginUnknown {
 			r.extendUnconfirm(s.Symbol, s.CreatedAt.Add(Cooldown), "來源不明的訊號（可能是手動 1 分 K）")
+			// B：重播 B 看得到它（注入了），真正的 B 不一定有（可能是 live 自己的送出）——可能成為 B 的錨點（T-091 計畫書 3.4）。
+			r.bStart(s.Symbol, s.CreatedAt, s.TS, fmt.Sprintf("來源不明的外部訊號（signal id %d）", s.ID))
 		}
 	}
 	return nil
@@ -204,15 +215,21 @@ func (r *Runner) extendHold(sym string, until time.Time, group, reason string) {
 // Run 依 eval_at 的順序重播每一次 live 的評估。
 func (r *Runner) Run(ctx context.Context) error {
 	for _, e := range r.in.Evals {
+		r.applyGaps(e.EvalAt)
 		if err := r.inject(ctx, e.EvalAt); err != nil {
 			return err
 		}
-		rec := Record{Eval: e, Day: day(e.DataAt), Withhold: withhold(e), LiveSent: r.attr.byEval[e.key()]}
+		input, recon, err := reconstruct(r.in.Candles[e.Symbol], e)
+		if err != nil {
+			return err // 重建不符：程式錯誤，⛔ 不歸類、停下
+		}
+		rec := Record{Eval: e, Day: day(e.DataAt), Withhold: withhold(e), LiveSent: r.attr.byEval[e.key()], Recon: recon}
 		g := r.classify(ctx, &rec)
 
-		r.candles.cutoff = e.LastBarTS
+		// 引擎評估重建的輸入（T-091：跟 live 同一條路徑）；cutoff 只是保險（有 Candles 時引擎⛔ 不讀 DB）。
+		r.candles.cutoff = e.CandTS()
 		r.clock = e.EvalAt
-		opts := signal.EvaluateOptions{Withhold: rec.Withhold}
+		opts := signal.EvaluateOptions{Withhold: rec.Withhold, Candles: input}
 		resA, errA := r.engA.EvaluateWithOptions(ctx, e.Symbol, Timeframe, opts)
 		rec.A = statusOf(resA, errA)
 		resB, errB := r.engB.EvaluateWithOptions(ctx, e.Symbol, Timeframe, opts)
@@ -228,9 +245,9 @@ func (r *Runner) Run(ctx context.Context) error {
 			r.finishClassify(&rec, g)
 		}
 		markNonTarget(&rec)
+		r.trackB(&rec)
 
-		fpSame := e.Fingerprint != "" && fingerprintAt(r.in.Candles[e.Symbol], e.LastBarTS) == e.Fingerprint
-		if fpSame && rec.A.Status == "signal_sent" && rec.LiveSent != nil && sameSend(rec.A.Sent, rec.LiveSent) == "" {
+		if isExact(rec.Recon) && rec.A.Status == "signal_sent" && rec.LiveSent != nil && sameSend(rec.A.Sent, rec.LiveSent) == "" {
 			r.aSentOK[e.key()] = true
 		}
 		if rec.A.Status == "signal_sent" {
@@ -355,8 +372,8 @@ func (g *grouping) mark(gr, reason string, offending time.Time) {
 // 輸入指紋不同、或仍在重新核對的時段內：直接定案、回 nil。其餘回 grouping，由 finishClassify 在評估後補上 DB 路徑（I-142）。
 func (r *Runner) classify(ctx context.Context, rec *Record) *grouping {
 	e := rec.Eval
-	if e.Fingerprint == "" || fingerprintAt(r.in.Candles[e.Symbol], e.LastBarTS) != e.Fingerprint {
-		rec.Group, rec.GroupReason = GroupInputChanged, "輸入指紋不同"
+	if !isExact(rec.Recon) {
+		rec.Group, rec.GroupReason = GroupInputChanged, reconReasons[rec.Recon]
 		return nil
 	}
 	if h := r.holds[e.Symbol]; e.DataAt.Before(h.until) {
@@ -368,7 +385,7 @@ func (r *Runner) classify(ctx context.Context, rec *Record) *grouping {
 	// 1. DB 路徑的快照（評估前）：同一檔、K 棒時間落在（這一輪最後一根 − 15 分鐘, 最後一根］的列——候選的 ts 就是這一輪的最後一根。
 	//    重播庫 A 那一邊用 windowBySymbol；live 那一邊跟重播庫走同一條時間線（created_at 不晚於 eval_at，扣掉這一次自己寫的那一筆）。
 	//    比對在 finishClassify（要 A 的候選）。
-	wFrom, wTo := e.LastBarTS.Add(-Cooldown), e.LastBarTS
+	wFrom, wTo := e.CandTS().Add(-Cooldown), e.CandTS()
 	g.from, g.to = wFrom, wTo
 	rows, err := windowBySymbol(ctx, r.dbA, e.Symbol, wFrom, wTo)
 	if err != nil {

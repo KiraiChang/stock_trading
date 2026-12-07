@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -130,10 +131,13 @@ func (s *Scheduler) runIntradayRound(scheduledAt time.Time) {
 	}
 	s.intradayRunningRun.Store(runID)
 	defer s.intradayRunningRun.Store(0)
-	s.log.Info("intraday round started", zap.Uint64("run_id", runID),
-		zap.Time("scheduled_at", scheduledAt), zap.Duration("lock_wait", waited))
+	s.log.Info("intraday round started", zap.Uint64("run_id", runID), zap.String("source", store.IntradaySourceScheduled),
+		zap.Time("scheduled_at", scheduledAt), zap.Duration("lock_wait", waited), zap.String("scheduler_instance", s.instance))
+	// 釋放鎖之前記（defer 後進先出：這一則在上面的 release 之前執行）。這一輪所有的評估與送出都在它之前完成。
+	defer s.logIntradayRoundFinished(runID, store.IntradaySourceScheduled, scheduledAt)
 
 	r := s.newIntradayRound(runID, store.IntradaySourceScheduled)
+	r.scheduledAt = scheduledAt
 	lockAt := s.intradayNow()
 	r.insertRound(ctx, scheduledAt, &lockAt, waited, store.IntradayOutcomeExecuted)
 
@@ -152,6 +156,33 @@ type intradayRound struct {
 	tally            *jobFailureTally
 	evidenceFailures int
 	roundInserted    bool
+	// scheduledAt：盤中是 cron 觸發的時刻、補抓是請求的時刻（都在拿鎖之前取樣）。只用於 log。
+	scheduledAt time.Time
+}
+
+// newSchedulerInstance 產生 Scheduler 實例的識別碼（16 個十六進位字元）。
+func newSchedulerInstance() string {
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		// crypto/rand 不會失敗（Go 1.24 起失敗會直接終止行程）；保險起見退回時間戳。
+		return fmt.Sprintf("t%x", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b)
+}
+
+// logIntradayRoundFinished 是持鎖紀錄的結束那一則（T-091），**必須在釋放鎖之前呼叫**。
+func (s *Scheduler) logIntradayRoundFinished(runID uint64, source string, scheduledAt time.Time) {
+	s.log.Info("intraday round finished", zap.Uint64("run_id", runID), zap.String("source", source),
+		zap.Time("scheduled_at", scheduledAt), zap.String("scheduler_instance", s.instance))
+}
+
+// logIntradayRoundSymbols 記這一輪要處理的標的全集（T-091）。只寫 log、⛔ 不寫 DB：整輪的存證都寫不進去時，
+// 仍能證明缺口的受影響標的。代號依字典序排序。
+func (s *Scheduler) logIntradayRoundSymbols(r *intradayRound, symbols []string) {
+	sorted := append([]string(nil), symbols...)
+	sort.Strings(sorted)
+	s.log.Info("intraday round symbols", zap.Uint64("run_id", r.runID), zap.String("source", r.source), zap.Time("scheduled_at", r.scheduledAt),
+		zap.Int("count", len(sorted)), zap.Strings("symbols", sorted), zap.String("scheduler_instance", s.instance))
 }
 
 func (s *Scheduler) newIntradayRound(runID uint64, source string) *intradayRound {
@@ -237,6 +268,7 @@ func (s *Scheduler) intradayBatchRound(ctx context.Context, r *intradayRound) {
 		s.failIntradayRoundOnWatchlist(ctx, r, err)
 		return
 	}
+	s.logIntradayRoundSymbols(r, symbols)
 
 	batchSize := s.fetcher.IntradayBatchSize()
 	if batchSize <= 0 {
@@ -286,6 +318,7 @@ func (s *Scheduler) intradayFinMindRound(ctx context.Context, r *intradayRound) 
 		s.failIntradayRoundOnWatchlist(ctx, r, err)
 		return
 	}
+	s.logIntradayRoundSymbols(r, symbols)
 
 	today := timeutil.TodayTaipei()
 	outcomes := make([]intradayOutcome, 0, len(symbols))
@@ -324,18 +357,24 @@ func (s *Scheduler) finishIntradayRound(ctx context.Context, r *intradayRound, s
 		}
 	}
 
-	// 輸入指紋：寫入之後從 DB 讀評估實際會用到的 K 棒。讀不到就留空（→ 一律評估：失敗的方向是多評估）。
+	// 輸入快照（T-091）：寫入之後從 DB 讀一次評估要用的 K 棒，指紋、存證與引擎都用這一份（⛔ 不再各讀各的）。
+	// 讀不到就留空（→ 指紋空、一律評估，引擎退回自己讀：失敗的方向是多評估）。
 	fingerprints := make(map[string]string, len(outcomes))
+	snapshots := make(map[string][]store.Candle, len(outcomes))
 	for _, o := range outcomes {
 		if o.res.Status != market.IntradayWritten {
 			continue
 		}
-		fp, err := s.intradayFingerprint(ctx, o.res.Symbol)
+		cs, err := s.intradaySnapshot(ctx, o.res.Symbol)
 		if err != nil {
 			s.log.Warn("intraday fingerprint failed", zap.Uint64("run_id", r.runID), zap.String("symbol", o.res.Symbol), zap.Error(err))
 			continue
 		}
-		fingerprints[o.res.Symbol] = fp
+		if cs == nil {
+			continue
+		}
+		snapshots[o.res.Symbol] = cs
+		fingerprints[o.res.Symbol] = candleFingerprint(cs)
 	}
 
 	// 上一次成功評估（只算評估段成功寫入的；評估失敗、補抓、中斷都⛔ 不算）。讀不到就當沒有（→ 評估）。
@@ -356,7 +395,9 @@ func (s *Scheduler) finishIntradayRound(ctx context.Context, r *intradayRound, s
 	if r.evidenceOK() {
 		rows := make([]store.IntradaySymbolRun, 0, len(outcomes))
 		for _, o := range outcomes {
-			rows = append(rows, intradayDataRow(r.runID, r.source, now, o, fingerprints[o.res.Symbol]))
+			row := intradayDataRow(r.runID, r.source, now, o, fingerprints[o.res.Symbol])
+			setSnapshotEvidence(&row, snapshots[o.res.Symbol])
+			rows = append(rows, row)
 		}
 		wctx, cancel := evidenceCtx(ctx)
 		err := s.intradayEvidence.InsertSymbolRuns(wctx, rows)
@@ -371,7 +412,7 @@ func (s *Scheduler) finishIntradayRound(ctx context.Context, r *intradayRound, s
 	// 判定與評估；評估段在那一檔評估完才寫。
 	for _, o := range outcomes {
 		sym := o.res.Symbol
-		status, cause := s.intradayEvaluate(ctx, r, o, fingerprints[sym], lastOK[sym], now)
+		status, cause := s.intradayEvaluate(ctx, r, o, fingerprints[sym], snapshots[sym], lastOK[sym], now)
 		if !inserted {
 			continue
 		}
@@ -391,7 +432,7 @@ func (s *Scheduler) finishIntradayRound(ctx context.Context, r *intradayRound, s
 
 // intradayEvaluate 依這一輪的資料決定能不能評估，回傳評估結果（eval_status）與原因（eval_cause）。
 func (s *Scheduler) intradayEvaluate(
-	ctx context.Context, r *intradayRound, o intradayOutcome, fp string, last store.IntradaySymbolRun, now time.Time,
+	ctx context.Context, r *intradayRound, o intradayOutcome, fp string, snap []store.Candle, last store.IntradaySymbolRun, now time.Time,
 ) (string, string) {
 	switch o.res.Status {
 	case market.IntradayNoData, market.IntradayFetchFailed, market.IntradayStoreFailed:
@@ -402,7 +443,9 @@ func (s *Scheduler) intradayEvaluate(
 		// 引擎讀到的 K 棒跟上一次成功評估完全相同，結果也相同。
 		return store.IntradayEvalNotEvaluated, intradayEvalCauseUnchanged
 	}
-	opts := signal.EvaluateOptions{}
+	// 引擎用同一份快照（T-091）；nil＝沒讀到，引擎自己讀。
+	opts := signal.EvaluateOptions{Candles: snap}
+	// Withhold 看本輪上游回傳的最後一根（LastBarTS），⛔ 不看快照的最後一根：DB 可能留著上一輪寫的較新 K 棒（T-091）。
 	if !o.res.LastBarTS.IsZero() && now.Sub(o.res.LastBarTS) > IntradayStaleAfter {
 		opts.Withhold = true
 	}
@@ -466,18 +509,38 @@ func fetchFailedResults(batch []string, err error) []market.IntradaySymbolResult
 	return out
 }
 
-// intradayFingerprint 是這一檔「評估實際會讀到的 K 棒」的 SHA-256：最近 indicator.Lookback 根 1 分 K
-// （指標的 120 根涵蓋訊號引擎的 100 根），依時間排序，對每一根的時間與 OHLCV 取雜湊。
-// 同時間戳的棒被更新、較早的棒被補回或修訂，指紋都會變。沒有注入 candles 時回空字串（→ 一律評估）。
-func (s *Scheduler) intradayFingerprint(ctx context.Context, symbol string) (string, error) {
+// intradaySnapshot 讀這一檔這一輪的輸入快照：最近 indicator.Lookback 根 1 分 K（指標的 120 根涵蓋訊號引擎的 100 根），
+// 依時間升冪。**一輪、一檔只讀這一次**（T-091）：輸入指紋、逐檔存證與引擎評估都用它。
+// 沒有注入 candles 時回 nil（→ 指紋空、一律評估、引擎自己讀）；DB 沒有 K 棒時回空 slice（⛔ 不是 nil：引擎照樣用它、⛔ 不再讀一次）。
+func (s *Scheduler) intradaySnapshot(ctx context.Context, symbol string) ([]store.Candle, error) {
 	if s.intradayCandles == nil {
-		return "", nil
+		return nil, nil
 	}
 	cs, err := s.intradayCandles.GetLatestN(ctx, symbol, "1m", indicator.Lookback)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	return candleFingerprint(cs), nil
+	if cs == nil {
+		cs = []store.Candle{}
+	}
+	return cs, nil
+}
+
+// setSnapshotEvidence 把輸入快照的根數、最後一根與前段指紋寫進存證列（T-091）。空快照⛔ 不寫（欄位留 NULL）。
+// 前段指紋用同一個 candleFingerprint 算法，算的是「去掉最後一根」的那一段：candleFingerprint(前段＋最後一根) == 整份指紋。
+func setSnapshotEvidence(row *store.IntradaySymbolRun, cs []store.Candle) {
+	if len(cs) == 0 {
+		return
+	}
+	last := cs[len(cs)-1]
+	row.SnapBars = store.NullInt64{NullInt64: sql.NullInt64{Int64: int64(len(cs)), Valid: true}}
+	row.SnapLastTS = store.NullTime{NullTime: sql.NullTime{Time: last.Timestamp, Valid: true}}
+	row.SnapLastOpen = store.NullFloat64{NullFloat64: sql.NullFloat64{Float64: last.Open, Valid: true}}
+	row.SnapLastHigh = store.NullFloat64{NullFloat64: sql.NullFloat64{Float64: last.High, Valid: true}}
+	row.SnapLastLow = store.NullFloat64{NullFloat64: sql.NullFloat64{Float64: last.Low, Valid: true}}
+	row.SnapLastClose = store.NullFloat64{NullFloat64: sql.NullFloat64{Float64: last.Close, Valid: true}}
+	row.SnapLastVolume = store.NullInt64{NullInt64: sql.NullInt64{Int64: last.Volume, Valid: true}}
+	row.SnapPrefixFP = store.NullString{NullString: sql.NullString{String: candleFingerprint(cs[:len(cs)-1]), Valid: true}}
 }
 
 // CandleFingerprint 是 candleFingerprint 的 exported 版本：I-140 的離線重播要用同一個算法核對 live 記錄的指紋（⛔ 不另寫一份）。

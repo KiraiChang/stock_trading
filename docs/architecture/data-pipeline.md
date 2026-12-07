@@ -175,7 +175,8 @@ postgres 短暫進入 recovery mode——都是網路波動或第三方維修造
 ### 盤中的逐輪存證（T-088＋I-103）
 
 盤中一輪的資料流：等鎖（最多 60 秒）→ 建 `job_runs` 與 `intraday_rounds` → Yahoo 批次（層二重試回傳逐檔結果）→ 逐檔寫 K 棒 →
-讀最近 120 根算輸入指紋 → 寫 `intraday_symbol_runs` 的行情段 → 只對可評估的標的呼叫訊號引擎 → 寫評估段 → `job_runs` 收尾（摘要分開列 fetch 與 store）。
+**讀一次快照**（最近 120 根）→ 算輸入指紋與快照存證 → 寫 `intraday_symbol_runs` 的行情段 → 只對可評估的標的呼叫訊號引擎（**用同一份快照**、⛔ 不再讀 DB；T-091）→ 寫評估段 → `job_runs` 收尾（摘要分開列 fetch 與 store）。
+持鎖期間另記 `intraday round started`／`symbols`／`finished` 的 log（帶 `scheduler_instance`），給重播核對分母用（見 `yahoo-intraday-integration.md`「DB 以外的證據」）。
 規則見 [`yahoo-intraday-integration.md`](../yahoo-intraday-integration.md)「逐檔結果、能不能評估與存證」，表格見 [`database-schema.md`](../database-schema.md)。
 
 * **讀不到自選清單**的輪次記成 `failed`（`watchlist_fetch`），⛔ 不會被算成 success（每日排程同一條規則，見下方「讀不到自選清單：整輪記 failed」）。

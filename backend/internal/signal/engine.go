@@ -116,20 +116,43 @@ type EvaluateOptions struct {
 	// 結果記在 Withheld／WithheldSignal。盤中的資料比上一次評估新、但落後超過門檻時用：
 	// 那時的訊號⛔ 不能當成即時訊號送出（docs/yahoo-intraday-integration.md）。
 	Withhold bool
+	// Candles：呼叫端已經讀好的 K 棒快照（依時間升冪，T-091）。有值時指標與訊號判斷都用它，⛔ 不另外讀 DB——
+	// 盤中一輪的輸入指紋、逐檔存證與評估要是同一份。訊號判斷取最後 signalLookback 根（跟自己讀的範圍相同）。
+	// nil＝照舊自己讀（盤前、收盤、手動 API）。
+	Candles []store.Candle
 }
+
+// signalLookback 是訊號判斷讀取的 K 棒根數。
+const signalLookback = 100
 
 // EvaluateWithOptions 與 EvaluateWithResult 相同，多了 EvaluateOptions。
 func (e *Engine) EvaluateWithOptions(ctx context.Context, symbol, timeframe string, opts EvaluateOptions) (*EvaluateResult, error) {
 	res := &EvaluateResult{}
 
-	snap, err := e.indicator.Compute(ctx, symbol, timeframe)
-	if err != nil {
-		return res, err
+	var snap *store.IndicatorSnapshot
+	var candles []store.Candle
+	var err error
+	if opts.Candles != nil {
+		snap, err = e.indicator.ComputeFrom(ctx, symbol, timeframe, opts.Candles)
+		if err != nil {
+			return res, err
+		}
+		candles = opts.Candles
+		if len(candles) > signalLookback {
+			candles = candles[len(candles)-signalLookback:]
+		}
+	} else {
+		snap, err = e.indicator.Compute(ctx, symbol, timeframe)
+		if err != nil {
+			return res, err
+		}
+		candles, err = e.candles.GetLatestN(ctx, symbol, timeframe, signalLookback)
+		if err != nil {
+			return res, err
+		}
 	}
-
-	candles, err := e.candles.GetLatestN(ctx, symbol, timeframe, 100)
-	if err != nil || len(candles) == 0 {
-		return res, err
+	if len(candles) == 0 {
+		return res, nil
 	}
 	if len(candles) < 2 {
 		return res, nil

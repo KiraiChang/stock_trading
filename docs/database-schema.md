@@ -576,12 +576,23 @@ manual/backfill 籌碼同步另用 `chip_sync_jobs`。
 | data_status | `written`／`no_data`／`store_failed`／`fetch_failed` |
 | data_cause | 安全原因碼（`market.TransientCause` 的值域，另加 `retry_budget`、`refill_deadline`）；written／no_data 是 NULL |
 | last_bar_ts | 這次寫入的最後一根的時間；written 以外是 NULL |
-| fingerprint | 寫入之後 DB 裡最近 120 根 1 分 K 的 SHA-256（輸入指紋）；written 以外是 NULL |
+| fingerprint | 寫入之後讀的那一份 K 棒快照（DB 裡最近 120 根 1 分 K）的 SHA-256（輸入指紋）；written 以外是 NULL |
+| snap_bars | 快照的根數（≤ 120；新上市不足 120 根時較少）。T-091（migration 082） |
+| snap_last_ts | 快照的最後一根的時間＝訊號引擎的候選 K 棒時間（⚠️ 可以跟 `last_bar_ts` 不同，見下方） |
+| snap_last_open／high／low／close／volume | 快照的最後一根的 OHLCV（價格 DECIMAL(10,2)，SQLite 是 REAL） |
+| snap_prefix_fp | 快照**扣掉最後一根**的前段指紋（同一個算法） |
 | fetch_attempts | 這一檔所在那一批的嘗試次數（1～3） |
 | http_recovered | 第一次失敗、後來 HTTP 成功（⛔ 不等於寫入成功） |
 | eval_at／eval_status／eval_cause | 評估段。`eval_status`：`no_signal`／`signal_sent`／`signal_suppressed`／`withheld_stale`／`degraded`／`evaluate_failed`／`not_evaluated`；`not_evaluated` 的 `eval_cause` 是 `fetch_failed`／`store_failed`／`no_data`／`unchanged` |
 
 * 回滾：兩張都是新表，退回舊 image 即可、⛔ 不用退 migration（舊程式不讀不寫它們；goose 遇到較新的 schema ⛔ 不報錯，見 `backtest_results` 的 078 說明）。
+* **輸入快照（T-091，migration 082）**：盤中一輪、一檔只讀一次 K 棒（最近 120 根），指紋、`snap_*` 與訊號引擎都用這一份（規則見 `yahoo-intraday-integration.md`「逐檔結果、能不能評估與存證」）。
+  * **兩個「最後一根」**：`last_bar_ts` 是上游這一次寫入的最後一根，只用於延遲判定（`Withhold`）；`snap_last_ts` 是快照的最後一根（DB 裡可能已有更新的棒，例如補抓寫進來的），
+    用於重建輸入、訊號歸因與判重的對帳窗口。⛔ 不能互相代替。
+  * **不變式**：`fingerprint` ＝ 指紋（前段的 `snap_bars − 1` 根＋最後一根），前段的指紋 ＝ `snap_prefix_fp`。重播用最終的 1 分 K 取 `ts < snap_last_ts` 的最後 `snap_bars − 1` 根當前段、接上存下的最後一根，
+    就能還原當時的輸入；前段指紋不符代表較早的 K 棒被事後修訂（這時⛔ 不能還原，只存最後一根的取捨見 T-091 計畫書）。
+  * 8 欄一起有值或一起是 NULL：written 以外的列、T-091 之前的列、讀不到快照的列都是 NULL（⛔ 不回補）。保留期跟這張表相同。
+  * PostgreSQL 的 migration 先設 `lock_timeout = 5s`；只加可為 NULL 的欄位，回滾到舊 image 時舊程式不讀也不寫它們，⛔ 不用退 migration。
 
 ---
 

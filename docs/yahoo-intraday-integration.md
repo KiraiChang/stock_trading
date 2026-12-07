@@ -241,6 +241,10 @@ FinMind 逐檔在同樣速率要 **95 分鐘**。
 
   * **輸入指紋**：寫入之後從 DB 讀最近 `indicator.Lookback`（120）根 1 分 K（涵蓋訊號引擎的 100 根），依時間排序，對每一根的時間與 OHLCV 取 SHA-256。
     同時間戳的棒被更新、較早的棒被補回或修訂，指紋都會變。
+  * **同一份快照**（T-091）：這一次讀到的 120 根就是這一輪、這一檔的**唯一一份**輸入——指紋、存證（快照的根數、最後一根的 OHLCV、前段指紋）
+    與訊號引擎（`EvaluateOptions.Candles`，指標引擎用 `ComputeFrom`、訊號用最後 100 根）都用它，引擎⛔ 不再自己讀 DB。
+    在這之前指紋與引擎各讀一次，兩次之間有寫入時，存證就跟實際評估的輸入不同。讀不到快照（查詢失敗）時指紋與快照欄位留空、照規則一律評估，引擎退回自己讀 DB（失敗的方向是多評估）。
+    延遲判定仍看**上游這一次寫入的最後一根**（`last_bar_ts`），⛔ 不看快照的最後一根（`snap_last_ts`）——兩者可以不同，用途見 `database-schema.md` 的 `intraday_symbol_runs`。
   * 「上一次成功評估」＝最近一筆評估成功（`no_signal`／`signal_sent`／`signal_suppressed`／`withheld_stale`／`degraded`）的紀錄；
     評估失敗、手動補抓、中斷都⛔ 不算，下一輪會再評估。
   * **延遲**（首版門檻 10 分鐘，`scheduler.IntradayStaleAfter`）：最後一根落後這一輪的時刻超過門檻時，照常計算，但觸發時⛔ 不當成即時訊號送出
@@ -256,6 +260,12 @@ FinMind 逐檔在同樣速率要 **95 分鐘**。
 * **存證**：每一輪、每一檔寫進 `intraday_rounds`／`intraday_symbol_runs`（`database-schema.md`），行情段在抓取與寫入之後、評估段在那一檔評估完成之後；
   ⛔ 不放 Redis（Redis 停用時會跟著消失）。存證寫失敗時照跑、照規則評估，`job_runs` 摘要加 `evidence_failed:N`、該輪至少 `partial`；
   失敗的方向是「多評估」（查不到上一次成功評估就再評估，同一個訊號由判重擋下）。建立 run 失敗時照跑，只是沒有逐輪紀錄（log `intraday evidence unavailable`）。
+* **DB 以外的證據（log，T-091）**：存證本身可能整輪寫不進去，所以重播核對分母時另外要 log：
+  * `scheduler instance started`：backend 啟動時記一次 `scheduler_instance`（每個 `Scheduler` 一個隨機識別碼）。鎖只在同一個行程內互斥，持鎖紀錄的先後只在同一個實例內比。
+  * `intraday round started`／`intraday round finished`：盤中與手動補抓**拿到鎖之後**記 started、**釋放鎖之前**記 finished（帶 `run_id`、`source`、`scheduled_at`、`scheduler_instance`；
+    建不了 `job_runs` 時 `run_id` 是 0 也照記）。finished 不早於這一輪最後一筆送出，所以它是那一輪送出時間的上界。
+  * `intraday round symbols`：盤中每一輪讀到自選清單之後記一次這一輪要處理的標的全集（排序過的代號、`count`），讀不到自選清單時⛔ 不記。整輪存證遺失時，用它證明受影響的標的。
+  * 存證寫入失敗的那一則（`intraday evidence write failed`）帶 `symbol`（輪次層級的寫入是空字串）。
 * **畫面**：自選清單每一檔下方一行，行情與評估分兩段（`GET /intraday/status`；Dashboard 盤中每 60 秒、非盤中每 5 分鐘重抓，開盤前開著的頁面開盤後會自動恢復 60 秒）。
   手動補抓比排程新時依補抓的逐檔結果顯示：寫入成功「已補抓」、沒有當日 K 棒「補抓：沒有當日 K 棒」、失敗「補抓失敗（原因）」，都保留最後有效 K 棒。最近一輪比某一檔的逐檔列新時以輪次紀錄為準
   （等鎖逾時「本輪未執行」、讀不到自選清單「本輪執行失敗」、還在跑「本輪執行中」、已結束卻沒有這一檔的列「本輪紀錄不完整」，都顯示本輪未評估並保留上一輪的最後有效 K 棒與評估時間）；評估段還沒寫時分「本輪評估中」與「本輪評估未完成（中斷）」。

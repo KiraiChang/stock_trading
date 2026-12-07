@@ -3,8 +3,8 @@
 // ⛔ 只在 dev 使用，⛔ 不要指向 live：三個資料庫的名稱都必須以 i140_ 開頭（隔離的 dev PostgreSQL 裡另建的 database），
 // 否則拒絕執行。來源庫只讀；兩個重播庫會先跑 migration，signals 必須是空的。
 //
-//	bouncereplay -mode precheck -src "$SRC" -from 2026-11-23 -to 2026-11-27 -expected-days DAYS -out DIR
-//	bouncereplay -mode replay   -src "$SRC" -a "$A" -b "$B" -from 2026-11-23 -to 2026-11-27 -expected-days DAYS -out DIR
+//	bouncereplay -mode precheck -src "$SRC" -from 2026-11-23 -to 2026-11-27 -expected-days DAYS -logs LOGS -out DIR
+//	bouncereplay -mode replay   -src "$SRC" -a "$A" -b "$B" -from 2026-11-23 -to 2026-11-27 -expected-days DAYS -logs LOGS -out DIR
 //	bouncereplay -mode fixed    -src "$SRC" -a "$A" -b "$B" -from 2026-11-17 -to 2026-11-20 -expected-days DAYS \
 //	                            -watchlist WATCHLIST_CSV -out DIR
 //
@@ -12,7 +12,9 @@
 // 每一檔都評估，保真度較低、⛔ 不對帳、⛔ 不裁決；結束碼 0＝跑完而且完整、3＝缺資料（分母裡任一檔整日缺 1 分 K）、
 // 比較不完整（A 或 B 有評估失敗、降級、讀取失敗，或行情不足 A／B 不一致）或自我檢查失敗。
 //
-// DAYS 是交接的預定交易日清單（一行一個 YYYY-MM-DD）。
+// DAYS 是交接的預定交易日清單（一行一個 YYYY-MM-DD）。LOGS 是交接的 backend log（一行一則 zap JSON；
+// 窗口內的 intraday round symbols／started／finished、run not created、存證寫入失敗、scheduler instance started）：
+// precheck 與 replay 用它做分母的完整性檢查（docs/plans/t091-intraday-input-snapshot.md 3.5），⛔ 沒有就不產生判定。
 //
 // 結束碼：0＝通過（覆蓋率達到門檻、對帳⛔ 沒有原因不明的不一致、B 的回歸檢查都通過）；2＝參數或安全檢查不通過；
 // 3＝預檢的上限達不到門檻（⛔ 不進入正式重播）、自我檢查失敗、覆蓋率沒有達到門檻、原因不明的不一致，或 B 的回歸檢查失敗；1＝其他錯誤。
@@ -48,6 +50,7 @@ func run() int {
 	out := flag.String("out", "", "輸出目錄（報告與逐筆 CSV）")
 	daysFile := flag.String("expected-days", "", "預定交易日清單（一行一個 YYYY-MM-DD；依它檢查完整性）")
 	watchFile := flag.String("watchlist", "", "fixed：交接的自選清單（watchlist.csv，表頭 symbol,added_at；每天的分母）")
+	logsFile := flag.String("logs", "", "precheck、replay：交接的 backend log（分母的完整性檢查）")
 	barLag := flag.Duration("bar-lag", bouncereplay.DefaultBarLag, "fixed：每一輪只用 ts ≤ 輪次 − bar-lag 的 1 分 K")
 	flag.Parse()
 
@@ -128,6 +131,24 @@ func run() int {
 	}
 	in.ExpectedDays = expected
 	fmt.Printf("來源 %s：評估 %d 筆、訊號 %d 筆、%d 檔\n", srcName, len(in.Evals), len(in.Signals), len(in.Candles))
+	if *logsFile == "" {
+		return fail(2, "%s 要 -logs（分母的完整性檢查）", *mode)
+	}
+	lf, err := os.Open(*logsFile)
+	if err != nil {
+		return fail(2, "log：%v", err)
+	}
+	logs, err := bouncereplay.ParseLogs(lf)
+	lf.Close()
+	if err != nil {
+		return fail(2, "%v", err)
+	}
+	rounds, orphans, err := bouncereplay.LoadRounds(ctx, src, f, t.AddDate(0, 0, 1))
+	if err != nil {
+		return fail(1, "讀取輪次：%v", err)
+	}
+	in.Completeness = bouncereplay.CheckCompleteness(expected, rounds, orphans, logs)
+	fmt.Printf("完整性：缺口 %d 個、⛔ 不能裁決的原因 %d 個（log %d 則、輪次 %d 筆）\n", len(in.Completeness.Gaps), len(in.Completeness.Fatal), len(logs), len(rounds))
 
 	pre := bouncereplay.Precheck(in)
 	pf, err := os.Create(filepath.Join(*out, "precheck.md"))
@@ -195,7 +216,7 @@ func run() int {
 	if err != nil {
 		return fail(1, "%v", err)
 	}
-	sum := bouncereplay.WriteReport(rf, r.Records, in.ExpectedDays, r.Notes, checks)
+	sum := bouncereplay.WriteReportWith(rf, r.Records, in.ExpectedDays, in.Completeness, r.Notes, checks)
 	rf.Close()
 	cf, err := os.Create(filepath.Join(*out, "records.csv"))
 	if err != nil {

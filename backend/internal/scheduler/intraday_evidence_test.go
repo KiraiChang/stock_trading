@@ -41,18 +41,44 @@ func (s *scriptSource) FetchIntradayCandlesBatch(ctx context.Context, symbols []
 func (s *scriptSource) RateLimit() int { return 600 }
 func (s *scriptSource) BatchSize() int { return s.batch }
 
-// countingCandles 包住真的 CandleRepo：數訊號引擎的讀取（GetLatestN 100 根），並可讓指定的寫入失敗。
+// countingCandles 包住真的 CandleRepo：數 GetLatestN 的讀取（訊號引擎自己讀的 100 根另外計），並可讓指定的寫入失敗。
+// ⚠️ T-091 之後盤中的引擎用排程器給的快照、⛔ 不再自己讀，所以「有沒有評估」⛔ 不能再用 signalReads 判斷——用 countingIndicators。
 type countingCandles struct {
 	store.CandleRepo
-	signalReads atomic.Int32
+	signalReads atomic.Int32 // 訊號引擎自己讀 DB（100 根）的次數
+	latestReads atomic.Int32 // 所有 GetLatestN 的次數
 	failInsert  func(ctx context.Context, cs []store.Candle) error
+	// afterRead 在每一次 GetLatestN 讀完之後呼叫（T-091 的測試在「快照讀完、評估之前」插入 upsert 用）。
+	afterRead func(n int)
 }
 
 func (c *countingCandles) GetLatestN(ctx context.Context, symbol, tf string, n int) ([]store.Candle, error) {
+	c.latestReads.Add(1)
 	if n == 100 {
 		c.signalReads.Add(1)
 	}
-	return c.CandleRepo.GetLatestN(ctx, symbol, tf, n)
+	cs, err := c.CandleRepo.GetLatestN(ctx, symbol, tf, n)
+	if c.afterRead != nil {
+		c.afterRead(n)
+	}
+	return cs, err
+}
+
+// countingIndicators 數指標落盤的次數：訊號引擎每評估一次都會先算指標並落盤（Compute／ComputeFrom），
+// 跟引擎的 K 棒從哪裡來無關，所以用它判斷「有沒有評估」。snaps 記每一次落盤的指標快照（核對引擎評估的是哪一份 K 棒）。
+type countingIndicators struct {
+	store.IndicatorRepo
+	upserts atomic.Int32
+	mu      sync.Mutex
+	snaps   []store.IndicatorSnapshot
+}
+
+func (c *countingIndicators) Upsert(ctx context.Context, s *store.IndicatorSnapshot) error {
+	c.upserts.Add(1)
+	c.mu.Lock()
+	c.snaps = append(c.snaps, *s)
+	c.mu.Unlock()
+	return c.IndicatorRepo.Upsert(ctx, s)
 }
 
 func (c *countingCandles) BulkInsert(ctx context.Context, cs []store.Candle) error {
@@ -68,6 +94,7 @@ type intradayHarness struct {
 	s        *Scheduler
 	db       *sqlx.DB
 	candles  *countingCandles
+	inds     *countingIndicators
 	real     store.CandleRepo
 	signals  store.SignalRepo
 	evidence store.IntradayEvidenceRepo
@@ -95,7 +122,8 @@ func newIntradayHarness(t *testing.T, src market.BatchQuoteSource, symbols []str
 	real := store.NewCandleRepo(db)
 	cc := &countingCandles{CandleRepo: real}
 	rdb := store.NewRedis(store.DisabledRedisConfig())
-	ind := indicator.NewEngine(cc, store.NewIndicatorRepo(db), rdb, zap.NewNop())
+	ci := &countingIndicators{IndicatorRepo: store.NewIndicatorRepo(db)}
+	ind := indicator.NewEngine(cc, ci, rdb, zap.NewNop())
 	signals := store.NewSignalRepo(db)
 	eng := signal.NewEngine(cc, signals, rdb, ind, store.NewChipScoreRepo(db), zap.NewNop())
 	fetcher := market.NewFetcher(nil, cc, zap.NewNop())
@@ -113,7 +141,7 @@ func newIntradayHarness(t *testing.T, src market.BatchQuoteSource, symbols []str
 	evidence := store.NewIntradayEvidenceRepo(db)
 	s.SetIntradayEvidence(evidence, real)
 	s.intradayClockFunc = func() time.Time { return tpe(9, 5) }
-	return &intradayHarness{s: s, db: db, candles: cc, real: real, signals: signals, evidence: evidence, jobRuns: jobRuns, clock: clock, eng: eng}
+	return &intradayHarness{s: s, db: db, candles: cc, inds: ci, real: real, signals: signals, evidence: evidence, jobRuns: jobRuns, clock: clock, eng: eng}
 }
 
 func (h *intradayHarness) lastJob(t *testing.T, name string) store.JobRun {
@@ -215,8 +243,8 @@ func TestIntradayFetchFailureDoesNotEvaluateStaleCandles(t *testing.T) {
 
 	h.s.runIntradayRound(tpe(9, 5))
 
-	if n := h.candles.signalReads.Load(); n != 0 {
-		t.Fatalf("抓取失敗時⛔ 不該呼叫訊號引擎，卻讀了 %d 次", n)
+	if n := h.inds.upserts.Load(); n != 0 {
+		t.Fatalf("抓取失敗時⛔ 不該呼叫訊號引擎，卻評估了 %d 次", n)
 	}
 	if rows, _ := h.signals.GetBySymbol(context.Background(), "2330", 10); len(rows) != 0 || broadcast != 0 {
 		t.Fatalf("⛔ 不該產生或推送訊號：signals %d 筆、推播 %d 次", len(rows), broadcast)
@@ -358,7 +386,7 @@ func TestIntradayUnchangedInputSkipsOnlyAfterSuccessfulEvaluation(t *testing.T) 
 	if first["A"].EvalStatus.String != store.IntradayEvalNoSignal || first["S"].EvalStatus.String != store.IntradayEvalFailed {
 		t.Fatalf("第一輪：A=%q S=%q", first["A"].EvalStatus.String, first["S"].EvalStatus.String)
 	}
-	reads := h.candles.signalReads.Load()
+	reads := h.inds.upserts.Load()
 
 	h.s.runIntradayRound(tpe(9, 10))
 	second := h.rows(t, h.lastJob(t, "intraday").ID)
@@ -368,7 +396,7 @@ func TestIntradayUnchangedInputSkipsOnlyAfterSuccessfulEvaluation(t *testing.T) 
 	if second["S"].EvalStatus.String != store.IntradayEvalFailed {
 		t.Fatalf("S 上一次評估失敗，同一份資料要再評估：%+v", second["S"])
 	}
-	if h.candles.signalReads.Load() != reads {
+	if h.inds.upserts.Load() != reads {
 		// S 在指標階段就失敗（⛔ 不讀到訊號引擎的 100 根），A 被跳過：訊號引擎的讀取數不變。
 		t.Fatalf("第二輪⛔ 不該呼叫訊號引擎讀 A")
 	}
@@ -491,8 +519,8 @@ func TestIntradayEvidenceWriteFailureMarksPartial(t *testing.T) {
 	if round == nil || round.EvidenceFailures != 2 {
 		t.Fatalf("輪次紀錄的 evidence_failures 應是 2，得到 %+v", round)
 	}
-	if n := h.candles.signalReads.Load(); n != 2 {
-		t.Fatalf("存證失敗⛔ 不影響評估，訊號引擎應讀 2 次，得到 %d", n)
+	if n := h.inds.upserts.Load(); n != 2 {
+		t.Fatalf("存證失敗⛔ 不影響評估，訊號引擎應評估 2 次，得到 %d", n)
 	}
 }
 
@@ -510,8 +538,8 @@ func TestIntradayRunNotCreatedStillEvaluates(t *testing.T) {
 
 	h.s.runIntradayRound(tpe(9, 5))
 
-	if n := h.candles.signalReads.Load(); n != 1 {
-		t.Fatalf("應照樣評估，訊號引擎讀了 %d 次", n)
+	if n := h.inds.upserts.Load(); n != 1 {
+		t.Fatalf("應照樣評估，訊號引擎評估了 %d 次", n)
 	}
 	if round, _ := h.evidence.LatestRound(context.Background(), store.IntradaySourceScheduled); round != nil {
 		t.Fatalf("沒有 run 就⛔ 不寫輪次紀錄，得到 %+v", round)
@@ -540,8 +568,8 @@ func TestIntradayRefillWritesOnlyAndReportsChanges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := h.candles.signalReads.Load(); n != 0 {
-		t.Fatalf("補抓⛔ 不評估訊號，訊號引擎讀了 %d 次", n)
+	if n := h.inds.upserts.Load(); n != 0 {
+		t.Fatalf("補抓⛔ 不評估訊號，訊號引擎評估了 %d 次", n)
 	}
 	got := report.Symbols[0]
 	if got.Status != "written" || got.Inserted != 1 || got.Updated != 1 || got.Unchanged != 1 {
@@ -644,8 +672,8 @@ func TestIntradayFinMindEmptyResponseDoesNotEvaluate(t *testing.T) {
 
 	h.s.runIntradayRound(tpe(9, 5))
 
-	if n := h.candles.signalReads.Load(); n != 0 {
-		t.Fatalf("空回應⛔ 不用舊 K 棒評估，訊號引擎讀了 %d 次", n)
+	if n := h.inds.upserts.Load(); n != 0 {
+		t.Fatalf("空回應⛔ 不用舊 K 棒評估，訊號引擎評估了 %d 次", n)
 	}
 	row := h.rows(t, h.lastJob(t, "intraday").ID)["2330"]
 	if row.DataStatus != "no_data" || row.EvalCause.String != "no_data" {

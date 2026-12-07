@@ -38,9 +38,27 @@ type Eval struct {
 	Fingerprint string
 	EvalStatus  string
 	EvalCause   string
+	// Snap 是 T-091 的輸入快照存證（最後一根、根數、前段指紋）；nil＝沒有存證（T-091 之前的列、讀不到快照）。
+	Snap *Snapshot
 }
 
 func (e Eval) key() evalKey { return evalKey{e.RunID, e.Symbol} }
+
+// CandTS 是這一次評估的候選 K 棒時間＝引擎評估的那份快照的最後一根（T-091）。有存證時用 snap_last_ts；
+// 沒有存證時照舊用 last_bar_ts。⚠️ Withhold ⛔ 不用它（看 last_bar_ts，見 withhold）。
+func (e Eval) CandTS() time.Time {
+	if e.Snap != nil {
+		return e.Snap.Last.Timestamp
+	}
+	return e.LastBarTS
+}
+
+// Snapshot 是 intraday_symbol_runs 的快照欄位（T-091）。
+type Snapshot struct {
+	Bars     int
+	Last     store.Candle // 只有 Timestamp 與 OHLCV
+	PrefixFP string
+}
 
 type evalKey struct {
 	runID  uint64
@@ -85,6 +103,9 @@ type Input struct {
 	Watchlist []WatchEntry
 	// Unlisted：窗口內有 1 分 K、但不在自選清單的代號（補充重播⛔ 不納入，只列在報告）。
 	Unlisted []string
+	// Completeness 是分母的完整性檢查（T-091 計畫書 3.5）；重播用它的缺口記 A 未確認與 B 的起點、算最壞情況的分母。
+	// nil＝沒有做（只有測試或補充重播）。
+	Completeness *Completeness
 }
 
 // WatchEntry 是自選清單的一檔：added_at 用來排除當天 09:00 之後才加入的標的。
@@ -125,6 +146,8 @@ type Outcome struct {
 	Persisted bool
 	// ReadErr：重播庫的讀取失敗（B 的錨點；I-142 之後補充重播⛔ 不再預讀判重歷史）。補充重播把它算成比較不完整。
 	ReadErr string
+	// Stages：降級的階段（引擎的 DegradedStages，依名稱排序）。B 的異常判斷要看是哪一種降級（T-091）。
+	Stages []string
 }
 
 // Record 是一次評估的完整紀錄（輸出 CSV 的一列）。
@@ -146,8 +169,17 @@ type Record struct {
 	NonTargetDiff string
 	// NonTargetAnomaly：非目標訊號的那一次評估，重播這一側有執行異常（降級、評估失敗、產生了卻沒寫入）——另列、⛔ 不算差異。
 	NonTargetAnomaly string
+	// Recon：輸入的重建結果（T-091；ReconExact 等）。
+	Recon string
+	// BAnomaly：重播 B 的異常（評估錯誤，或會改變判重與落盤結果的降級；T-091）。非空時這一筆⛔ 不進 B 可裁決。
+	BAnomaly string
+	// BUncertain：B 的判重狀態⛔ 不能確定跟真正的 B 相同（T-091 計畫書 3.4）。非空時這一筆⛔ 不進 B 可裁決。
+	BUncertain string
 }
 
 // counted：可對帳而且 A 跟 live 一致——覆蓋率的分子與「只算可對帳」的比較範圍。
 // 時鐘邊界（已解釋）與 live 評估異常⛔ 不算進分子，只留在分母（複審 2026-11-24）。
 func (r Record) counted() bool { return r.Group == GroupReconcilable && r.AMatch == MatchOK }
+
+// bDecidable：B 可裁決（T-091 計畫書 3.4）＝counted、而且 B ⛔ 沒有異常、判重狀態也確定。I-140 的 A／B 比較數字只從這個口徑取。
+func (r Record) bDecidable() bool { return r.counted() && r.BAnomaly == "" && r.BUncertain == "" }

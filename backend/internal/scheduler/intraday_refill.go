@@ -109,6 +109,11 @@ func (s *Scheduler) RunIntradayRefill(ctx context.Context, symbols []string) (*I
 		runID = 0
 	}
 	r := s.newIntradayRound(runID, store.IntradaySourceRefill)
+	r.scheduledAt = requestedAt
+	// 持鎖紀錄（T-091）：拿到鎖之後記 started、放鎖之前記 finished。補抓⛔ 沒有評估，但它的拿鎖時刻是
+	// 前一輪缺漏的盤中輪次送出時間的上界證據（重播要確認是同一個 scheduler_instance）。
+	s.log.Info("intraday round started", zap.Uint64("run_id", runID), zap.String("source", store.IntradaySourceRefill),
+		zap.Time("scheduled_at", requestedAt), zap.Duration("lock_wait", waited), zap.String("scheduler_instance", s.instance))
 	now := lockAt
 
 	local := now.In(timeutil.TaipeiTZ)
@@ -147,6 +152,7 @@ func (s *Scheduler) RunIntradayRefill(ctx context.Context, symbols []string) (*I
 	report.Deadline = dctx.Err() != nil
 	// K 棒寫完就放鎖；以下的存證與收尾在鎖外。
 	execFinished := s.intradayNow()
+	s.logIntradayRoundFinished(runID, store.IntradaySourceRefill, requestedAt)
 	unlock()
 	r.insertRound(ctx, requestedAt, &lockAt, waited, store.IntradayOutcomeExecuted)
 

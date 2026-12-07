@@ -12,6 +12,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/trading/backend/internal/database"
+	"github.com/trading/backend/internal/scheduler"
 	"github.com/trading/backend/internal/store"
 )
 
@@ -77,6 +78,16 @@ func TestPostgresBounceReplay(t *testing.T) {
 			e.RunID, e.Symbol, e.DataAt, e.LastBarTS, e.Fingerprint, e.EvalAt, e.EvalStatus); err != nil {
 			t.Fatal(err)
 		}
+		// T-091：0050 的列帶快照存證（2330 留空＝T-091 之前的列）。
+		if e.Symbol == "0050" {
+			cs := latestUpTo(live.Candles[e.Symbol], e.LastBarTS, Lookback)
+			l := cs[len(cs)-1]
+			if _, err := src.ExecContext(ctx, `UPDATE intraday_symbol_runs SET snap_bars=$1, snap_last_ts=$2, snap_last_open=$3, snap_last_high=$4,
+				snap_last_low=$5, snap_last_close=$6, snap_last_volume=$7, snap_prefix_fp=$8 WHERE run_id=$9 AND symbol=$10`,
+				len(cs), l.Timestamp, l.Open, l.High, l.Low, l.Close, l.Volume, scheduler.CandleFingerprint(cs[:len(cs)-1]), e.RunID, e.Symbol); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 	for _, s := range live.Signals {
 		if err := insertRaw(ctx, src, s); err != nil {
@@ -94,8 +105,40 @@ func TestPostgresBounceReplay(t *testing.T) {
 	if !in.Signals[0].CreatedAt.Equal(base.Add(-10*time.Minute + 123456*time.Microsecond)) {
 		t.Fatalf("created_at 要保留微秒：%v", in.Signals[0].CreatedAt)
 	}
+	for _, e := range in.Evals {
+		if (e.Symbol == "0050") != (e.Snap != nil) {
+			t.Fatalf("快照存證要讀回（只有 0050 有）：%s %+v", e.Symbol, e.Snap)
+		}
+		if e.Snap != nil && (e.Snap.Bars != Lookback || !e.Snap.Last.Timestamp.Equal(e.LastBarTS) || e.Snap.Last.Close != 104 || e.Snap.Last.Volume != 1000) {
+			t.Fatalf("快照存證讀回的值不對：%+v", e.Snap)
+		}
+	}
+	// 依根數暖身：窗口前取 Lookback 根（合成資料窗口前有 130 根）。
+	if n := len(in.Candles["2330"]) - len(latestUpTo(in.Candles["2330"], base.Add(-time.Nanosecond), 1000)); n != len(live.Candles["2330"])-130 {
+		t.Fatalf("窗口內的 K 棒數不對：%d", n)
+	}
+	if pre := len(latestUpTo(in.Candles["2330"], base.Add(-time.Nanosecond), 1000)); pre != Lookback {
+		t.Fatalf("窗口前要剛好取 %d 根：%d", Lookback, pre)
+	}
+	// 窗口前遇到長假：最後一根在 10 天前，依根數仍取滿 Lookback 根（⛔ 不用日曆日）。
+	var old []store.Candle
+	for i := 0; i < 150; i++ {
+		old = append(old, store.Candle{Symbol: "1101", Timeframe: Timeframe, Open: 1, High: 1, Low: 1, Close: 1, Volume: 1,
+			Timestamp: base.AddDate(0, 0, -10).Add(time.Duration(i) * time.Minute)})
+	}
+	if err := cr.BulkInsert(ctx, old); err != nil {
+		t.Fatal(err)
+	}
+	if cs, err := loadCandles(ctx, src, "1101", base, base.Add(24*time.Hour)); err != nil || len(cs) != Lookback || !cs[len(cs)-1].Timestamp.Equal(old[149].Timestamp) {
+		t.Fatalf("長假之後的暖身：%v %d", err, len(cs))
+	}
+	rs, orphans, err := LoadRounds(ctx, src, base, base.Add(24*time.Hour))
+	if err != nil || len(rs) != 9 || len(orphans) != 0 || len(rs[0].Rows) != 2 || !rs[0].Rows[0].HasEval || rs[0].Rows[0].DataStatus != "written" {
+		t.Fatalf("LoadRounds：%v %d %d %+v", err, len(rs), len(orphans), rs)
+	}
 	in.ExpectedDays = []string{"2026-11-23"}
-	if pre := Precheck(in); pre.Total.InputDiffs != 0 || len(pre.Short) != 0 || !pre.OK() {
+	in.Completeness = &Completeness{Extra: map[string]int{}}
+	if pre := Precheck(in); pre.Total.Recon[ReconExact] != 9 || pre.Total.Recon[ReconLegacyMatch] != 9 || pre.Total.InputDiffs != 0 || len(pre.Short) != 0 || !pre.OK() {
 		t.Fatalf("從 PostgreSQL 讀回的 K 棒算出的指紋要跟 live 相同：%+v", pre)
 	}
 
@@ -123,7 +166,7 @@ func TestPostgresBounceReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(fin.Candles) != 3 || len(fin.Candles["2454"]) != 0 || len(fin.Candles["2330"]) != len(in.Candles["2330"]) || len(fin.Signals) != len(in.Signals) || len(fin.Unlisted) != 0 {
+	if len(fin.Candles) != 3 || len(fin.Candles["2454"]) != 0 || len(fin.Candles["2330"]) != len(live.Candles["2330"]) || len(fin.Signals) != len(in.Signals) || len(fin.Unlisted) != 0 {
 		t.Fatalf("LoadFixed：candles %d（2330 %d/%d）signals %d/%d unlisted %v", len(fin.Candles), len(fin.Candles["2330"]), len(in.Candles["2330"]), len(fin.Signals), len(in.Signals), fin.Unlisted)
 	}
 	fin2, err := LoadFixed(ctx, src, LoadOptions{From: base, To: base.Add(24 * time.Hour)}, oldWatch("2330"))

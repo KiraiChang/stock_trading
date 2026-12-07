@@ -49,8 +49,14 @@ func SelfCheck(ctx context.Context, in *Input, policy signal.DedupPolicy, log *z
 func selfCheck(ctx context.Context, in *Input, eng *signal.Engine, cands *cutoffCandles, nowp *time.Time, policy signal.DedupPolicy) (string, error) {
 	now := nowp
 	for _, e := range in.Evals {
-		cands.cutoff, *now = e.LastBarTS, e.EvalAt
-		first, err := eng.EvaluateWithOptions(ctx, e.Symbol, Timeframe, signal.EvaluateOptions{})
+		// 跟正式重播同一份輸入（T-091：存證的最後一根，⛔ 不是事後修訂的最終值）；重建不符的交給正式重播報錯。
+		input, _, err := reconstruct(in.Candles[e.Symbol], e)
+		if err != nil {
+			continue
+		}
+		opts := signal.EvaluateOptions{Candles: input}
+		cands.cutoff, *now = e.CandTS(), e.EvalAt
+		first, err := eng.EvaluateWithOptions(ctx, e.Symbol, Timeframe, opts)
 		if err != nil || !first.SignalGenerated {
 			continue
 		}
@@ -62,7 +68,7 @@ func selfCheck(ctx context.Context, in *Input, eng *signal.Engine, cands *cutoff
 			return desc, fmt.Errorf("自我檢查失敗：第一次送出沒有 BroadcastAttempted（保留鎖會被釋放）")
 		}
 		*now = e.EvalAt.Add(time.Minute)
-		second, err := eng.EvaluateWithOptions(ctx, e.Symbol, Timeframe, signal.EvaluateOptions{})
+		second, err := eng.EvaluateWithOptions(ctx, e.Symbol, Timeframe, opts)
 		if err != nil {
 			return desc, fmt.Errorf("自我檢查失敗：第二次評估錯誤：%w", err)
 		}
@@ -89,7 +95,16 @@ type DayCount struct {
 	Day                   string
 	Evaluated, InputDiffs int
 	Statuses              map[string]int
+	Recon                 map[string]int // 重建的分類（T-091 計畫書 3.3）
+	Extra                 int            // 3.5 的缺口：最壞情況要加進分母的筆數
 }
+
+func newDayCount(d string) *DayCount {
+	return &DayCount{Day: d, Statuses: map[string]int{}, Recon: map[string]int{}}
+}
+
+// Worst 是最壞情況的分母（實際評估＋缺口的受影響標的）。
+func (d DayCount) Worst() int { return d.Evaluated + d.Extra }
 
 type PrecheckReport struct {
 	Days     []DayCount
@@ -164,26 +179,45 @@ func ParseExpectedDays(r io.Reader, from, to time.Time) ([]string, error) {
 	return out, nil
 }
 
+// Precheck 是覆蓋率預檢：跟重播同一個重建（T-091），只算分類、⛔ 不跑引擎；完整性（3.5）的結果一併判。
 func Precheck(in *Input) PrecheckReport {
 	byDay := map[string]*DayCount{}
-	rep := PrecheckReport{Total: DayCount{Day: "合計", Statuses: map[string]int{}}}
+	total := newDayCount("合計")
+	rep := PrecheckReport{}
 	for _, e := range in.Evals {
 		d := byDay[day(e.DataAt)]
 		if d == nil {
-			d = &DayCount{Day: day(e.DataAt), Statuses: map[string]int{}}
+			d = newDayCount(day(e.DataAt))
 			byDay[d.Day] = d
 		}
-		cs := latestUpTo(in.Candles[e.Symbol], e.LastBarTS, Lookback)
-		if len(cs) < Lookback {
-			rep.Short = append(rep.Short, fmt.Sprintf("run %d %s 只有 %d 根", e.RunID, e.Symbol, len(cs)))
+		input, recon, err := reconstruct(in.Candles[e.Symbol], e)
+		if err != nil {
+			rep.Failures = append(rep.Failures, err.Error())
+			continue
 		}
-		for _, c := range []*DayCount{d, &rep.Total} {
+		if len(input) < Lookback {
+			rep.Short = append(rep.Short, fmt.Sprintf("run %d %s 只有 %d 根", e.RunID, e.Symbol, len(input)))
+		}
+		for _, c := range []*DayCount{d, total} {
 			c.Evaluated++
 			c.Statuses[e.EvalStatus]++
-			if e.Fingerprint == "" || fingerprintAt(in.Candles[e.Symbol], e.LastBarTS) != e.Fingerprint {
+			c.Recon[recon]++
+			if !isExact(recon) {
 				c.InputDiffs++
 			}
 		}
+	}
+	if comp := in.Completeness; comp != nil {
+		rep.Failures = append(rep.Failures, comp.Fatal...)
+		for dd, n := range comp.Extra {
+			if byDay[dd] == nil {
+				byDay[dd] = newDayCount(dd)
+			}
+			byDay[dd].Extra += n
+			total.Extra += n
+		}
+	} else {
+		rep.Failures = append(rep.Failures, "沒有做分母的完整性檢查（-logs）")
 	}
 	seen := map[string]int{}
 	for _, d := range byDay {
@@ -191,15 +225,16 @@ func Precheck(in *Input) PrecheckReport {
 	}
 	for _, d := range in.ExpectedDays { // 缺的那一天也列出來（0 筆）
 		if byDay[d] == nil {
-			byDay[d] = &DayCount{Day: d, Statuses: map[string]int{}}
+			byDay[d] = newDayCount(d)
 		}
 	}
 	for _, d := range byDay {
 		rep.Days = append(rep.Days, *d)
 	}
 	sort.Slice(rep.Days, func(i, j int) bool { return rep.Days[i].Day < rep.Days[j].Day })
+	rep.Total = *total
 	rep.Notes = attribute(in).notes
-	rep.Failures = dayCompleteness(in.ExpectedDays, seen)
+	rep.Failures = append(rep.Failures, dayCompleteness(in.ExpectedDays, seen)...)
 	if rep.Total.Evaluated == 0 {
 		rep.Failures = append(rep.Failures, "整個窗口沒有任何評估")
 	}
@@ -208,8 +243,9 @@ func Precheck(in *Input) PrecheckReport {
 		if d.Day == "合計" {
 			min = CoverageTotalMin
 		}
-		if d.Evaluated > 0 && float64(d.Evaluated-d.InputDiffs) < min*float64(d.Evaluated) {
-			rep.Failures = append(rep.Failures, fmt.Sprintf("%s 的覆蓋率上限（指紋相同 %d／%d）達不到門檻", d.Day, d.Evaluated-d.InputDiffs, d.Evaluated))
+		// 分母用最壞情況（3.5：缺口的受影響標的都當成有評估、⛔ 不可對帳）。
+		if d.Worst() > 0 && float64(d.Evaluated-d.InputDiffs) < min*float64(d.Worst()) {
+			rep.Failures = append(rep.Failures, fmt.Sprintf("%s 的覆蓋率上限（精確輪次 %d／最壞情況的分母 %d）達不到門檻", d.Day, d.Evaluated-d.InputDiffs, d.Worst()))
 		}
 	}
 	return rep

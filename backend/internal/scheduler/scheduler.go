@@ -210,6 +210,9 @@ type Scheduler struct {
 	intradayCandles  store.CandleRepo
 	// intradayLock 是盤中一輪與手動補抓共用的鎖（容量 1 的 channel，等待可以設上限）。
 	intradayLock chan struct{}
+	// instance 是這個 Scheduler 的隨機識別碼（T-091）。intradayLock 只在同一個實例內互斥，
+	// 盤中與手動補抓的持鎖 log（intraday round started／finished）都帶它，重播只拿同一個實例的紀錄推送出時間的上界。
+	instance string
 	// intradayRunningRun 是正在執行的那一輪的 run_id（0＝沒有），狀態 API 用它分「評估中」與「中斷」。
 	intradayRunningRun atomic.Uint64
 	// tradingDay 是跟 API 共用的交易日判斷（I-139；market_closed.go）。nil＝每個平日都當交易日（舊行為）。
@@ -277,6 +280,7 @@ func New(
 		cron:             cron.New(cron.WithLocation(timeutil.TaipeiTZ)),
 		registeredJobs:   map[string]bool{},
 		intradayLock:     make(chan struct{}, 1),
+		instance:         newSchedulerInstance(),
 		intradayLockWait: defaultIntradayLockWait,
 		refillLockWait:   defaultRefillLockWait,
 		refillDeadline:   defaultRefillDeadline,
@@ -284,6 +288,8 @@ func New(
 }
 
 func (s *Scheduler) Start() {
+	// 持鎖 log 的實例識別碼（T-091）：重啟之後是另一把鎖，重播靠它分辨。
+	s.log.Info("scheduler instance started", zap.String("scheduler_instance", s.instance))
 	// 盤前初始化：補齊近 5 天日K 缺口 + 預熱日線指標
 	// 休市日的閘門只放在 cron 入口（I-139；market_closed.go）：手動端點與重跑走原本的函式、⛔ 不經過閘門。
 	s.cron.AddFunc("50 8 * * 1-5", func() {

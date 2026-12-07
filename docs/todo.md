@@ -100,7 +100,7 @@
 
 | 欄位 | 內容 |
 |---|---|
-| 狀態 | 規劃中：計畫書 [`docs/plans/t091-intraday-input-snapshot.md`](./plans/t091-intraday-input-snapshot.md) v1.7（2026-12-04 複審通過、待實作；使用者裁決：前段指紋偵測修訂、上 live 排在 I-142 驗收之後、觀察 5 個交易日） |
+| 狀態 | 已實作／待 review：計畫書 [`docs/plans/t091-intraday-input-snapshot.md`](./plans/t091-intraday-input-snapshot.md) v1.7（2026-12-04 複審通過、同日實作完成、dev 測試通過；與計畫的差異列在計畫書第九節；使用者裁決：前段指紋偵測修訂、上 live 排在 I-142 與 T-093 驗收之後、觀察 5 個交易日） |
 | 優先度 | 中（I-140 是否採用 B 規則要等它上 live、再跑一個完整的觀察窗口） |
 | 分類 | Go／scheduler＋資料庫 |
 | 建立日期 | 2026-11-30 |

@@ -835,23 +835,83 @@ func (r *positionRepo) GetCashAccount(ctx context.Context, portfolioID uint64, c
 	if err != nil {
 		return nil, err
 	}
-	var row CashAccount
-	err = r.db.GetContext(ctx, &row, r.db.Rebind(`SELECT `+cashAccountColumns+`
-			FROM portfolio_cash_accounts WHERE portfolio_id=? AND currency=?`), portfolioID, currency)
+	now := r.clock()
+	var account *CashAccount
+	if r.driver == "sqlite" {
+		// SQLite（只用在單元測試）未來事件要在 Go 過濾、得分兩個語句讀，包在同一個交易裡（單一連線）。
+		tx, err := r.db.BeginTxx(ctx, nil)
+		if err != nil {
+			return nil, err
+		}
+		defer tx.Rollback()
+		if account, err = r.cashAccountAsOf(ctx, tx, portfolioID, currency, now); err != nil {
+			return nil, err
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+	} else if account, err = r.cashAccountAsOf(ctx, r.db, portfolioID, currency, now); err != nil {
+		return nil, err
+	}
+	return account, nil
+}
+
+// cashAccountAsOf 讀帳戶與 now 當下的餘額，projected_balance 與要扣掉的未來事件一定來自同一個快照。
+// PostgreSQL／MySQL 用一個語句（子查詢加總未來事件）：一個語句只有一個快照。
+// ⛔ 不拆成兩個語句：READ COMMITTED（以及 MySQL autocommit）每個語句各取快照，
+// 中間提交的未來入金會被扣掉、卻還沒加進投影（7.1 複審 P2：100 − 300 = −200）。
+// 未來事件的範圍查詢走索引 (account_id, effective_at, ...)，成本跟歷史長短無關。
+// SQLite 的時間是字串、⛔ 不靠字面比較，分兩個語句在 Go 過濾；呼叫端必須傳同一個交易。
+// 找不到帳戶回 ErrCashAccountNotFound。
+func (r *positionRepo) cashAccountAsOf(ctx context.Context, q sqlx.QueryerContext, portfolioID uint64, currency string, now time.Time) (*CashAccount, error) {
+	bind := func(query string) string { return sqlx.Rebind(sqlx.BindType(r.driver), query) }
+	if r.driver == "sqlite" {
+		var account CashAccount
+		err := sqlx.GetContext(ctx, q, &account, bind(`SELECT `+cashAccountColumns+`
+				FROM portfolio_cash_accounts WHERE portfolio_id=? AND currency=?`), portfolioID, currency)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrCashAccountNotFound
+		}
+		if err != nil {
+			return nil, err
+		}
+		if err := r.applyAsOf(ctx, q, &account, now); err != nil {
+			return nil, err
+		}
+		return &account, nil
+	}
+	var row struct {
+		CashAccount
+		FutureSum   decimal.Decimal `db:"future_sum"`
+		FutureCount int             `db:"future_count"`
+	}
+	err := sqlx.GetContext(ctx, q, &row, bind(`SELECT `+cashAccountColumns+`,
+			(SELECT COALESCE(SUM(e.amount), 0) FROM portfolio_cash_events e
+				WHERE e.account_id = a.id AND e.effective_at > ?) AS future_sum,
+			(SELECT COUNT(*) FROM portfolio_cash_events e
+				WHERE e.account_id = a.id AND e.effective_at > ?) AS future_count
+			FROM portfolio_cash_accounts a WHERE a.portfolio_id=? AND a.currency=?`),
+		now, now, portfolioID, currency)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrCashAccountNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
-	if err := r.applyAsOf(ctx, r.db, &row, r.clock()); err != nil {
-		return nil, err
+	if r.afterAccountRead != nil {
+		r.afterAccountRead()
 	}
-	return &row, nil
+	account := row.CashAccount
+	account.OpeningEffectiveAt = ledgerTime(account.OpeningEffectiveAt)
+	account.Balance = account.ProjectedBalance.Sub(row.FutureSum)
+	account.AsOf = now
+	account.ScheduledCount = row.FutureCount
+	return &account, nil
 }
 
 // applyAsOf 算 now 當下的餘額：projected_balance 減掉生效時間晚於 now 的事件。
-// 只讀未來那一小段（索引 (account_id, effective_at, ...) 的範圍查詢），成本跟歷史長短無關。
+// 帳戶與事件要在同一個快照：呼叫端必須已在同一個交易裡鎖住帳戶列（寫入路徑）；
+// 沒有帳戶鎖的讀取改用 cashAccountAsOf。只讀未來那一小段（索引 (account_id, effective_at, ...) 的範圍查詢），成本跟歷史長短無關。
 func (r *positionRepo) applyAsOf(ctx context.Context, q sqlx.QueryerContext, a *CashAccount, now time.Time) error {
 	a.OpeningEffectiveAt = ledgerTime(a.OpeningEffectiveAt)
 	future, err := r.cashEventsFrom(ctx, q, a.ID, now, true)
@@ -1360,12 +1420,10 @@ func (r *positionRepo) ConfirmSettlement(ctx context.Context, req ConfirmSettlem
 			}
 			return nil, fmt.Errorf("%w: settlement %d is already settled", ErrSettlementNotPending, s.ID)
 		}
-		account, err := r.getCashAccountTx(ctx, tx, req.PortfolioID, s.Currency, false)
-		if err != nil {
-			return nil, err
-		}
+		// 重送只鎖了待交割列、沒有帳戶鎖：餘額用單一快照讀（同 GetCashAccount）。
 		now := r.clock()
-		if err := r.applyAsOf(ctx, tx, account, now); err != nil {
+		account, err := r.cashAccountAsOf(ctx, tx, req.PortfolioID, s.Currency, now)
+		if err != nil {
 			return nil, err
 		}
 		rows := []TradeSettlement{*s}

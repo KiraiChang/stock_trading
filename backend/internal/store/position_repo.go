@@ -44,6 +44,9 @@ type positionRepo struct {
 	driver string
 	// now 是現金帳判定「現在」用的時鐘（未來事件是否已生效）；nil 時用 time.Now。測試會替換。
 	now func() time.Time
+	// afterAccountRead：測試專用（正式環境是 nil）。cashAccountAsOf 在 PostgreSQL／MySQL 讀完帳戶列之後呼叫；
+	// 回歸測試在這裡提交未來入金，確認餘額⛔ 不混入帳戶列讀完之後才提交的事件（7.1 複審 P2）。
+	afterAccountRead func()
 }
 
 // clock 回傳統一成 UTC、截到微秒的「現在」。同一個請求只取一次，餘額、明細與交割狀態都用同一個值。

@@ -207,3 +207,111 @@ func TestPostgresCashLedgerScale(t *testing.T) {
 	}
 	t.Logf("未來事件查詢的計畫：%v", plan)
 }
+
+// 7.1 複審 P2 的並行版：一邊持續寫入明天才生效的入金，一邊讀餘額（GetCashAccount 與已交割重送兩條路）。
+// 未來入金⛔ 不影響現在的餘額，所以每一次讀到的都必須剛好是 900；兩個快照混用時會讀到負數或其他值。
+func TestPostgresBalanceReadDuringFutureWrites(t *testing.T) {
+	requireStorePG(t)
+	f := newLedgerFixture(t)
+	f.open("1000")
+	res, err := f.trade(PositionEventBuy, "1", "100", "0", "0", 10, 0, "b1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.confirm(res.Settlement, 20, 0, "s1"); err != nil {
+		t.Fatal(err)
+	}
+	nowMin := int(f.now.Sub(f.t0) / time.Minute)
+	const writes = 200
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	reads, bad := 0, []string{}
+	record := func(path, got string) {
+		mu.Lock()
+		defer mu.Unlock()
+		reads++
+		if got != "900" && len(bad) < 10 {
+			bad = append(bad, path+"="+got)
+		}
+	}
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if g%2 == 0 {
+					a, err := f.cash.GetCashAccount(f.ctx, f.pid, "TWD")
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					record("GetCashAccount", a.Balance.String())
+				} else {
+					r, err := f.confirm(res.Settlement, 20, 0, "s1")
+					if err != nil || !r.Replayed {
+						t.Errorf("已交割重送：%+v %v", r, err)
+						return
+					}
+					record("ConfirmSettlement 重送", r.Account.Balance.String())
+				}
+			}
+		}(g)
+	}
+	for i := 0; i < writes; i++ {
+		if _, err := f.cashEvent(CashEventDeposit, "300", nowMin+24*60+i, 0, fmt.Sprintf("d-%d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	close(stop)
+	wg.Wait()
+	t.Logf("寫入 %d 筆未來入金期間讀了 %d 次餘額", writes, reads)
+	if len(bad) > 0 {
+		t.Fatalf("讀到的現在餘額要一直是 900，得到：%v", bad)
+	}
+	if b := f.balance(); b != "900" {
+		t.Fatalf("最後餘額 %s", b)
+	}
+}
+
+// 7.1 複審 P2 的確定性版本：帳戶列讀完的那一刻，用正式的 RecordCashEvent 提交一筆明天生效的入金 300。
+// 單一語句的讀取在這之前就已取得快照，讀到的是寫入前的一致資料；若拆回兩個語句（先投影、再未來事件），
+// 這筆入金會被扣掉、卻還沒加進投影：100 − 300 = −200。只在 PostgreSQL 跑：SQLite 是單一連線，
+// 讀取的交易還沒結束時寫不進去。
+func TestPostgresBalanceIgnoresEventCommittedAfterAccountRead(t *testing.T) {
+	requireStorePG(t)
+	f := newLedgerFixture(t)
+	f.open("100")
+	nowMin := int(f.now.Sub(f.t0) / time.Minute)
+	repo := f.cash.(*positionRepo)
+	fired := false
+	repo.afterAccountRead = func() {
+		if fired {
+			return
+		}
+		fired = true
+		if _, err := f.cashEvent(CashEventDeposit, "300", nowMin+24*60, 0, "d-tomorrow"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := f.cash.GetCashAccount(f.ctx, f.pid, "TWD")
+	repo.afterAccountRead = nil
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !fired || got.Balance.String() != "100" || got.ProjectedBalance.String() != "100" || got.ScheduledCount != 0 {
+		t.Fatalf("讀到的要是寫入前的一致資料（餘額 100、投影 100、預定 0）：%+v", got)
+	}
+	after, err := f.cash.GetCashAccount(f.ctx, f.pid, "TWD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Balance.String() != "100" || after.ProjectedBalance.String() != "400" || after.ScheduledCount != 1 {
+		t.Fatalf("寫入後：餘額仍是 100、投影 400、預定 1：%+v", after)
+	}
+}

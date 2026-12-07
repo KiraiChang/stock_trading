@@ -491,3 +491,29 @@ describe('Positions review 2026-11-26 第二輪', () => {
     expect(screen.getByText(/現有 LONG/).textContent).not.toContain('2454')
   })
 })
+
+// ── T-098 7.1 review P3：帳務輸入保留原始字串 ─────────────────────
+
+describe('Positions 帳務輸入（T-098 P3）', () => {
+  it('超過 4 位小數的價格 ⛔ 不送出（浮點會把它捨成 4 位而通過），並顯示錯誤', async () => {
+    await open('2330')
+    await fireEvent.input(screen.getByTestId('trade-shares'), { target: { value: '1000' } })
+    await fireEvent.input(screen.getByTestId('trade-price'), { target: { value: '1234567890.12340001' } })
+    await fireEvent.click(screen.getByTestId('save-trade'))
+    await flush()
+    expect(addPositionTransaction).not.toHaveBeenCalled()
+    expect(screen.getByTestId('plan-error').textContent).toContain('價格：小數最多 4 位')
+  })
+
+  it('4 位以內照輸入的原字串送出', async () => {
+    await open('2330')
+    vi.mocked(addPositionTransaction).mockResolvedValueOnce(position('2330', 1, 1))
+    await fireEvent.input(screen.getByTestId('trade-shares'), { target: { value: '1000' } })
+    await fireEvent.input(screen.getByTestId('trade-price'), { target: { value: '1234567890.1234' } })
+    await fireEvent.click(screen.getByTestId('save-trade'))
+    await flush()
+    expect(addPositionTransaction).toHaveBeenCalledWith('2330', expect.objectContaining({
+      shares: '1000', price: '1234567890.1234', fee: '0', tax: '0',
+    }))
+  })
+})

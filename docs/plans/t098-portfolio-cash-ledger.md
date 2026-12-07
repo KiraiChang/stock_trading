@@ -1,6 +1,6 @@
-# T-098 現金與資金異動帳本 v0.7
+# T-098 現金與資金異動帳本 v0.8
 
-> v0.6 計畫審查通過；v0.7（2026-12-07）實作中，在 `t098` 分支（⛔ 不在 `init`），7.1 的裁決與 schema 見 7.1.1。已確認首版採 stock_trading 本地帳、成交先記待交割、正式現金維持非負，估值匯率由 T-097 統一提供。對應 [待辦清單](../todo.md) 與 [T-081 第 10.1 節](./t081-layered-asset-allocation-and-rebalancing.md)。
+> v0.6 計畫審查通過；v0.7（2026-12-07）實作中，在 `t098` 分支（⛔ 不在 `init`），7.1 的裁決與 schema 見 7.1.1；v0.8 是 7.1 實作審查的修正（7.1.3）。已確認首版採 stock_trading 本地帳、成交先記待交割、正式現金維持非負，估值匯率由 T-097 統一提供。對應 [待辦清單](../todo.md) 與 [T-081 第 10.1 節](./t081-layered-asset-allocation-and-rebalancing.md)。
 
 ## 一、目標與範圍
 
@@ -107,7 +107,7 @@ T-081 以同一估值切點計算 **淨值＝已入帳現金＋已成交持倉�
 
 **schema**（migration 083，三種 DB；PostgreSQL 型別，MySQL 用 `DECIMAL(18,4)`、SQLite 宣告 `DECIMAL(18,4)`）
 
-* `portfolio_cash_accounts`：`id`、`portfolio_id`（FK `portfolios`）、`currency`（`VARCHAR(3)`，首版只收 `TWD`）、`balance NUMERIC(18,4) NOT NULL CHECK (balance >= 0)`、`version BIGINT`、
+* `portfolio_cash_accounts`：`id`、`portfolio_id`（FK `portfolios`）、`currency`（`VARCHAR(3)`，首版只收 `TWD`）、`projected_balance NUMERIC(18,4) NOT NULL CHECK (projected_balance >= 0)`（所有已記錄事件全部生效後的餘額，v0.8 由 `balance` 改名，見 7.1.3）、`version BIGINT`、
   `last_event_id`、`opening_effective_at`（期初切點）、`created_by_user_id`、`created_at`／`updated_at`；`UNIQUE(portfolio_id, currency)`。**沒有這一列＝尚未初始化**（期初確認為零也會有一列、餘額 0）。
 * `portfolio_cash_events`：`id`、`account_id`（FK）、`portfolio_id`、`currency`、`event_type`（`OPENING`／`DEPOSIT`／`WITHDRAWAL`／`CORRECTION`／`SETTLEMENT`）、
   `amount NUMERIC(18,4) NOT NULL`（帶正負的實際變動；`DEPOSIT`、`WITHDRAWAL` 由 API 收正數再依類型定號）、`effective_at`（實際現金生效時間）、`effective_seq INT NOT NULL DEFAULT 0`（同時事件次序）、
@@ -117,14 +117,14 @@ T-081 以同一估值切點計算 **淨值＝已入帳現金＋已成交持倉�
   `expected_settle_date DATE`、`status`（`PENDING`／`SETTLED`／`CANCELLED`）、`cash_event_id`、`cancel_event_id`（`position_transactions` 的 `TRADE_CANCELLED`）、`idempotency_key`、`request_hash`、`version`、`created_at`／`updated_at`；
   `UNIQUE(portfolio_id, idempotency_key)`（成交登錄的重送）。
 * `position_transactions` 加一欄 `cancels_event_id BIGINT NULL`（FK 自己，`UNIQUE`；只有 `TRADE_CANCELLED` 有值）。可為 NULL、舊版的 INSERT 有列欄位名，⛔ 不受影響。
-* 非負：`balance` 的 CHECK 守現況；歷史上每一點的非負由重放檢查（第三節第 3 點）守。加總與比較都在 Go 用 decimal 做，⛔ 不在 SQL 裡加總金額（SQLite 會變浮點）。
+* 非負：`projected_balance` 的 CHECK 守最終餘額；歷史上每一點的非負由重放檢查（第三節第 3 點）守。加總與比較都在 Go 用 decimal 做，⛔ 不在 SQL 裡加總金額（SQLite 會變浮點）。
 
 **現金帳尚未初始化時登錄成交**：照現在的行為只寫持股帳、⛔ 不建待交割；初始化時由第三節第 4、6 點的盤點處理切點之後的成交。
 
 **7.1 的交付**：`go.mod` 加 shopspring/decimal；持股帳改 decimal（store、API、前端）；migration 083（三種 DB）；store 層的現金帳戶、現金事件、待交割、撤銷與排除撤銷的持股重放、鎖與冪等；單元測試。現金與交割的 API 和前端在 7.2。
 ⚠️ migration 編號：`init` 上 T-091 已用 082；本分支合併前若 `init` 又多了 migration，要重新編號。
 
-#### 7.1.2 實作紀錄（2026-12-07，已實作／待 review）
+#### 7.1.2 實作紀錄（2026-12-07，第一輪實作；審查修正見 7.1.3）
 
 已完成 7.1.1 的交付；`backend/scripts/test.sh` 的 store、portfolio、handler 三個套件通過（SQLite）。PostgreSQL／MySQL 的 migration 與 PostgreSQL 的鎖和並行案例留在 7.3 的隔離驗證。
 store 介面：`PositionRepo` ⛔ 不變（handler 測試有 stub）；新增 `CashLedgerRepo`，跟持股帳同一個實作，成交與待交割才能同一事務寫入。
@@ -136,10 +136,76 @@ store 介面：`PositionRepo` ⛔ 不變（handler 測試有 stub）；新增 `C
 | 同時事件次序不明（1.1 第 4 點） | 同一（生效時間、期初、次序）的一組只靠事件 ID 排序。改用保守順序（組內先扣款後入帳）再驗一次，保守順序會不足就回「次序不明」，要求補 `effective_seq`；照實際順序就不足的回「餘額不足」並帶最早不足時點與差額 |
 | 撤銷的冪等 | 識別鍵是原成交 ID；內容是理由。同理由重送回原結果、不同理由回衝突，⛔ 不另存撤銷用的冪等鍵。操作者存在待交割列（`cancelled_by_user_id`），`position_transactions` 只加 `cancels_event_id` 一欄 |
 | 缺待交割列的錯登成交（第三節第 6 點） | 現金帳已初始化、成交在切點之後才可撤銷；同一事務補一列 `CANCELLED` 的對應列（冪等鍵 `cancel-gap:<成交 ID>`、預計日期填成交日）。有效成交用 `CreateSettlementForTrade` 補建 |
-| 版本 | 交割確認與撤銷檢查待交割列的版本（必填）；入金、出金、更正的帳戶版本為選填，非負由重放把關 |
-| 時間 | 交割的生效時間⛔ 不能早於成交時間或期初切點；所有時間存 UTC、截到微秒；排序在 Go 端做（SQLite 的時間字串⛔ 不保證可依字面排序） |
+| 版本 | 交割確認與撤銷檢查待交割列的版本（必填）；入金、出金、更正的帳戶版本為選填，非負由重放把關。成交的冪等改在鎖 portfolio 之後判定（7.1.3） |
+| 時間 | 交割的生效時間⛔ 不能早於成交時間或期初切點；所有時間存 UTC、截到微秒；排序在 Go 端做（SQLite 的時間字串⛔ 不保證可依字面排序）。未來的生效時間接受寫入、到時才算進餘額（7.1.3） |
 | 未初始化時附了待交割資料 | 忽略、⛔ 不建待交割（照現在的行為），回傳的待交割為 null |
 | API 契約 | 部位的 JSON：股數與金額改成十進位字串；輸入接受字串或數字。前端送字面字串、顯示到 4 位小數。歷史頁的「已撤銷」標示留在 7.2 |
+
+#### 7.1.3 實作審查修正（v0.8，2026-12-07，已實作／待 review）
+
+7.1 的實作審查（`2818ae2`）指出 3 項 P2、1 項 P3。第 2 項依使用者裁決改成「接受未來時間、到時才生效」，⛔ 不在寫入端拒絕。
+
+| 審查項目 | 修正 |
+|---|---|
+| P2：開帳與成交並行時，成交可能漏建待交割 | `portfolios` 那一列當同步點：成交、補建待交割、開帳一開始都先鎖它（PostgreSQL／MySQL `FOR UPDATE`），鎖住後成交才讀現金帳決定要不要建待交割。開帳在鎖內回傳切點之後、缺待交割列的成交 ID（`SettlementGaps`，第三節第 6 點的缺口）：先提交的成交一定在缺口裡，後提交的成交一定讀得到帳戶並建待交割，⛔ 不會兩邊都漏掉 |
+| P2：未來的入金或交割會立即改變現況 | 使用者裁決（2026-12-07）：未來時間⛔ 不拒絕、到時才算進餘額。做法見下方「未來事件」 |
+| P2：同鍵成交並行重送可能回版本衝突 | 順序改成鎖 portfolio → 判冪等 → 鎖持股、檢查版本。後到的同鍵請求在鎖後看得到先到那份已提交的結果，回原成交與待交割。另加一層：寫入撞到冪等鍵的唯一鍵時整筆重試一次（重試走重送判定）。MySQL 的快照在第一個一般讀取才建立，鎖 portfolio 必須是事務的第一個查詢 |
+| P3：前端先把十進位輸入轉成浮點 | 輸入欄改 `type="text" inputmode="decimal"` 綁原始字串；送出前用字串檢查（只收十進位寫法、小數最多 4 位且尾端 0 不算、整數最多 14 位、預設不收負數），不合格就擋下並顯示哪一欄。顯示用字串加千分位，正負號判斷也走字串，⛔ 不經過 `Number()`；字串版的大小比較留給 7.2 |
+
+**鎖順序**（取代 7.1.2 之前的寫法）
+
+* 成交：portfolios → positions → 讀現金帳（⛔ 不鎖）→ 寫待交割
+* 補建待交割：portfolios → 寫待交割
+* 開帳：portfolios → 寫現金帳
+* 撤銷：待交割 → positions（不變）
+* 交割確認：待交割 → 現金帳（不變）
+* 入出金、更正：現金帳（不變）
+
+撤銷、交割確認與入出金⛔ 不碰 `portfolios`，跟成交不會互等成死結。
+
+**未來事件**（使用者裁決 2026-12-07）
+
+* **寫入**：開帳、入金、出金、更正、交割確認的生效時間都可以填未來。
+* **生效**：「有沒有生效」是讀取當下用時間比出來的，DB ⛔ 不存狀態、⛔ 不用排程。時間一過，下一次讀取就算進去。
+* **帳戶列**：`portfolio_cash_accounts.balance` 改名 `projected_balance`，存所有已記錄事件全部生效後的餘額。表還沒實際用過，三份 migration 083 直接改，⛔ 不另加 migration。
+* **讀取**：現在的餘額 ＝ `projected_balance` − 生效時間晚於現在的事件合計，只讀未來那一小段（索引 `(account_id, effective_at, effective_seq, id)` 的範圍查詢）。API 同時給現在的餘額（`balance`）、最終餘額（`projected_balance`）、算的時點（`as_of`）與預定筆數（`scheduled_count`）；明細標出預定事件（`scheduled`）。同一個請求只取一次「現在」，餘額、明細與交割狀態用同一個值。
+* **非負**：寫入時檢查插入點之後的每個時間點，含未來各點；所以時間跨過去時⛔ 不必再檢查。未來的出金若在它生效那一刻會讓餘額變負，寫入時就拒絕；現在的出金若讓未來某一點變負，也拒絕並指出那一點。
+* **交割確認填未來時間**：狀態是 `SETTLED`，但現金到時才進帳。待交割多回 `cash_effective_at` 與 `cash_effective`；7.2 的清單顯示「已確認、待生效」，7.3 估值時跟 `PENDING` 一樣算應收／應付。已確認的⛔ 不能撤銷，跟現金生效時間無關。
+* **取消已記下的未來事件**：跟過去的事件一樣寫一筆 `CORRECTION` 沖銷，⛔ 不刪原紀錄；沖銷的生效時間要不早於原事件，否則中間那段可能出現負數而被非負檢查擋下。
+* **時鐘**：後端的 UTC 時間（截到微秒）；repo 的時鐘可替換，測試固定「現在」來驗證跨過時間點前後的結果。
+
+**寫入只重放插入點之後**
+
+7.1 第一輪每寫一筆現金事件都把整個帳戶的事件讀出來從頭重放，而且在持鎖時做，歷史越長越慢。改成：
+
+1. 新事件的生效時間記為 t；t 之前的餘額 ＝ 新的 `projected_balance` − 生效時間不早於 t 的事件合計。
+2. 只把生效時間不早於 t 的事件（含 t 那一組同時事件）依序讀出來重放，檢查每一點非負與同時事件的保守順序。
+3. t 之前的各點⛔ 不受新事件影響，先前的寫入已驗證過。
+
+一般的入出金與交割生效時間接近現在，之後只有少數未來事件；補登很久以前的事件才要掃從那時到現在的事件。SQLite（只用在單元測試）的時間是字串，範圍比較改在 Go 做；PostgreSQL／MySQL 在 SQL 用索引。
+
+**量測**（拋棄式 PostgreSQL，一個帳戶 5 萬筆事件，2026-12-07 兩次執行）
+
+| 操作 | 耗時 |
+|---|---|
+| 讀現在的餘額 | 1～3 ms |
+| 在現在寫入一筆出金 | 5～53 ms |
+| 寫入一筆未來入金 | 2 ms |
+| 補登最早時點（重放全部 5 萬筆） | 230～420 ms |
+| 列最近 50 筆 | 1～2 ms |
+
+未來事件的查詢走 `idx_portfolio_cash_events_account_effective` 的 Index Scan。照這個量級，定期快照（例如每月存一筆期末餘額）首版⛔ 不做，記在待辦清單的 T-098 條目。
+
+**驗證**
+
+* `backend/scripts/test.sh ./internal/store/...`（SQLite）通過。新增案例：未來入金與出金、未來交割、開帳回報缺口、portfolio 不存在、插入點之後的點不足。
+* 新增 `scripts/test-cash-ledger-pg.sh`：起拋棄式 PostgreSQL（做法同 `test-bouncereplay-pg.sh`，⛔ 不連 dev 或 live），持股帳與現金帳的同一批測試在 PostgreSQL 再跑一次（每個測試自己建 database 跑 migration），加跑：
+  * 同鍵成交並行重送 30 輪（每輪先建好持股列，重現審查說的「等持股鎖、版本已被推進」）：每輪一份寫入、一份重送，同一筆成交與待交割。
+  * 開帳與成交並行 30 輪：成交要嘛建了待交割、要嘛列在開帳的缺口；兩次執行分別是 9／21 與 13／17 輪，兩種先後都跑到。
+  * 暫時拿掉 portfolio 的鎖時，這兩支都失敗（版本衝突；成交兩邊都漏掉），確認測試抓得到原本的問題。
+  * 5 萬筆的量測（上表）。
+* `test-postgres-migrations.sh`、`test-mysql-migrations.sh`（migration 083 的欄位改名，含 Down 到 0）通過；`backend/scripts/test.sh`（全部套件，SQLite 的 migration 測試在內）通過。
+* `frontend/scripts/test.sh`：svelte-check 0 錯、30 個測試檔 275 個測試通過、build 通過。新增 `decimal.test.ts`（超精度輸入拒絕、千分位、正負號與大小比較）與部位頁「超過 4 位小數的價格⛔ 不送出、4 位以內照原字串送出」。
 
 ### 7.2 成交及交割入口
 
@@ -166,6 +232,7 @@ store 介面：`PositionRepo` ⛔ 不變（handler 測試有 stub）；新增 `C
 
 ## 修訂紀錄
 
+* v0.8（2026-12-07）：7.1 實作審查修正（7.1.3）——portfolio 當開帳與成交的同步點、開帳回報缺口；成交在鎖後才判冪等；未來時間的現金事件接受寫入、到時才算進餘額（使用者裁決），`balance` 改名 `projected_balance`、讀取時算現在的餘額；寫入只重放插入點之後；前端帳務輸入改原始字串；新增拋棄式 PostgreSQL 的並行與量級測試。
 * v0.7（2026-12-07）：7.1 已實作／待 review（7.1.2）。在 `t098` 分支開始實作；7.1.1 記使用者裁決——金額一律 `DECIMAL(18,4)`、小數全部 4 位、Go 用 shopspring/decimal（跟 Akatengu 同一套）、持股帳一起改成 decimal（分析與 `position_analyses` 照舊用 `float64`）、其餘照建議；schema（migration 083）。
 * v0.6（2026-12-07）：指定撤銷事件存放位置及重放規則，補舊版回退防護與重升版盤點（C8），以及交易歷史跨頁撤銷標記（C9）。計畫審查通過，併入第八節 migration 欄位及約束描述的 P3 修正（C8）。
 * v0.5（2026-12-07）：補撤銷未交割成交（C9）、啟用及重升版盤點（C3、C8）、資料庫驗證範圍（C2～C4、C8、C9）及修訂日期。

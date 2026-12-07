@@ -3,10 +3,14 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/url"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/jmoiron/sqlx"
 	"github.com/shopspring/decimal"
 	"go.uber.org/zap"
 
@@ -16,6 +20,43 @@ import (
 
 func newTestPositionRepo(t *testing.T) PositionRepo {
 	t.Helper()
+	return NewPositionRepo(newLedgerTestDB(t))
+}
+
+// newLedgerTestDB 預設是 SQLite 暫存檔。設了 STORE_PG_DSN（只由 scripts/test-cash-ledger-pg.sh 設定，
+// 指向拋棄式 postgres，⛔ 不指向 dev 或 live）時，每個測試建一個新的 database 跑 postgres migration，
+// 讓持股帳與現金帳的同一批測試也在 PostgreSQL 跑。
+func newLedgerTestDB(t *testing.T) *sqlx.DB {
+	t.Helper()
+	ctx := context.Background()
+	if dsn := os.Getenv("STORE_PG_DSN"); dsn != "" {
+		admin, err := sqlx.Connect("pgx", dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer admin.Close()
+		name := fmt.Sprintf("t098_%d", pgTestDBSeq.Add(1))
+		if _, err := admin.ExecContext(ctx, "DROP DATABASE IF EXISTS "+name); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := admin.ExecContext(ctx, "CREATE DATABASE "+name); err != nil {
+			t.Fatal(err)
+		}
+		u, err := url.Parse(dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		u.Path = "/" + name
+		db, err := NewDB(config.DatabaseConfig{Driver: "postgres", DSN: u.String()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Close() })
+		if err := database.RunMigrations(ctx, db, "postgres", zap.NewNop()); err != nil {
+			t.Fatal(err)
+		}
+		return db
+	}
 	tmp, err := os.CreateTemp("", "position-test-*.db")
 	if err != nil {
 		t.Fatal(err)
@@ -27,11 +68,13 @@ func newTestPositionRepo(t *testing.T) PositionRepo {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
-	if err := database.RunMigrations(context.Background(), db, "sqlite", zap.NewNop()); err != nil {
+	if err := database.RunMigrations(ctx, db, "sqlite", zap.NewNop()); err != nil {
 		t.Fatal(err)
 	}
-	return NewPositionRepo(db)
+	return db
 }
+
+var pgTestDBSeq atomic.Int64
 
 func mustDec(s string) decimal.Decimal { return decimal.RequireFromString(s) }
 
@@ -40,10 +83,10 @@ func nullDec(s string) decimal.NullDecimal { return decimal.NewNullDecimal(mustD
 func createTestPortfolio(t *testing.T, repo PositionRepo, id uint64) uint64 {
 	t.Helper()
 	sqlRepo := repo.(*positionRepo)
-	if _, err := sqlRepo.db.Exec(`
+	if _, err := sqlRepo.db.Exec(sqlRepo.db.Rebind(`
 		INSERT INTO portfolios(id, tenant_id, name, owner_type, owner_id, is_default)
-		VALUES(?, 1, ?, 'TENANT', 1, 0)
-	`, id, "Test Portfolio"); err != nil {
+		VALUES(?, 1, ?, 'TENANT', 1, ?)
+	`), id, fmt.Sprintf("Test Portfolio %d", id), false); err != nil {
 		t.Fatal(err)
 	}
 	return id

@@ -7,8 +7,8 @@ import (
 	"time"
 )
 
-// T-098 7.1：現金帳、待交割、交割確認與撤銷的 store 層驗證（SQLite）。
-// PostgreSQL 的鎖與並行案例在 7.3 的隔離驗證另跑。
+// T-098 7.1：現金帳、待交割、交割確認與撤銷的 store 層驗證。預設跑 SQLite；
+// scripts/test-cash-ledger-pg.sh 設 STORE_PG_DSN 時同一批測試在拋棄式 PostgreSQL 跑，並加跑並行案例。
 
 type ledgerFixture struct {
 	t    *testing.T
@@ -17,17 +17,23 @@ type ledgerFixture struct {
 	cash CashLedgerRepo
 	pid  uint64
 	t0   time.Time
+	// now 是現金帳判定「現在」的時鐘（預設 t0 之後 30 天）；改它就能驗證時間跨過未來事件前後的結果。
+	now time.Time
 }
 
 func newLedgerFixture(t *testing.T) *ledgerFixture {
 	t.Helper()
 	repo := newTestPositionRepo(t)
 	pid := createTestPortfolio(t, repo, 1)
-	return &ledgerFixture{
-		t: t, ctx: context.Background(), pos: repo,
-		cash: NewCashLedgerRepo(repo.(*positionRepo).db), pid: pid,
+	f := &ledgerFixture{
+		t: t, ctx: context.Background(), pos: repo, pid: pid,
 		t0: time.Date(2026, 12, 1, 1, 0, 0, 0, time.UTC),
 	}
+	f.now = f.t0.Add(30 * 24 * time.Hour)
+	cash := NewCashLedgerRepo(repo.(*positionRepo).db).(*positionRepo)
+	cash.now = func() time.Time { return f.now }
+	f.cash = cash
+	return f
 }
 
 func (f *ledgerFixture) at(min int) time.Time { return f.t0.Add(time.Duration(min) * time.Minute) }
@@ -186,6 +192,11 @@ func TestCashNonNegativeReplay(t *testing.T) {
 	}
 	if got := f.balance(); got != "0" {
 		t.Fatalf("拒絕後現金⛔ 不能變，得到 %s", got)
+	}
+	// 只重放插入點之後：補登在 35 分的出金 10，35 分本身還有 140，但 40 分會不足 10 → 拒絕並指出 40 分。
+	_, err = f.cashEvent(CashEventWithdrawal, "10", 35, 0, "w35")
+	if !errors.As(err, &short) || !short.EarliestAt.Equal(f.at(40)) || !short.Shortfall.Equal(mustDec("10")) {
+		t.Fatalf("插入點之後的點不足也要擋（40 分差 10），得到 %v", err)
 	}
 	// 負的差額更正同樣適用非負檢查
 	if _, err := f.cashEvent(CashEventCorrection, "-0.0001", 50, 0, "c50"); !errors.Is(err, ErrCashInsufficient) {
@@ -388,14 +399,19 @@ func TestSettlementGapRepair(t *testing.T) {
 	}
 	db := f.cash.(*positionRepo).db
 	ins := func(min int, price string) uint64 {
-		var id int64
-		res, err := db.Exec(`INSERT INTO position_transactions(portfolio_id,symbol,event_type,occurred_at,shares,price,fee,tax,note)
-			VALUES(?, '2330', 'BUY', ?, 10, ?, 0, 0, '')`, f.pid, f.at(min), price)
+		tx, err := db.Beginx()
 		if err != nil {
 			t.Fatal(err)
 		}
-		id, _ = res.LastInsertId()
-		return uint64(id)
+		id, err := insertReturningID(f.ctx, tx, db.DriverName(), `INSERT INTO position_transactions(portfolio_id,symbol,event_type,occurred_at,shares,price,fee,tax,note)
+			VALUES(?, '2330', 'BUY', ?, 10, ?, 0, 0, '')`, f.pid, f.at(min), mustDec(price))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		return id
 	}
 	validID, wrongID := ins(10, "11"), ins(11, "12")
 	s, err := f.cash.CreateSettlementForTrade(f.ctx, f.pid, validID, TradeSettlementRequest{
@@ -433,5 +449,102 @@ func TestSettlementGapRepair(t *testing.T) {
 	}
 	if _, err := f.cash.CancelTrade(f.ctx, CancelTradeRequest{PortfolioID: f.pid, TradeEventID: gapBuy.LastEventID, Reason: "x"}); !errors.Is(err, ErrSettlementNotFound) {
 		t.Fatalf("切點前的成交⛔ 沒有待交割、⛔ 不能撤銷，得到 %v", err)
+	}
+}
+
+// v0.8：未來時間的現金事件接受寫入，生效時間到了才算進餘額；非負檢查涵蓋未來各點。
+func TestCashFutureEventsTakeEffectLater(t *testing.T) {
+	f := newLedgerFixture(t)
+	f.open("100")
+	nowMin := int(f.now.Sub(f.t0) / time.Minute)
+	res, err := f.cashEvent(CashEventDeposit, "50", nowMin+60, 0, "future-d")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Account.Balance.String() != "100" || res.Account.ProjectedBalance.String() != "150" ||
+		res.Account.ScheduledCount != 1 || !res.Event.Scheduled || !res.Account.AsOf.Equal(f.now) {
+		t.Fatalf("未來入金⛔ 不影響現在的餘額：%+v %+v", res.Account, res.Event)
+	}
+	var short *CashInsufficientError
+	if _, err := f.cashEvent(CashEventWithdrawal, "120", nowMin, 0, "w-now"); !errors.As(err, &short) ||
+		!short.EarliestAt.Equal(f.now) || !short.Shortfall.Equal(mustDec("20")) {
+		t.Fatalf("現在只有 100，⛔ 不能先用未來的入金，得到 %v", err)
+	}
+	if _, err := f.cashEvent(CashEventWithdrawal, "120", nowMin+120, 0, "w-future"); err != nil {
+		t.Fatalf("未來入金之後的未來出金要成功：%v", err)
+	}
+	if _, err := f.cashEvent(CashEventWithdrawal, "40", nowMin, 0, "w-now-40"); !errors.As(err, &short) ||
+		!short.EarliestAt.Equal(f.at(nowMin+120)) || !short.Shortfall.Equal(mustDec("10")) {
+		t.Fatalf("現在夠、但未來那一點會不足 10，要拒絕，得到 %v", err)
+	}
+	events, err := f.cash.ListCashEvents(f.ctx, f.pid, "TWD", 0)
+	if err != nil || len(events) != 3 || !events[0].Scheduled || !events[1].Scheduled || events[2].Scheduled {
+		t.Fatalf("明細要標出預定事件：%+v %v", events, err)
+	}
+	if got := f.balance(); got != "100" {
+		t.Fatalf("現在餘額 %s", got)
+	}
+	// 時間跨過去：⛔ 不改任何資料，下一次讀取就算進去。
+	f.now = f.now.Add(90 * time.Minute)
+	if a, _ := f.cash.GetCashAccount(f.ctx, f.pid, "TWD"); a.Balance.String() != "150" || a.ScheduledCount != 1 {
+		t.Fatalf("入金生效後 150、還有一筆預定：%+v", a)
+	}
+	f.now = f.now.Add(time.Hour)
+	if a, _ := f.cash.GetCashAccount(f.ctx, f.pid, "TWD"); a.Balance.String() != "30" || a.ScheduledCount != 0 {
+		t.Fatalf("全部生效後 30：%+v", a)
+	}
+}
+
+// v0.8：交割確認填未來時間 → SETTLED、但現金到時才進帳；已確認的⛔ 不能撤銷。
+func TestFutureSettlementTakesEffectLater(t *testing.T) {
+	f := newLedgerFixture(t)
+	f.open("1000")
+	res, err := f.trade(PositionEventBuy, "1", "100", "0", "0", 10, 0, "b1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nowMin := int(f.now.Sub(f.t0) / time.Minute)
+	done, err := f.confirm(res.Settlement, nowMin+24*60, 0, "s1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if done.Settlement.Status != SettlementSettled || done.Settlement.CashEffective ||
+		done.Settlement.CashEffectiveAt == nil || !done.Settlement.CashEffectiveAt.Equal(f.at(nowMin+24*60)) ||
+		done.Account.Balance.String() != "1000" || done.Account.ProjectedBalance.String() != "900" {
+		t.Fatalf("已確認、待生效：%+v %+v", done.Settlement, done.Account)
+	}
+	if _, err := f.cash.CancelTrade(f.ctx, CancelTradeRequest{
+		PortfolioID: f.pid, TradeEventID: res.Settlement.TradeEventID, Reason: "x", ExpectedSettlementVersion: done.Settlement.Version,
+	}); !errors.Is(err, ErrSettlementNotPending) {
+		t.Fatalf("已確認的交割⛔ 不能撤銷（不看現金生效時間），得到 %v", err)
+	}
+	f.now = f.now.Add(25 * time.Hour)
+	got, err := f.cash.GetSettlement(f.ctx, f.pid, res.Settlement.ID)
+	if err != nil || !got.CashEffective {
+		t.Fatalf("時間到了要顯示已生效：%+v %v", got, err)
+	}
+	if b := f.balance(); b != "900" {
+		t.Fatalf("生效後餘額 %s", b)
+	}
+}
+
+// P2-1：開帳在鎖內列出切點之後缺待交割的成交（先提交的成交一定出現在這裡）。
+func TestOpenAccountReportsSettlementGaps(t *testing.T) {
+	f := newLedgerFixture(t)
+	if _, err := f.trade(PositionEventBuy, "1", "10", "0", "0", -5, 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	after, err := f.trade(PositionEventBuy, "1", "10", "0", "0", 5, 1, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened := f.open("100")
+	if len(opened.SettlementGaps) != 1 || opened.SettlementGaps[0] != after.Position.LastEventID {
+		t.Fatalf("切點後、開帳前提交的成交要列為缺口：%+v", opened.SettlementGaps)
+	}
+	if _, err := f.cash.ApplyTrade(f.ctx, 999, &PositionTransaction{
+		Symbol: "2330", EventType: PositionEventBuy, OccurredAt: f.at(1), Shares: nullDec("1"), Price: nullDec("1"),
+	}, 0, nil); !errors.Is(err, ErrPortfolioNotFound) {
+		t.Fatalf("portfolio 不存在要回 ErrPortfolioNotFound，得到 %v", err)
 	}
 }

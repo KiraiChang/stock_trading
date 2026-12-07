@@ -42,6 +42,16 @@ type PositionRepo interface {
 type positionRepo struct {
 	db     *sqlx.DB
 	driver string
+	// now 是現金帳判定「現在」用的時鐘（未來事件是否已生效）；nil 時用 time.Now。測試會替換。
+	now func() time.Time
+}
+
+// clock 回傳統一成 UTC、截到微秒的「現在」。同一個請求只取一次，餘額、明細與交割狀態都用同一個值。
+func (r *positionRepo) clock() time.Time {
+	if r.now != nil {
+		return ledgerTime(r.now())
+	}
+	return ledgerTime(time.Now())
 }
 
 func NewPositionRepo(db *sqlx.DB) PositionRepo {

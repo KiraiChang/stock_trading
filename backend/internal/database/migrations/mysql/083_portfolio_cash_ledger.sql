@@ -4,7 +4,7 @@ CREATE TABLE portfolio_cash_accounts (
     id                   BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
     portfolio_id         BIGINT UNSIGNED NOT NULL,
     currency             VARCHAR(3)      NOT NULL,
-    balance              DECIMAL(18,4)   NOT NULL DEFAULT 0,
+    projected_balance    DECIMAL(18,4)   NOT NULL DEFAULT 0,
     version              BIGINT          NOT NULL DEFAULT 1,
     last_event_id        BIGINT UNSIGNED NULL,
     opening_effective_at DATETIME(6)     NOT NULL,
@@ -13,7 +13,7 @@ CREATE TABLE portfolio_cash_accounts (
     updated_at           DATETIME(6)     NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     UNIQUE KEY uq_portfolio_cash_accounts_portfolio_currency (portfolio_id, currency),
     CONSTRAINT fk_portfolio_cash_accounts_portfolio FOREIGN KEY (portfolio_id) REFERENCES portfolios(id),
-    CONSTRAINT ck_portfolio_cash_accounts_balance CHECK (balance >= 0)
+    CONSTRAINT ck_portfolio_cash_accounts_balance CHECK (projected_balance >= 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE position_trade_settlements (

@@ -12,7 +12,7 @@ CREATE TABLE portfolio_cash_accounts (
     id                   BIGSERIAL     PRIMARY KEY,
     portfolio_id         BIGINT        NOT NULL REFERENCES portfolios(id),
     currency             VARCHAR(3)    NOT NULL,
-    balance              NUMERIC(18,4) NOT NULL DEFAULT 0,
+    projected_balance    NUMERIC(18,4) NOT NULL DEFAULT 0,
     version              BIGINT        NOT NULL DEFAULT 1,
     last_event_id        BIGINT        NULL,
     opening_effective_at TIMESTAMPTZ   NOT NULL,
@@ -20,7 +20,7 @@ CREATE TABLE portfolio_cash_accounts (
     created_at           TIMESTAMPTZ   NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at           TIMESTAMPTZ   NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT uq_portfolio_cash_accounts_portfolio_currency UNIQUE (portfolio_id, currency),
-    CONSTRAINT ck_portfolio_cash_accounts_balance CHECK (balance >= 0)
+    CONSTRAINT ck_portfolio_cash_accounts_balance CHECK (projected_balance >= 0)
 );
 
 -- 成交的應收／應付。一筆成交最多一列；交割後 status=SETTLED、撤銷後 status=CANCELLED。

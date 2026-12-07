@@ -6,7 +6,7 @@ CREATE TABLE portfolio_cash_accounts (
     id                   INTEGER       PRIMARY KEY AUTOINCREMENT,
     portfolio_id         INTEGER       NOT NULL REFERENCES portfolios(id),
     currency             TEXT          NOT NULL,
-    balance              DECIMAL(18,4) NOT NULL DEFAULT 0,
+    projected_balance    DECIMAL(18,4) NOT NULL DEFAULT 0,
     version              INTEGER       NOT NULL DEFAULT 1,
     last_event_id        INTEGER       NULL,
     opening_effective_at DATETIME      NOT NULL,
@@ -14,7 +14,7 @@ CREATE TABLE portfolio_cash_accounts (
     created_at           DATETIME      NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at           DATETIME      NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT uq_portfolio_cash_accounts_portfolio_currency UNIQUE (portfolio_id, currency),
-    CONSTRAINT ck_portfolio_cash_accounts_balance CHECK (balance >= 0)
+    CONSTRAINT ck_portfolio_cash_accounts_balance CHECK (projected_balance >= 0)
 );
 
 CREATE TABLE position_trade_settlements (

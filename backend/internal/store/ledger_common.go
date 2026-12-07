@@ -1,12 +1,16 @@
 package store
 
 import (
+	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
+	"github.com/jmoiron/sqlx"
 	"github.com/shopspring/decimal"
 )
 
@@ -44,6 +48,29 @@ func ledgerTime(t time.Time) time.Time {
 func ledgerDate(t time.Time) time.Time {
 	y, m, d := t.Date()
 	return time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+}
+
+// ErrPortfolioNotFound：帳務寫入指定的 portfolio 不存在。
+var ErrPortfolioNotFound = errors.New("portfolio not found")
+
+// lockPortfolio 鎖住 portfolios 那一列，當成交、補建待交割與開帳的同步點（現金帳那一列還沒建立時也鎖得到）。
+func (r *positionRepo) lockPortfolio(ctx context.Context, tx *sqlx.Tx, portfolioID uint64) error {
+	var id uint64
+	err := tx.GetContext(ctx, &id, tx.Rebind(`SELECT id FROM portfolios WHERE id=?`+lockClauseFor(r.driver)), portfolioID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("%w: %d", ErrPortfolioNotFound, portfolioID)
+	}
+	return err
+}
+
+// isUniqueViolation 判斷是否撞到唯一鍵（PostgreSQL 23505、MySQL 1062、SQLite UNIQUE constraint）。
+func isUniqueViolation(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "SQLSTATE 23505") || strings.Contains(msg, "Error 1062") ||
+		strings.Contains(msg, "UNIQUE constraint failed")
 }
 
 func lockClauseFor(driver string) string {

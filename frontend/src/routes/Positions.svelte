@@ -15,6 +15,7 @@
   import {
     mdhm, pickSummaryPlan, shortDate, tradePlanStatus, type TradeAnalysisOutcome,
   } from '../lib/utils/tradePlanStatus'
+  import { formatLedgerDecimal, ledgerSign, parseLedgerDecimal, type LedgerDecimalResult } from '../lib/utils/decimal'
 
   // ── T-089 D5：請求鏈固定選擇 ─────────────────────────────────
   // 每條請求鏈（載入：持倉 → 流水 → 歷史；分析；買賣與更正）在開始時取一份「選擇」（投組 id＋代號）與遞增的序號，
@@ -265,13 +266,20 @@
     const k = keyOf(s)
     if (busyByKey[k]) return
     // expected_version 用這份選擇當時的持倉版本
+    const fields = ledgerFields(k, {
+      股數: parseLedgerDecimal(trade.shares),
+      價格: parseLedgerDecimal(trade.price),
+      手續費: parseLedgerDecimal(trade.fee, { fallback: '0' }),
+      交易稅: parseLedgerDecimal(trade.tax, { fallback: '0' }),
+    })
+    if (!fields) return
     const input = {
       portfolio_id: s.portfolioID,
       event_type: eventType,
-      shares: decimalInput(trade.shares),
-      price: decimalInput(trade.price),
-      fee: decimalInput(trade.fee, '0'),
-      tax: decimalInput(trade.tax, '0'),
+      shares: fields.股數,
+      price: fields.價格,
+      fee: fields.手續費,
+      tax: fields.交易稅,
       expected_version: current.version,
       note: trade.note.trim(),
     }
@@ -307,10 +315,15 @@
     const s = sel
     const k = keyOf(s)
     if (busyByKey[k]) return
+    const fields = ledgerFields(k, {
+      更正後股數: parseLedgerDecimal(adjustment.shares, { fallback: '0' }),
+      更正後AVG: parseLedgerDecimal(adjustment.avgCost, { fallback: '0' }),
+    })
+    if (!fields) return
     const input = {
       portfolio_id: s.portfolioID,
-      target_shares: decimalInput(adjustment.shares, '0'),
-      target_avg_cost: decimalInput(adjustment.avgCost, '0'),
+      target_shares: fields.更正後股數,
+      target_avg_cost: fields.更正後AVG,
       expected_version: current.version,
       reason: adjustment.reason.trim(),
     }
@@ -333,14 +346,19 @@
   function num(value?: number | null): string {
     return value == null ? '—' : value.toLocaleString('zh-TW', { maximumFractionDigits: 2 })
   }
-  // 持股帳的十進位字串：顯示到 4 位小數（跟帳本一致）
-  function dec(value?: string | null): string {
-    return value == null || value === '' ? '—' : Number(value).toLocaleString('zh-TW', { maximumFractionDigits: 4 })
-  }
-  // type=number 的輸入綁定出來是 number；送出前轉回字面字串（後端照字面解析，小數超過 4 位會被拒絕）
-  function decimalInput(value: unknown, fallback = ''): string {
-    const s = value == null ? '' : String(value).trim()
-    return s === '' ? fallback : s
+  // 持股帳的十進位字串：千分位、最多 4 位小數（跟帳本一致），⛔ 不經過 Number()
+  const dec = formatLedgerDecimal
+  // 帳務輸入欄綁的是原始字串（type=text）；逐欄檢查，有錯就把錯誤記在這個鍵、⛔ 不送出
+  function ledgerFields<K extends string>(k: string, parsed: Record<K, LedgerDecimalResult>): Record<K, string> | null {
+    const out = {} as Record<K, string>
+    for (const [name, r] of Object.entries(parsed) as [K, LedgerDecimalResult][]) {
+      if (!r.ok) {
+        setError(k, `${name}：${r.error}`)
+        return null
+      }
+      out[name] = r.value
+    }
+    return out
   }
   function pct(value?: number | null): string {
     return value == null ? '—' : `${(value * 100).toFixed(2)}%`
@@ -468,12 +486,12 @@
         <h2 class="text-white text-sm font-semibold mb-3">目前持股狀態</h2>
         {#if current}
           <div class="grid grid-cols-2 gap-3 text-sm" data-testid="position-card">
-            <div><p class="text-muted text-xs">狀態</p><p class="text-white">{Number(current.shares) > 0 ? 'LONG' : 'FLAT'}</p></div>
+            <div><p class="text-muted text-xs">狀態</p><p class="text-white">{ledgerSign(current.shares) > 0 ? 'LONG' : 'FLAT'}</p></div>
             <div><p class="text-muted text-xs">Portfolio</p><p class="text-white">{current.portfolio_id}</p></div>
             <div><p class="text-muted text-xs">版本</p><p class="text-white">{current.version}</p></div>
             <div><p class="text-muted text-xs">股數</p><p class="text-white" data-testid="position-shares">{dec(current.shares)}</p></div>
             <div><p class="text-muted text-xs">AVG 成本</p><p class="text-white">{dec(current.avg_cost)}</p></div>
-            <div class="col-span-2"><p class="text-muted text-xs">已實現損益</p><p class={Number(current.realized_pnl) >= 0 ? 'text-rise' : 'text-fall'}>{dec(current.realized_pnl)}</p></div>
+            <div class="col-span-2"><p class="text-muted text-xs">已實現損益</p><p class={ledgerSign(current.realized_pnl) >= 0 ? 'text-rise' : 'text-fall'}>{dec(current.realized_pnl)}</p></div>
           </div>
         {:else}<p class="text-muted text-sm">輸入股票代號載入；沒有交易時視為 FLAT。</p>{/if}
       </div>
@@ -482,10 +500,10 @@
         <h2 class="text-white text-sm font-semibold">新增交易</h2>
         <div class="grid grid-cols-2 gap-2">
           <select bind:value={eventType} class="bg-surface border border-border rounded px-2 py-2 text-white"><option>BUY</option><option>SELL</option></select>
-          <input bind:value={trade.shares} type="number" placeholder="股數" data-testid="trade-shares" class="bg-surface border border-border rounded px-2 py-2 text-white" />
-          <input bind:value={trade.price} type="number" placeholder="價格" data-testid="trade-price" class="bg-surface border border-border rounded px-2 py-2 text-white" />
-          <input bind:value={trade.fee} type="number" placeholder="手續費" class="bg-surface border border-border rounded px-2 py-2 text-white" />
-          <input bind:value={trade.tax} type="number" placeholder="交易稅" class="bg-surface border border-border rounded px-2 py-2 text-white" />
+          <input bind:value={trade.shares} type="text" inputmode="decimal" placeholder="股數" data-testid="trade-shares" class="bg-surface border border-border rounded px-2 py-2 text-white" />
+          <input bind:value={trade.price} type="text" inputmode="decimal" placeholder="價格" data-testid="trade-price" class="bg-surface border border-border rounded px-2 py-2 text-white" />
+          <input bind:value={trade.fee} type="text" inputmode="decimal" placeholder="手續費" class="bg-surface border border-border rounded px-2 py-2 text-white" />
+          <input bind:value={trade.tax} type="text" inputmode="decimal" placeholder="交易稅" class="bg-surface border border-border rounded px-2 py-2 text-white" />
           <input bind:value={trade.note} placeholder="備註" data-testid="trade-note" class="bg-surface border border-border rounded px-2 py-2 text-white" />
         </div>
         <button class="w-full bg-indigo-600 text-white rounded py-2 disabled:opacity-50" data-testid="save-trade" disabled={!!curBusy || !current || !canWritePortfolio} on:click={saveTrade}>寫入不可變交易</button>
@@ -493,8 +511,8 @@
 
       <div class="bg-panel border border-border rounded-xl p-4 space-y-2">
         <h2 class="text-white text-sm font-semibold">ADJUSTMENT</h2>
-        <input bind:value={adjustment.shares} type="number" placeholder="更正後股數" data-testid="adjust-shares" class="w-full bg-surface border border-border rounded px-2 py-2 text-white" />
-        <input bind:value={adjustment.avgCost} type="number" placeholder="更正後 AVG" data-testid="adjust-avg" class="w-full bg-surface border border-border rounded px-2 py-2 text-white" />
+        <input bind:value={adjustment.shares} type="text" inputmode="decimal" placeholder="更正後股數" data-testid="adjust-shares" class="w-full bg-surface border border-border rounded px-2 py-2 text-white" />
+        <input bind:value={adjustment.avgCost} type="text" inputmode="decimal" placeholder="更正後 AVG" data-testid="adjust-avg" class="w-full bg-surface border border-border rounded px-2 py-2 text-white" />
         <input bind:value={adjustment.reason} placeholder="必填：更正原因" data-testid="adjust-reason" class="w-full bg-surface border border-border rounded px-2 py-2 text-white" />
         <button class="w-full border border-yellow-700 text-yellow-300 rounded py-2 disabled:opacity-50" data-testid="save-adjustment" disabled={!!curBusy || !current || !canWritePortfolio} on:click={saveAdjustment}>新增更正事件</button>
       </div>

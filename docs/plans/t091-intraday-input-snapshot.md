@@ -1,6 +1,6 @@
 # T-091 計畫書 v1.7：盤中評估共用同一份 K 棒快照，逐檔存證保存當輪的最後一根 1 分 K
 
-> 狀態：**v1.7（2026-12-04）已實作；2026-12-07 實作複審通過、待上版**（dev 測試通過、未上 live；2026-12-07 使用者裁決跟 I-142 合併驗收，當天 15:12～15:50 上版，見第七節；T-093 已於 12-07 收斂）。複審通過時的 P3×2 已處理；實作與計畫的差異（第九節）隨實作 review 確認。
+> 狀態：**v1.7（2026-12-04）已實作；2026-12-07 實作複審通過；2026-12-07 15:12 上 live（`e4c2b3b`，migration 082，`deploy.sh` rc 0），觀察窗口 12-08 起 5 個交易日**（上版紀錄見第七節；T-093 已於 12-07 收斂）。複審通過時的 P3×2 已處理；實作與計畫的差異（第九節）隨實作 review 確認。
 > 來源：`docs/todo.md` T-091（I-140 計畫書 7.3 的覆蓋率預檢不通過：11-23～11-27 可對帳覆蓋率上限 57.3%，門檻合計 ≥ 90%、每日 ≥ 80%；使用者裁決 (b) 維持 A，另案保存當輪輸入）。
 > 使用者 2026-12-04 的裁決：①「較早的 K 棒被事後修訂」用**前段指紋**偵測（⛔ 不存整份快照）；② 上 live 排在 I-142 上版後驗收通過（12-08）之後（**2026-12-07 改成跟 I-142 合併驗收、當天上版**，見第七節）；③ 觀察窗口 5 個交易日。
 
@@ -304,6 +304,25 @@
 * 一般部署（`./deploy.sh`），**有 migration**；平日只能用 15:12～15:50（`after_close`）或週末的窗口。⛔ 不跟其他 live 變更同一個窗口。
 * 窗口的第一個完整交易日起算 5 個交易日。
 
+### 7.1 上版紀錄（2026-12-07）
+
+* **前提**：12-07 15:03 的 `i142c.sh` check 1～3 都 OK（`daily_close` 15:00～15:02 `success`、`stale_candle:7` 跟逐檔判定一致）；`i142r.sh` 的 `resent since` 是空的（5490 早上 `pre_market` 送過 12-04 日 K 的 `VOLUME_SPIKE`，15:00 判 `not_today` 沒有重送）。
+* **上版前檢查**（15:06，唯讀）：執行中的排程與四張工作表都是 0；`daily_close`、`sr_zone_verify` 都已結束；migration 版本 81；DB 821 MB、備份目錄可用 37G；live `199cd5e`、遠端 `init` `e4c2b3b`。
+* **部署**（`./deploy.sh`，run_id `20261207T071209Z-f0c662`，rc 0）：
+  * 15:12:10 開始；停機前在拋棄式 PostgreSQL 試跑 082（18 ms）通過；15:15:10 最後一次判斷時段之後 down。
+  * 備份 `trading_20261207T071209Z-f0c662_1cf3f8241f79.dump`（112 MB，`pg_restore -l` 讀得出來）；這是 live 第一份部署備份。
+  * 正式套用 082（13 ms），已套用 81 → 82，版本指紋 `1cf3f8241f79…` → `d64b358628ed…`；migrator 已退出、⛔ 沒有殘留連線。
+  * git `199cd5e` → `e4c2b3b`；backend `5503bf750b16` → `c58d11dd2267`；python-server `0882051268be` → `05bcd16f7b2f`；python-worker `3923cdf058b8` → `e0fe2096f84f`。
+  * compose 設定鍵的雜湊 `beaf3b5d3a5d` 不變；前端入口 `index-Cvfda--r.js` 不變；部署後驗證通過、警告 0 項。
+* **部署後確認**（唯讀）：版本 `e4c2b3b`、migration 82、`intraday_symbol_runs` 的 `snap_` 欄位 8 個、`SR_ANALYSIS_CRON=30 20 * * 1-5`；log 的 `scheduler instance started` 1、`scheduler started` 1、`panic`／`cron register failed` 0。
+* **回滾**：`./deploy.sh --rollback` 退回 `199cd5e` 的 image；migration 082 ⛔ 不退（只加可為 NULL 的欄位，舊程式⛔ 不讀它）。
+* **觀察窗口**：12-08 起 5 個交易日（以開窗前固定的預定交易日清單為準，休市日扣除並順延）。第一個交易日 13:35 之後跑首日檢查（3.6；腳本在 dev 用正式的 `candleFingerprint` 產生的資料驗過：重建成功、前段被修訂、暖身不足、前段相符而整份不符、沒有存證五類，以及 3.5 的 c1～c6 與持鎖 log 的各種缺件都抓得到）。
+* **交接 log 的匯出清單**（窗口結束後跟 I-140 的交接資料一起匯出；以 3.5「交接匯出」為準，下列是程式裡的實際 `msg` 字串）：
+  * 檔案：backend 容器裡 `/app/logs/backend/backend-日期.log`，窗口內每一個預定交易日各一份（含休市順延的日子），另加窗口開始前一天（取開窗時的 `scheduler instance started`）。
+  * 要的 `msg`：`intraday round symbols`、`intraday round started`、`intraday round finished`（三者都帶 `scheduler_instance`）、`intraday evidence unavailable: run not created`、`intraday evidence write failed`、`intraday round skipped: lock wait timeout`、`scheduler instance started`。
+  * 用 `grep -E '"msg":"(intraday round|intraday evidence|scheduler instance)'` 篩出整行（JSON），⛔ 不改寫內容；每份附 `sha256sum`。窗口內 backend 若重啟過，重啟前後的檔案都要（實例會換）。
+* **未解釋的小差異**：這次的 commit 範圍⛔ 沒有改 `python/`，兩個 python image 的 ID 仍然換了；兩個服務健康檢查正常、部署後驗證通過，⛔ 不影響上版。原因待查（部署輸出中間被截掉的那一段看不到 python-server 是否走快取）。
+
 ## 八、完成後要歸檔的位置
 
 * `docs/database-schema.md`：`intraday_symbol_runs` 的 8 個新欄位、兩個「最後一根」的語意、不變式、保留期。
@@ -346,3 +365,4 @@
 | v1.7 實作 review 修正 | 2026-12-04 | 實作審查 P2×2、P3×1：① 重啟後被改成 `aborted` 的輪次（`symbols_total` 仍是 0）原本以 0／0 通過，改成 `job_runs` 不是 success／partial／failed／skipped 的一律當成中斷、走缺口；② 自我檢查改用跟正式重播同一份重建的輸入（原本用最終值，最後一根事後被修訂時 B 的自我檢查會找不到候選、在正式重播前退出）；③ ⛔ 沒有 `intraday_rounds` 也缺 started 的盤中 `job_runs`，改用同一個 `run_id` 的 symbols（或 finished）的排定時刻歸位，上界照 3.4（有 finished 用它，沒有就不確定到窗口結束），⛔ 不再直接擋整窗；三點都補了測試 |
 | v1.7 實作複審通過 | 2026-12-07 | 上一輪 P2×2、P3×1 均已修正，複審未發現新的阻擋項目（aborted 輪次走中斷缺口並補最壞情況分母、受影響標的不明時擋整窗；A、B 自檢共用重建後的輸入；缺 `intraday_rounds` 與 started 時依 symbols 的排定時刻定位、缺 finished 時 B 不確定到窗口結束）；待上版 |
 | v1.7 上版時程 | 2026-12-07 | 使用者裁決跟 I-142 合併驗收（只看各自原本的問題有沒有修好）：12-07 `i142c.sh` 通過後 15:12～15:50 上版，第七節的前提改寫 |
+| v1.7 上 live | 2026-12-07 | 15:12 上 live（`e4c2b3b`，migration 082，rc 0，部署後確認全部符合）；紀錄在 7.1；觀察窗口 12-08 起 5 個交易日 |

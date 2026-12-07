@@ -1,6 +1,6 @@
 # T-098 現金與資金異動帳本 v0.9
 
-> v0.6 計畫審查通過；v0.7（2026-12-07）實作中，在 `t098` 分支（⛔ 不在 `init`），7.1 的裁決與 schema 見 7.1.1；v0.8 是 7.1 實作審查的修正（7.1.3）；v0.9 是 7.1 複審的修正（7.1.4）。已確認首版採 stock_trading 本地帳、成交先記待交割、正式現金維持非負，估值匯率由 T-097 統一提供。對應 [待辦清單](../todo.md) 與 [T-081 第 10.1 節](./t081-layered-asset-allocation-and-rebalancing.md)。
+> v0.6 計畫審查通過；v0.7（2026-12-07）實作中，在 `t098` 分支（⛔ 不在 `init`），7.1 的裁決與 schema 見 7.1.1；v0.8 是 7.1 實作審查的修正（7.1.3）；v0.9 是 7.1 複審的修正（7.1.4），**7.1 於 2026-12-07 複審通過**（`5082e24`）。已確認首版採 stock_trading 本地帳、成交先記待交割、正式現金維持非負，估值匯率由 T-097 統一提供。對應 [待辦清單](../todo.md) 與 [T-081 第 10.1 節](./t081-layered-asset-allocation-and-rebalancing.md)。
 
 ## 一、目標與範圍
 
@@ -207,7 +207,7 @@ store 介面：`PositionRepo` ⛔ 不變（handler 測試有 stub）；新增 `C
 * `test-postgres-migrations.sh`、`test-mysql-migrations.sh`（migration 083 的欄位改名，含 Down 到 0）通過；`backend/scripts/test.sh`（全部套件，SQLite 的 migration 測試在內）通過。
 * `frontend/scripts/test.sh`：svelte-check 0 錯、30 個測試檔 275 個測試通過、build 通過。新增 `decimal.test.ts`（超精度輸入拒絕、千分位、正負號與大小比較）與部位頁「超過 4 位小數的價格⛔ 不送出、4 位以內照原字串送出」。
 
-#### 7.1.4 複審修正（v0.9，2026-12-07，已實作／待 review）
+#### 7.1.4 複審修正（v0.9，2026-12-07，複審通過）
 
 7.1 的複審（`8cbe551`）確認開帳與成交的序列化、同鍵重送、前端十進位輸入已修好，另指出 1 項 P2：讀現在餘額時，`projected_balance` 與要扣掉的未來事件分兩個語句讀。PostgreSQL 的 READ COMMITTED（MySQL autocommit 也一樣）每個語句各取快照，兩次讀取之間提交的未來入金會被扣掉、卻還沒加進投影。
 
@@ -257,6 +257,7 @@ store 介面：`PositionRepo` ⛔ 不變（handler 測試有 stub）；新增 `C
 
 ## 修訂紀錄
 
+* v0.9 複審通過（2026-12-07）：7.1 帳務基礎複審通過（`5082e24`），⛔ 沒有新的阻擋項；複審在拋棄式 PostgreSQL 重跑回歸測試（並行寫入 200 筆未來入金期間 2,477 次讀取都正確），SQLite 測試、vet、build、`git diff --check`、文件引用檢查通過。下一步 7.2。
 * v0.9（2026-12-07）：7.1 複審修正（7.1.4）——讀現在餘額時，投影與未來事件改由同一個快照取得（PostgreSQL／MySQL 單一語句、SQLite 同一個交易），涵蓋 `GetCashAccount` 與已交割重送；新增確定性與並行的回歸測試，變異驗證兩支都抓得到原本的問題。
 * v0.8（2026-12-07）：7.1 實作審查修正（7.1.3）——portfolio 當開帳與成交的同步點、開帳回報缺口；成交在鎖後才判冪等；未來時間的現金事件接受寫入、到時才算進餘額（使用者裁決），`balance` 改名 `projected_balance`、讀取時算現在的餘額；寫入只重放插入點之後；前端帳務輸入改原始字串；新增拋棄式 PostgreSQL 的並行與量級測試。
 * v0.7（2026-12-07）：7.1 已實作／待 review（7.1.2）。在 `t098` 分支開始實作；7.1.1 記使用者裁決——金額一律 `DECIMAL(18,4)`、小數全部 4 位、Go 用 shopspring/decimal（跟 Akatengu 同一套）、持股帳一起改成 decimal（分析與 `position_analyses` 照舊用 `float64`）、其餘照建議；schema（migration 083）。

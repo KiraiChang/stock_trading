@@ -599,6 +599,44 @@ describe('Positions 成交與現金帳（T-098 7.2）', () => {
     expect(vi.mocked(addPositionTransaction).mock.calls[0][1]).not.toHaveProperty('expected_settle_date')
   })
 
+  // 實作審查第 1 輪 P3：試算可留空交割日（後端保守試算），正式送出仍必填
+  it('已開帳、切點之後留空交割日：試算照樣進行（⛔ 不帶 settle_date），送出仍擋下', async () => {
+    vi.mocked(getCashAccount).mockResolvedValue(account('2026-12-07T01:00:00Z'))
+    vi.mocked(previewTrade).mockResolvedValue({
+      initialized: true, currency: 'TWD', as_of: '', settle_date: '', deadline: '', no_deadline: true,
+      balance: '1000', scheduled_outflow: '0', scheduled_outflow_count: 0, pending_pay: '0', pending_pay_count: 0,
+      this_payable: '1000', scheduled_inflow: '0', scheduled_inflow_count: 0, pending_receive: '0', pending_receive_count: 0,
+      this_receivable: '0', conservative: '0',
+    } satisfies TradePreview)
+    await open('2330')
+    await fillTrade({ occurred: '2026-12-07T10:00:00', settle: '' })
+    await fireEvent.click(screen.getByTestId('preview-trade'))
+    await flush()
+    expect(previewTrade).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(previewTrade).mock.calls[0][1].settle_date).toBeUndefined()
+    expect(screen.queryByTestId('plan-error')).toBeNull()
+    await fireEvent.click(screen.getByTestId('save-trade'))
+    await flush()
+    expect(addPositionTransaction).not.toHaveBeenCalled()
+    expect(screen.getByTestId('plan-error').textContent).toContain('預計交割日')
+    // 有填但格式不對：試算也擋
+    vi.mocked(previewTrade).mockClear()
+    await fillTrade({ settle: '12/09' })
+    await fireEvent.click(screen.getByTestId('preview-trade'))
+    await flush()
+    expect(previewTrade).not.toHaveBeenCalled()
+  })
+
+  it('排隊中的送出被取消（superseded）→ 說明要重新確認、表單保留內容', async () => {
+    await open('2330')
+    vi.mocked(addPositionTransaction).mockResolvedValueOnce({ kind: 'superseded' })
+    await fillTrade()
+    await fireEvent.click(screen.getByTestId('save-trade'))
+    await flush()
+    expect(screen.getByTestId('plan-error').textContent).toContain('這次沒有送出')
+    expect((screen.getByTestId('trade-shares') as HTMLInputElement).value).toBe('10')
+  })
+
   it('已開帳：送出前試算（不足只提示）、成功後顯示建立的待交割', async () => {
     vi.mocked(getCashAccount).mockResolvedValue(account('2026-12-01T01:00:00Z'))
     vi.mocked(previewTrade).mockResolvedValue({

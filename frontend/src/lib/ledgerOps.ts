@@ -12,8 +12,14 @@ import { nowRFC3339 } from './utils/ledgerTime'
 // * 只有 2xx 或帶 write_outcome=not_written 的錯誤會結束一筆；其他（401、403、IDEMPOTENCY_CONFLICT、
 //   LEDGER_BUSY、5xx、連線失敗、逾時、沒有標示的 4xx）一律保持未確認、保留原鍵。
 // * 每個請求 30 秒逾時：中止、當成未確認、保留紀錄，再釋放鎖。
+// * 排隊中的送出（實作審查第 1 輪 P2）：每個範圍一個完成記號，一筆結束（成功、確定未寫入、使用者捨棄）就在鎖內
+//   換新值，先換記號再刪紀錄；記號寫不進去就保留紀錄（重送拿原結果）。新操作在等鎖之前先記下記號，拿到鎖後
+//   記號變了，就回 superseded、⛔ 不產生鍵也不送出，要使用者看過最新資料再按一次。
 
 export const LEDGER_OP_PREFIX = 'trading_ledger_op:'
+export const LEDGER_DONE_PREFIX = 'trading_ledger_done:'
+// 完成記號保留 24 小時：排隊中被換新的記號一定是新的，清掉舊的⛔ 不影響比對
+export const LEDGER_DONE_TTL_MS = 24 * 60 * 60 * 1000
 export const LEDGER_REQUEST_TIMEOUT_MS = 30_000
 export const UNSUPPORTED_MESSAGE = '這個環境無法安全地防止重複送出，請改用 HTTPS'
 
@@ -35,6 +41,7 @@ export type LedgerOutcome<T> =
   | { kind: 'rejected'; error: ApiError; op: FrozenOp }
   | { kind: 'unconfirmed'; reason: UnconfirmedReason; error: unknown; op: FrozenOp }
   | { kind: 'pending_exists'; op: FrozenOp }
+  | { kind: 'superseded' }
   | { kind: 'gone' }
   | { kind: 'storage_failed'; error: unknown }
   | { kind: 'unsupported' }
@@ -78,6 +85,8 @@ if (typeof window !== 'undefined') {
 }
 
 export const lockName = (portfolioID: number) => `trading-ledger-write:${portfolioID}`
+export const doneKey = (portfolioID: number, scope: string) => `${LEDGER_DONE_PREFIX}${portfolioID}:${scope}`
+export const SUPERSEDED_MESSAGE = '同一張表單剛在其他分頁或稍早的送出完成了一筆，這次沒有送出；請看過最新資料，確認仍要送出再按一次'
 
 function classify(err: unknown): UnconfirmedReason {
   if (err instanceof ApiError) {
@@ -136,13 +145,50 @@ export function createLedgerOps(deps: LedgerOpsDeps = defaultDeps) {
     return list(portfolioID).find((op) => op.scope === scope) ?? null
   }
 
-  function remove(key: string) {
+  // 回傳是否刪掉了。刪不掉時下次載入仍是未確認，用原鍵重送會拿到原結果。
+  function remove(key: string): boolean {
+    let ok = true
     try {
       deps.storage().removeItem(LEDGER_OP_PREFIX + key)
     } catch {
-      // 刪不掉時下次載入仍是未確認，用原鍵重送會拿到原結果
+      ok = false
     }
     bump()
+    return ok
+  }
+
+  // 讀範圍的完成記號；沒有記號是 ''。讀不到儲存空間時丟出（呼叫端當成 storage_failed）。
+  function readDone(portfolioID: number, scope: string): string {
+    return deps.storage().getItem(doneKey(portfolioID, scope)) ?? ''
+  }
+
+  // finish：一筆結束。先換範圍的完成記號、再刪紀錄；記號寫不進去就保留紀錄（⛔ 不刪），
+  // 排隊中的新操作會看到未確認的這筆而⛔ 不送出，重送則拿到原結果。回傳是否已刪除紀錄（記號換了、
+  // 紀錄卻刪不掉時也回 false：紀錄仍在清單上，畫面要照實說沒有結束）。
+  function finish(op: FrozenOp): boolean {
+    const nowMs = deps.now().getTime()
+    // 記號只要跟前一個值不同：時間加亂數即可（⛔ 不耗用冪等鍵的 randomUUID）
+    const token = `${nowMs}:${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`
+    try {
+      const storage = deps.storage()
+      storage.setItem(doneKey(op.portfolioID, op.scope), token)
+      pruneDone(storage, op.portfolioID, nowMs)
+    } catch {
+      return false
+    }
+    return remove(op.key)
+  }
+
+  function pruneDone(storage: Storage, portfolioID: number, nowMs: number) {
+    const prefix = `${LEDGER_DONE_PREFIX}${portfolioID}:`
+    const stale: string[] = []
+    for (let i = 0; i < storage.length; i++) {
+      const k = storage.key(i)
+      if (!k || !k.startsWith(prefix)) continue
+      const at = Number((storage.getItem(k) ?? '').split(':')[0])
+      if (!Number.isFinite(at) || nowMs - at > LEDGER_DONE_TTL_MS) stale.push(k)
+    }
+    for (const k of stale) storage.removeItem(k)
   }
 
   async function sendWithTimeout(op: FrozenOp): Promise<unknown> {
@@ -164,19 +210,20 @@ export function createLedgerOps(deps: LedgerOpsDeps = defaultDeps) {
   async function settle<T>(op: FrozenOp): Promise<LedgerOutcome<T>> {
     try {
       const data = (await sendWithTimeout(op)) as T
-      remove(op.key)
+      finish(op)
       const replayed = !!(data && typeof data === 'object' && (data as { replayed?: unknown }).replayed === true)
       return { kind: 'ok', data, replayed, op }
     } catch (error) {
       if (error instanceof ApiError && error.writeOutcome === 'not_written') {
-        remove(op.key)
+        finish(op)
         return { kind: 'rejected', error, op }
       }
       return { kind: 'unconfirmed', reason: classify(error), error, op }
     }
   }
 
-  // submit：建立一筆新操作（範圍裡已有未確認的就⛔ 不建立，回那一筆）。
+  // submit：建立一筆新操作（範圍裡已有未確認的就⛔ 不建立，回那一筆；等鎖期間範圍有一筆結束了就⛔ 不送出，
+  // 回 superseded）。
   async function submit<T>(input: {
     portfolioID: number
     scope: string
@@ -187,9 +234,22 @@ export function createLedgerOps(deps: LedgerOpsDeps = defaultDeps) {
     const locks = deps.locks()
     const uuid = deps.randomUUID()
     if (!locks || !uuid) return { kind: 'unsupported' }
+    let doneBefore: string
+    try {
+      doneBefore = readDone(input.portfolioID, input.scope)
+    } catch (error) {
+      return { kind: 'storage_failed', error }
+    }
     return locks.request(lockName(input.portfolioID), async () => {
       const existing = findScope(input.portfolioID, input.scope)
       if (existing) return { kind: 'pending_exists', op: existing } as LedgerOutcome<T>
+      let doneNow: string
+      try {
+        doneNow = readDone(input.portfolioID, input.scope)
+      } catch (error) {
+        return { kind: 'storage_failed', error } as LedgerOutcome<T>
+      }
+      if (doneNow !== doneBefore) return { kind: 'superseded' } as LedgerOutcome<T>
       const key = uuid()
       const createdAt = nowRFC3339(deps.now())
       const body = JSON.stringify({
@@ -223,13 +283,20 @@ export function createLedgerOps(deps: LedgerOpsDeps = defaultDeps) {
   }
 
   // discard：使用者明確核對完畢後捨棄（IDEMPOTENCY_CONFLICT 等）。也在鎖內做，⛔ 不跟在途的重送交錯。
-  async function discard(key: string, portfolioID: number): Promise<void> {
-    const locks = deps.locks()
-    if (!locks) {
-      remove(key)
-      return
+  // 完成記號寫不進去時⛔ 不刪紀錄、回 false（跟成功與確定未寫入同一套處置）：刪了的話，排隊中的舊送出
+  // 看不到這筆、記號也沒變，就會產生新鍵送出（複審 P3）。紀錄已不在時回 true（沒有東西要捨棄）。
+  async function discard(key: string, portfolioID: number): Promise<boolean> {
+    const drop = () => {
+      const op = read(key)
+      if (!op) {
+        remove(key)
+        return true
+      }
+      return finish(op)
     }
-    await locks.request(lockName(portfolioID), async () => remove(key))
+    const locks = deps.locks()
+    if (!locks) return drop()
+    return locks.request(lockName(portfolioID), async () => drop())
   }
 
   return { supported, list, read, findScope, submit, resend, discard }

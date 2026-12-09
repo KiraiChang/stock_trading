@@ -377,6 +377,46 @@ func TestLedgerTradeResendReturnsOriginal(t *testing.T) {
 	check("切點之後", 10, 2, "post-cutoff", true)
 }
 
+// 實作審查第 1 輪 P3：指紋要保留欄位邊界——相鄰文字欄位換一種切法、空值與文字 "null" 都⛔ 不能撞在一起。
+func TestLedgerRequestHashKeepsFieldBoundaries(t *testing.T) {
+	pairs := [][2][]any{
+		{{"a\x1fb", "c"}, {"a", "b\x1fc"}},
+		{{"ab", "c"}, {"a", "bc"}},
+		{{"1:a", ""}, {"1", "a"}},
+		{{decimal.NullDecimal{}, "x"}, {"null", "x"}},
+		{{"", ""}, {""}},
+	}
+	for _, p := range pairs {
+		if ledgerRequestHash(p[0]...) == ledgerRequestHash(p[1]...) {
+			t.Fatalf("%q 與 %q 的指紋不能相同", p[0], p[1])
+		}
+	}
+}
+
+// 同上，現金事件端到端：同鍵把 reason 與 evidence 的邊界挪一下，要回衝突、⛔ 不能當成重送。
+func TestLedgerCashEventFingerprintBoundary(t *testing.T) {
+	f := newLedgerFixture(t)
+	f.open("0")
+	send := func(reason, evidence string) (*CashLedgerResult, error) {
+		return f.cash.RecordCashEvent(f.ctx, CashEventRequest{
+			PortfolioID: f.pid, EventType: CashEventDeposit, Amount: mustDec("100"), EffectiveAt: f.at(10),
+			IdempotencyKey: "boundary", Reason: reason, Evidence: evidence, OperationCreatedAt: f.now,
+		})
+	}
+	if _, err := send("a\x1fb", "c"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := send("a", "b\x1fc"); !errors.Is(err, ErrLedgerIdempotencyConflict) {
+		t.Fatalf("同鍵挪動 reason／evidence 邊界要衝突，得到 %v", err)
+	}
+	if again, err := send("a\x1fb", "c"); err != nil || !again.Replayed {
+		t.Fatalf("原內容重送要回原結果：%+v %v", again, err)
+	}
+	if n := f.count("portfolio_cash_events"); n != 2 {
+		t.Fatalf("只該有期初與一筆入金，得到 %d 筆", n)
+	}
+}
+
 // v0.12：指紋逐欄——同鍵改任一欄都回衝突；ADJUSTMENT 用自己的欄位；同鍵換事件類型回衝突。
 func TestLedgerTradeFingerprintFields(t *testing.T) {
 	f := newLedgerFixture(t)

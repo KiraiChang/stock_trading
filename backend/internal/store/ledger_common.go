@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -82,25 +83,30 @@ func lockClauseFor(driver string) string {
 
 // ledgerRequestHash 以固定順序的欄位算請求內容的指紋，用來判定「同鍵異內容」。
 // decimal 用 String()（去掉尾端的 0），時間用 RFC3339Nano（UTC）。
+// 每個欄位編成「位元組長度:內容」，空值（NullDecimal 無值）編成不帶長度的 ~：
+// 自由文字（reason、evidence、note）可以含任何字元，⛔ 不能用分隔字元串接，否則相鄰欄位的不同切法
+// 會得到同一份指紋輸入（實作審查第 1 輪 P3）。
 func ledgerRequestHash(parts ...any) string {
 	var b strings.Builder
-	for i, p := range parts {
-		if i > 0 {
-			b.WriteByte(0x1f)
-		}
+	field := func(s string) {
+		b.WriteString(strconv.Itoa(len(s)))
+		b.WriteByte(':')
+		b.WriteString(s)
+	}
+	for _, p := range parts {
 		switch v := p.(type) {
 		case decimal.Decimal:
-			b.WriteString(v.String())
+			field(v.String())
 		case decimal.NullDecimal:
 			if v.Valid {
-				b.WriteString(v.Decimal.String())
+				field(v.Decimal.String())
 			} else {
-				b.WriteString("null")
+				b.WriteByte('~')
 			}
 		case time.Time:
-			b.WriteString(ledgerTime(v).Format(time.RFC3339Nano))
+			field(ledgerTime(v).Format(time.RFC3339Nano))
 		default:
-			fmt.Fprint(&b, v)
+			field(fmt.Sprint(v))
 		}
 	}
 	sum := sha256.Sum256([]byte(b.String()))

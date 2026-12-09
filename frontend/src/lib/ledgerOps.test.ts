@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 vi.mock('./stores/auth', () => ({ getToken: vi.fn(() => ''), authLogout: vi.fn() }))
 
 import { ApiError } from './api/client'
-import { createLedgerOps, LEDGER_OP_PREFIX, type LedgerOpsDeps } from './ledgerOps'
+import { createLedgerOps, doneKey, LEDGER_DONE_PREFIX, LEDGER_OP_PREFIX, type LedgerOpsDeps } from './ledgerOps'
 
 // T-098 7.2：凍結操作與重送規則（計畫書「前端的重送規則」與驗證策略的前端案例）。
 // 兩個 createLedgerOps 共用同一份 storage 與鎖，模擬同一個瀏覽器的兩個分頁。
@@ -11,13 +11,20 @@ import { createLedgerOps, LEDGER_OP_PREFIX, type LedgerOpsDeps } from './ledgerO
 class MemoryStorage implements Storage {
   map = new Map<string, string>()
   failWrites = false
+  // failWritesMatching：只讓符合的鍵寫不進去（模擬完成記號寫入失敗）
+  failWritesMatching: ((k: string) => boolean) | null = null
+  // failRemovesMatching：只讓符合的鍵刪不掉（模擬 removeItem 失敗）
+  failRemovesMatching: ((k: string) => boolean) | null = null
   get length() { return this.map.size }
   clear() { this.map.clear() }
   getItem(k: string) { return this.map.has(k) ? this.map.get(k)! : null }
   key(i: number) { return [...this.map.keys()][i] ?? null }
-  removeItem(k: string) { this.map.delete(k) }
+  removeItem(k: string) {
+    if (this.failRemovesMatching?.(k)) throw new DOMException('denied', 'SecurityError')
+    this.map.delete(k)
+  }
   setItem(k: string, v: string) {
-    if (this.failWrites) throw new DOMException('quota', 'QuotaExceededError')
+    if (this.failWrites || this.failWritesMatching?.(k)) throw new DOMException('quota', 'QuotaExceededError')
     this.map.set(k, v)
   }
 }
@@ -44,7 +51,13 @@ function deferred<T>() {
 
 const tick = () => new Promise((r) => setTimeout(r, 0))
 
-function browser(opts: { locks?: boolean; uuid?: boolean; timeoutMs?: number } = {}) {
+const opCount = (storage: Storage) => {
+  let n = 0
+  for (let i = 0; i < storage.length; i++) if (storage.key(i)?.startsWith(LEDGER_OP_PREFIX)) n++
+  return n
+}
+
+function browser(opts: { locks?: boolean; uuid?: boolean; timeoutMs?: number; now?: () => Date } = {}) {
   const storage = new MemoryStorage()
   const locks = fakeLocks()
   let n = 0
@@ -53,7 +66,7 @@ function browser(opts: { locks?: boolean; uuid?: boolean; timeoutMs?: number } =
     storage: () => storage,
     locks: () => (opts.locks === false ? null : locks),
     randomUUID: () => (opts.uuid === false ? null : () => `key-${++n}`),
-    now: () => new Date('2026-12-07T01:02:03.456Z'),
+    now: opts.now ?? (() => new Date('2026-12-07T01:02:03.456Z')),
     send,
     timeoutMs: opts.timeoutMs ?? 30_000,
   } satisfies LedgerOpsDeps)
@@ -75,7 +88,7 @@ describe('ledgerOps 結束與保留', () => {
     expect(sentBody(b.send, 0)).toEqual({
       event_type: 'DEPOSIT', amount: '100', portfolio_id: 1, idempotency_key: 'key-1', operation_created_at: '2026-12-07T01:02:03Z',
     })
-    expect(b.storage.length).toBe(0)
+    expect(opCount(b.storage)).toBe(0)
   })
 
   it('not_written 結束這筆；下一次送出即使內容相同也用新鍵', async () => {
@@ -83,7 +96,7 @@ describe('ledgerOps 結束與保留', () => {
     b.send.mockRejectedValueOnce(notWritten('CASH_INSUFFICIENT')).mockResolvedValueOnce({ replayed: false })
     const tab = b.tab()
     expect((await tab.submit(deposit)).kind).toBe('rejected')
-    expect(b.storage.length).toBe(0)
+    expect(opCount(b.storage)).toBe(0)
     expect((await tab.submit(deposit)).kind).toBe('ok')
     expect(sentBody(b.send, 0).idempotency_key).toBe('key-1')
     expect(sentBody(b.send, 1).idempotency_key).toBe('key-2')
@@ -94,7 +107,7 @@ describe('ledgerOps 結束與保留', () => {
       const b = browser()
       b.send.mockRejectedValueOnce(err)
       expect((await b.tab().submit(deposit)).kind).toBe('rejected')
-      expect(b.storage.length).toBe(0)
+      expect(opCount(b.storage)).toBe(0)
     }
   })
 
@@ -168,7 +181,7 @@ describe('ledgerOps 結束與保留', () => {
     await tab.submit(deposit)
     await tab.resend('key-1', 1)
     expect(tab.list(1)).toHaveLength(1)
-    await tab.discard('key-1', 1)
+    expect(await tab.discard('key-1', 1)).toBe(true)
     expect(tab.list(1)).toHaveLength(0)
   })
 })
@@ -249,7 +262,7 @@ describe('ledgerOps 跨分頁', () => {
     expect(b.send).toHaveBeenCalledTimes(2)
   })
 
-  it.each([['B 先、入金後'], ['入金先、B 後']])('A 被拒絕、B 已排隊、其間補入金（%s）：B 取消、出金⛔ 沒有發生', async (order) => {
+  it.each([['B 先、入金後'], ['入金先、B 後']])('A 被拒絕、B 已排隊、其間補入金（%s）：B 取消、出金⛔ 沒有發生，排隊的入金要重新確認', async (order) => {
     const b = browser()
     const withdrawal = { ...deposit, scope: 'cash-event', body: { event_type: 'WITHDRAWAL', amount: '500' } }
     b.send.mockRejectedValueOnce(new TypeError('network'))
@@ -273,7 +286,9 @@ describe('ledgerOps 跨分頁', () => {
     const bResend = order === 'B 先、入金後' ? results[0] : results[1]
     const dep = order === 'B 先、入金後' ? results[1] : results[0]
     expect(bResend).toEqual({ kind: 'gone' })
-    expect(dep.kind).toBe('ok')
+    // 實作審查第 1 輪 P2：入金在等鎖期間同範圍結束了一筆 → ⛔ 不送出，使用者再按一次才建立
+    expect(dep).toEqual({ kind: 'superseded' })
+    expect((await tabB.submit(depositScope)).kind).toBe('ok')
     const sentTypes = b.send.mock.calls.map((c) => JSON.parse(c[1]).event_type)
     expect(sentTypes).toEqual(['WITHDRAWAL', 'WITHDRAWAL', 'DEPOSIT'])
   })
@@ -289,5 +304,119 @@ describe('ledgerOps 跨分頁', () => {
     await tab.resend('key-1', 1)
     expect(tab.list(1).map((op) => op.key)).toEqual(['key-2'])
     expect(b.storage.getItem(LEDGER_OP_PREFIX + 'key-2')).not.toBeNull()
+  })
+
+  // 實作審查第 1 輪 P2：A 成功刪掉紀錄後，B 排隊中的首次送出⛔ 不能拿新鍵再送一次（入金不帶預期版本）
+  it('兩頁同時首次送出、A 成功：B 排隊的舊送出取消、⛔ 沒有第二把鍵；B 再按一次才建立新操作', async () => {
+    const b = browser()
+    const first = deferred<unknown>()
+    b.send.mockImplementationOnce(() => first.promise)
+    const tabB = b.tab()
+    const a = b.tab().submit(deposit)
+    const c = tabB.submit(deposit)
+    await tick()
+    first.resolve({ replayed: false })
+    expect((await a).kind).toBe('ok')
+    expect(await c).toEqual({ kind: 'superseded' })
+    expect(b.keysMade()).toBe(1)
+    expect(b.send).toHaveBeenCalledTimes(1)
+    b.send.mockResolvedValueOnce({ replayed: false })
+    expect((await tabB.submit(deposit)).kind).toBe('ok')
+    expect(sentBody(b.send, 1).idempotency_key).toBe('key-2')
+  })
+
+  it('A 確定未寫入（not_written）時，B 排隊的送出同樣取消', async () => {
+    const b = browser()
+    const first = deferred<unknown>()
+    b.send.mockImplementationOnce(() => first.promise)
+    const a = b.tab().submit(deposit)
+    const c = b.tab().submit(deposit)
+    await tick()
+    first.reject(notWritten('CASH_INSUFFICIENT'))
+    expect((await a).kind).toBe('rejected')
+    expect(await c).toEqual({ kind: 'superseded' })
+    expect(b.send).toHaveBeenCalledTimes(1)
+  })
+
+  it('不同範圍不受影響：A 的入金成功後，排隊的成交照常送出', async () => {
+    const b = browser()
+    const first = deferred<unknown>()
+    b.send.mockImplementationOnce(() => first.promise).mockResolvedValueOnce({ replayed: false })
+    const a = b.tab().submit(deposit)
+    const c = b.tab().submit(trade)
+    await tick()
+    first.resolve({ replayed: false })
+    expect((await a).kind).toBe('ok')
+    expect((await c).kind).toBe('ok')
+    expect(b.send).toHaveBeenCalledTimes(2)
+  })
+
+  it('使用者捨棄也算結束：排隊的送出取消', async () => {
+    const b = browser()
+    b.send.mockRejectedValueOnce(new ApiError(409, 'conflict', { code: 'IDEMPOTENCY_CONFLICT' }))
+    const tabA = b.tab()
+    await tabA.submit(deposit)
+    const d = tabA.discard('key-1', 1)
+    const c = b.tab().submit(deposit)
+    await d
+    expect(await c).toEqual({ kind: 'superseded' })
+    expect(b.send).toHaveBeenCalledTimes(1)
+  })
+
+  it('完成記號寫不進去 → 保留紀錄（⛔ 不刪）；排隊的送出看到未確認的那一筆、⛔ 不送出', async () => {
+    const b = browser()
+    b.storage.failWritesMatching = (k) => k.startsWith(LEDGER_DONE_PREFIX)
+    const first = deferred<unknown>()
+    b.send.mockImplementationOnce(() => first.promise)
+    const a = b.tab().submit(deposit)
+    const c = b.tab().submit(deposit)
+    await tick()
+    first.resolve({ replayed: false })
+    expect((await a).kind).toBe('ok')
+    expect(await c).toMatchObject({ kind: 'pending_exists', op: { key: 'key-1' } })
+    expect(b.send).toHaveBeenCalledTimes(1)
+  })
+
+  // 複審 P3：捨棄時記號寫不進去，跟成功與確定未寫入一樣保留紀錄；排隊的送出⛔ 不能拿新鍵送出
+  it('捨棄時完成記號寫不進去 → 回 false、保留紀錄；排隊的送出看到未確認的那一筆、⛔ 不送出', async () => {
+    const b = browser()
+    b.send.mockRejectedValueOnce(new ApiError(409, 'conflict', { code: 'IDEMPOTENCY_CONFLICT' }))
+    const tabA = b.tab()
+    await tabA.submit(deposit)
+    b.storage.failWritesMatching = (k) => k.startsWith(LEDGER_DONE_PREFIX)
+    const d = tabA.discard('key-1', 1)
+    const c = b.tab().submit(deposit)
+    expect(await d).toBe(false)
+    expect(await c).toMatchObject({ kind: 'pending_exists', op: { key: 'key-1' } })
+    expect(tabA.list(1).map((op) => op.key)).toEqual(['key-1'])
+    expect(b.send).toHaveBeenCalledTimes(1)
+  })
+
+  // 複審（v0.22）的提示問題：記號換了、紀錄卻刪不掉 → 捨棄回 false，畫面照實說沒有捨棄
+  it('捨棄時記號寫入成功、紀錄刪不掉 → 回 false、紀錄仍在；排隊的送出取消', async () => {
+    const b = browser()
+    b.send.mockRejectedValueOnce(new ApiError(409, 'conflict', { code: 'IDEMPOTENCY_CONFLICT' }))
+    const tabA = b.tab()
+    await tabA.submit(deposit)
+    b.storage.failRemovesMatching = (k) => k.startsWith(LEDGER_OP_PREFIX)
+    const d = tabA.discard('key-1', 1)
+    const c = b.tab().submit(deposit)
+    expect(await d).toBe(false)
+    expect(await c).toMatchObject({ kind: 'pending_exists', op: { key: 'key-1' } })
+    expect(tabA.list(1).map((op) => op.key)).toEqual(['key-1'])
+    expect(b.send).toHaveBeenCalledTimes(1)
+  })
+
+  it('完成記號超過 24 小時就清掉，新的保留', async () => {
+    let now = new Date('2026-12-07T01:00:00Z')
+    const b = browser({ now: () => now })
+    b.send.mockResolvedValue({ replayed: false })
+    const tab = b.tab()
+    await tab.submit(deposit)
+    expect(b.storage.getItem(doneKey(1, 'cash-event'))).not.toBeNull()
+    now = new Date('2026-12-08T02:00:00Z')
+    await tab.submit(trade)
+    expect(b.storage.getItem(doneKey(1, 'cash-event'))).toBeNull()
+    expect(b.storage.getItem(doneKey(1, 'trade:2330'))).not.toBeNull()
   })
 })

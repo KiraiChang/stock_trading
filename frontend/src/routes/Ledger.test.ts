@@ -123,6 +123,17 @@ describe('帳務頁：現金帳', () => {
     expect(screen.getByTestId('ledger-notice').textContent).toContain('沿用原紀錄')
   })
 
+  it('排隊中的送出被取消（superseded）→ 說明要重新確認、表單保留內容、重新載入', async () => {
+    await mount()
+    vi.mocked(ledgerOps.submit).mockResolvedValueOnce({ kind: 'superseded' })
+    await fireEvent.input(screen.getByTestId('cash-amount'), { target: { value: '500' } })
+    await fireEvent.click(screen.getByTestId('save-cash'))
+    await flush()
+    expect(screen.getByTestId('ledger-error').textContent).toContain('這次沒有送出')
+    expect((screen.getByTestId('cash-amount') as HTMLInputElement).value).toBe('500')
+    expect(getCashAccount).toHaveBeenCalledTimes(2)
+  })
+
   it('出金不足（not_written）→ 顯示差額與最早不足時點', async () => {
     await mount()
     vi.mocked(ledgerOps.submit).mockResolvedValueOnce(rejected(new ApiError(422, 'cash insufficient', {
@@ -238,9 +249,29 @@ describe('帳務頁：未確認的操作', () => {
     await flush()
     expect(ledgerOps.discard).not.toHaveBeenCalled()
     confirmSpy.mockReturnValueOnce(true).mockReturnValueOnce(true)
+    vi.mocked(ledgerOps.discard).mockResolvedValueOnce(true)
     await fireEvent.click(screen.getByTestId('discard-op'))
     await flush()
     expect(ledgerOps.discard).toHaveBeenCalledWith('k1', 1)
+    expect(screen.getByTestId('ledger-error').textContent).not.toContain('沒有捨棄')
+    confirmSpy.mockRestore()
+  })
+
+  // 複審 P3：完成記號寫不進去 → ⛔ 不刪紀錄，說明沒有捨棄
+  it('捨棄時無法更新瀏覽器儲存 → 說明沒有捨棄、紀錄仍列出', async () => {
+    vi.mocked(ledgerOps.list).mockReturnValue([op()])
+    await mount()
+    vi.mocked(ledgerOps.resend).mockResolvedValueOnce({
+      kind: 'unconfirmed', reason: 'conflict', error: new ApiError(409, 'conflict', { code: 'IDEMPOTENCY_CONFLICT' }), op: op(),
+    })
+    await fireEvent.click(screen.getByTestId('resend-op'))
+    await flush()
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    vi.mocked(ledgerOps.discard).mockResolvedValueOnce(false)
+    await fireEvent.click(screen.getByTestId('discard-op'))
+    await flush()
+    expect(screen.getByTestId('ledger-error').textContent).toContain('沒有捨棄')
+    expect(screen.getAllByTestId('pending-op')).toHaveLength(1)
     confirmSpy.mockRestore()
   })
 

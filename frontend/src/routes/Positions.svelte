@@ -17,7 +17,7 @@
   } from '../lib/utils/tradePlanStatus'
   import { formatLedgerDecimal, ledgerSign, parseLedgerDecimal, type LedgerDecimalResult } from '../lib/utils/decimal'
   import { getCashAccount, ledgerCodeLabel, previewTrade, type TradePreview, type TradeWriteResult } from '../lib/api/ledger'
-  import { describeUnconfirmed, ledgerOps, opsChanged, UNSUPPORTED_MESSAGE, type FrozenOp, type LedgerOutcome } from '../lib/ledgerOps'
+  import { describeUnconfirmed, ledgerOps, opsChanged, UNSUPPORTED_MESSAGE, SUPERSEDED_MESSAGE, type FrozenOp, type LedgerOutcome } from '../lib/ledgerOps'
   import { formatTaipei, isBefore, isDateInput, taipeiInputToRFC3339, taipeiNowInput } from '../lib/utils/ledgerTime'
 
   // ── T-089 D5：請求鏈固定選擇 ─────────────────────────────────
@@ -316,6 +316,14 @@
       case 'pending_exists':
         setError(k, `有一筆未確認的${label}（${out.op.label}），請先用原內容重送`)
         return
+      case 'superseded':
+        // 實作審查第 1 輪 P2：表單內容保留，使用者看過最新資料後再按一次才建立新操作
+        setError(k, `${label}：${SUPERSEDED_MESSAGE}`)
+        if (isCurrent(s)) {
+          await load(s)
+          await loadPositions()
+        }
+        return
       case 'storage_failed':
         setError(k, '無法保存請求（瀏覽器儲存空間不可用），未送出')
         return
@@ -340,8 +348,10 @@
     previewByKey = { ...previewByKey, [k]: res }
   }
 
-  // 成交與更正共用的前置檢查；回傳 null 時錯誤已記在這個鍵
-  function tradeInput(k: string) {
+  // 成交與更正共用的前置檢查；回傳 null 時錯誤已記在這個鍵。
+  // forPreview：試算時交割日可以留空（後端照保守試算：不設期限、扣全部預定流出與待付）；
+  // 有填就要格式正確。正式送出時切點之後的成交仍然必填（實作審查第 1 輪 P3）。
+  function tradeInput(k: string, opts: { forPreview?: boolean } = {}) {
     const fields = ledgerFields(k, {
       股數: parseLedgerDecimal(trade.shares),
       價格: parseLedgerDecimal(trade.price),
@@ -354,7 +364,7 @@
       return null
     }
     let settleDate: string | undefined
-    if (settleMode === 'required') {
+    if (settleMode === 'required' && !(opts.forPreview && trade.settleDate.trim() === '')) {
       if (!isDateInput(trade.settleDate)) {
         setError(k, '現金帳已開帳：切點之後的成交要填預計交割日（YYYY-MM-DD）')
         return null
@@ -367,7 +377,7 @@
   async function previewCurrent() {
     if (!sel) return
     const k = keyOf(sel)
-    const parsed = tradeInput(k)
+    const parsed = tradeInput(k, { forPreview: true })
     if (!parsed) return
     setError(k, undefined)
     await runPreview(sel, { side: eventType, shares: parsed.fields.股數, price: parsed.fields.價格, fee: parsed.fields.手續費, tax: parsed.fields.交易稅, settle_date: parsed.settleDate })

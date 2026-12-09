@@ -8,7 +8,7 @@
     type CashAccount, type CashEvent, type CashWriteResult, type CancelTradeResult, type CreateSettlementResult,
     type SettlementTrade, type TradeSettlement,
   } from '../lib/api/ledger'
-  import { ledgerOps, opsChanged, describeUnconfirmed, UNSUPPORTED_MESSAGE, type FrozenOp, type LedgerOutcome } from '../lib/ledgerOps'
+  import { ledgerOps, opsChanged, describeUnconfirmed, UNSUPPORTED_MESSAGE, SUPERSEDED_MESSAGE, type FrozenOp, type LedgerOutcome } from '../lib/ledgerOps'
   import { selectedPortfolioID } from '../lib/stores/portfolio'
   import { formatLedgerDecimal as dec, parseLedgerDecimal } from '../lib/utils/decimal'
   import { formatTaipei, isDateInput, taipeiInputToRFC3339, taipeiNowInput, taipeiToday } from '../lib/utils/ledgerTime'
@@ -141,6 +141,12 @@
       case 'pending_exists':
         pageError = `這張表單有一筆未確認的操作（${outcome.op.label}），請先在上方用原內容重送`
         return false
+      case 'superseded':
+        // 實作審查第 1 輪 P2：表單內容保留，使用者看過最新資料後再按一次才建立新操作
+        pageError = SUPERSEDED_MESSAGE
+        notice = ''
+        await loadAll()
+        return false
       case 'gone':
         await loadAll()
         return false
@@ -183,7 +189,9 @@
   async function discardOp(op: FrozenOp) {
     if (!confirm(`確定已在帳務頁核對完畢，要捨棄「${op.label}」？`)) return
     if (!confirm('再確認一次：捨棄後這筆請求不會再重送。')) return
-    await ledgerOps.discard(op.key, op.portfolioID)
+    if (!(await ledgerOps.discard(op.key, op.portfolioID))) {
+      pageError = `無法更新瀏覽器儲存（空間不足或儲存不可用），「${op.label}」沒有捨棄、仍列在上方；請稍後再試`
+    }
   }
 
   function needTime(raw: string, name: string): string | null {

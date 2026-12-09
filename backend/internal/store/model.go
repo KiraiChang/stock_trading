@@ -943,6 +943,9 @@ type PositionTransaction struct {
 	CancelsEventID NullInt64 `db:"cancels_event_id" json:"cancels_event_id"`
 	// CancelledByEventID 是查詢時推導的欄位：撤銷這筆成交的 TRADE_CANCELLED 事件 ID；⛔ 不是資料表欄位。
 	CancelledByEventID NullInt64 `db:"cancelled_by_event_id" json:"cancelled_by_event_id"`
+	// CancelledAt／CancelReason：撤銷這筆成交的 TRADE_CANCELLED 事件的時間與理由（查詢時推導，T-098 7.2）。
+	CancelledAt  NullTime   `db:"cancelled_at"  json:"cancelled_at"`
+	CancelReason NullString `db:"cancel_reason" json:"cancel_reason"`
 	CreatedAt          time.Time `db:"created_at"      json:"created_at"`
 }
 

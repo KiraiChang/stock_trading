@@ -1,0 +1,198 @@
+import { apiFetch } from './client'
+import type { DecimalString, Position, PositionTransaction } from './positions'
+
+// T-098 7.2：現金帳、待交割、撤銷的讀取 API 與寫入路徑。寫入一律經過 lib/ledgerOps（凍結請求、冪等鍵、
+// 跨分頁寫入鎖），⛔ 不在這裡直接發 POST。
+
+export interface CashAccount {
+  id: number
+  portfolio_id: number
+  currency: string
+  projected_balance: DecimalString
+  balance: DecimalString
+  as_of: string
+  scheduled_count: number
+  version: number
+  opening_effective_at: string
+  created_at: string
+  updated_at: string
+}
+
+export type CashEventType = 'OPENING' | 'DEPOSIT' | 'WITHDRAWAL' | 'CORRECTION' | 'SETTLEMENT'
+
+export interface CashEvent {
+  id: number
+  account_id: number
+  portfolio_id: number
+  currency: string
+  event_type: CashEventType
+  amount: DecimalString
+  effective_at: string
+  effective_seq: number
+  recorded_at: string
+  reason: string
+  evidence: string
+  settlement_id: number | null
+  ref_event_id: number | null
+  scheduled: boolean
+}
+
+export interface SettlementTrade {
+  id: number
+  symbol: string
+  event_type: 'BUY' | 'SELL'
+  occurred_at: string
+  shares: DecimalString | null
+  price: DecimalString | null
+  fee: DecimalString
+  tax: DecimalString
+  note: string
+  direction: 'PAY' | 'RECEIVE'
+  amount: DecimalString
+}
+
+export type SettlementStatus = 'PENDING' | 'SETTLED' | 'CANCELLED'
+
+export interface TradeSettlement {
+  id: number
+  portfolio_id: number
+  trade_event_id: number
+  currency: string
+  direction: 'PAY' | 'RECEIVE'
+  amount: DecimalString
+  expected_settle_date: string
+  status: SettlementStatus
+  cash_event_id: number | null
+  cancel_event_id: number | null
+  version: number
+  created_at: string
+  updated_at: string
+  cash_effective_at: string | null
+  cash_effective: boolean
+  trade?: SettlementTrade
+}
+
+export interface OpeningCandidates {
+  initialized: boolean
+  cutoff: string | null
+  from: string | null
+  trades: SettlementTrade[]
+}
+
+export interface TradePreview {
+  initialized: boolean
+  currency: string
+  as_of: string
+  settle_date: string | null
+  deadline: string | null
+  no_deadline: boolean
+  balance: DecimalString
+  scheduled_outflow: DecimalString
+  scheduled_outflow_count: number
+  pending_pay: DecimalString
+  pending_pay_count: number
+  this_payable: DecimalString
+  scheduled_inflow: DecimalString
+  scheduled_inflow_count: number
+  pending_receive: DecimalString
+  pending_receive_count: number
+  this_receivable: DecimalString
+  conservative: DecimalString
+}
+
+// 寫入的回應（2xx）
+export interface TradeWriteResult {
+  event: PositionTransaction
+  position: Position
+  settlement: TradeSettlement | null
+  replayed: boolean
+}
+export interface CashWriteResult {
+  account: CashAccount
+  event: CashEvent
+  settlement?: TradeSettlement
+  replayed: boolean
+  settlement_gaps?: number[]
+}
+export interface CreateSettlementResult {
+  settlement: TradeSettlement
+  replayed: boolean
+}
+export interface CancelTradeResult {
+  position: Position
+  settlement: TradeSettlement
+  cancel_event_id: number
+  replayed: boolean
+}
+
+function pq(portfolioID: number): string {
+  if (!Number.isInteger(portfolioID) || portfolioID <= 0) throw new Error('portfolio_id is required')
+  return `portfolio_id=${encodeURIComponent(String(portfolioID))}`
+}
+
+export async function getCashAccount(portfolioID: number): Promise<{ initialized: boolean; account: CashAccount | null }> {
+  return apiFetch(`/cash/account?${pq(portfolioID)}`)
+}
+
+export async function listCashEvents(portfolioID: number, limit = 50): Promise<CashEvent[]> {
+  const res = await apiFetch<{ events: CashEvent[] }>(`/cash/events?${pq(portfolioID)}&limit=${limit}`)
+  return res.events ?? []
+}
+
+export async function listSettlements(portfolioID: number, status?: SettlementStatus): Promise<TradeSettlement[]> {
+  const res = await apiFetch<{ settlements: TradeSettlement[] }>(
+    `/settlements?${pq(portfolioID)}${status ? `&status=${status}` : ''}`)
+  return res.settlements ?? []
+}
+
+export async function listSettlementGaps(portfolioID: number): Promise<SettlementTrade[]> {
+  const res = await apiFetch<{ trades: SettlementTrade[] }>(`/settlements/gaps?${pq(portfolioID)}`)
+  return res.trades ?? []
+}
+
+export async function listOpeningCandidates(portfolioID: number, filter: { symbol?: string; from?: string } = {}): Promise<OpeningCandidates> {
+  const params = [pq(portfolioID)]
+  if (filter.symbol?.trim()) params.push(`symbol=${encodeURIComponent(filter.symbol.trim().toUpperCase())}`)
+  if (filter.from?.trim()) params.push(`from=${encodeURIComponent(filter.from.trim())}`)
+  const res = await apiFetch<OpeningCandidates>(`/settlements/opening-candidates?${params.join('&')}`)
+  return { ...res, trades: res.trades ?? [] }
+}
+
+export async function previewTrade(portfolioID: number, input: {
+  side: 'BUY' | 'SELL'; shares: DecimalString; price: DecimalString; fee?: DecimalString; tax?: DecimalString; settle_date?: string
+}): Promise<TradePreview> {
+  const params = [pq(portfolioID), `side=${input.side}`, `shares=${encodeURIComponent(input.shares)}`,
+    `price=${encodeURIComponent(input.price)}`]
+  if (input.fee) params.push(`fee=${encodeURIComponent(input.fee)}`)
+  if (input.tax) params.push(`tax=${encodeURIComponent(input.tax)}`)
+  if (input.settle_date) params.push(`settle_date=${encodeURIComponent(input.settle_date)}`)
+  return apiFetch(`/cash/preview?${params.join('&')}`)
+}
+
+// 寫入端點的路徑（給 ledgerOps 用）
+export const ledgerPaths = {
+  openAccount: () => '/cash/account',
+  cashEvent: () => '/cash/events',
+  confirm: (settlementID: number) => `/settlements/${settlementID}/confirm`,
+  createSettlement: (tradeID: number) => `/trades/${tradeID}/settlement`,
+  cancel: (tradeID: number) => `/trades/${tradeID}/cancel`,
+  trade: (symbol: string) => `/positions/${encodeURIComponent(symbol)}/transactions`,
+  adjust: (symbol: string) => `/positions/${encodeURIComponent(symbol)}/adjustments`,
+}
+
+// 錯誤 code 的中文提示（前端依 code 分支；訊息原文另外顯示）
+export const ledgerCodeLabel: Record<string, string> = {
+  INVALID: '輸入不正確',
+  SETTLEMENT_REQUIRED: '現金帳已開帳：切點之後的成交要填預計交割日',
+  VERSION_CONFLICT: '資料已被更新，請重新載入後確認',
+  IDEMPOTENCY_CONFLICT: '這把冪等鍵已綁著不同內容，請到帳務頁核對',
+  SETTLEMENT_NOT_PENDING: '這筆待交割已不是待交割狀態',
+  SETTLEMENT_EXISTS: '這筆成交已有待交割紀錄',
+  CASH_ACCOUNT_EXISTS: '現金帳已開帳',
+  CASH_ACCOUNT_NOT_INITIALIZED: '現金帳未開帳',
+  CASH_INSUFFICIENT: '資金不足',
+  CASH_ORDER_AMBIGUOUS: '同一時間有多筆現金事件，請指定同時次序',
+  OPERATION_EXPIRED: '這筆操作建立太久，請重新建立',
+  LEDGER_BUSY: '帳務忙碌中，請用原內容重送',
+  NOT_FOUND: '找不到這筆紀錄',
+}

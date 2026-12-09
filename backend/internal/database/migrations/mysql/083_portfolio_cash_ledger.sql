@@ -88,7 +88,33 @@ CREATE UNIQUE INDEX uq_position_transactions_cancels_event ON position_transacti
 ALTER TABLE position_transactions
     ADD CONSTRAINT fk_position_transactions_cancels FOREIGN KEY (cancels_event_id) REFERENCES position_transactions(id);
 
+-- portfolio 級冪等登記（T-098 7.2）：說明見 postgres/083。
+CREATE TABLE ledger_requests (
+    id                   BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    portfolio_id         BIGINT UNSIGNED NOT NULL,
+    idempotency_key      VARCHAR(64)     NOT NULL,
+    operation            VARCHAR(32)     NOT NULL,
+    request_hash         CHAR(64)        NOT NULL,
+    status               VARCHAR(10)     NOT NULL,
+    result_kind          VARCHAR(24)     NULL,
+    result_id            BIGINT UNSIGNED NULL,
+    code                 VARCHAR(40)     NULL,
+    message              TEXT            NULL,
+    details              TEXT            NULL,
+    actor_user_id        BIGINT UNSIGNED NULL,
+    operation_created_at DATETIME(6)     NOT NULL,
+    created_at           DATETIME(6)     NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    UNIQUE KEY uq_ledger_requests_key (portfolio_id, idempotency_key),
+    KEY idx_ledger_requests_created_at (created_at),
+    CONSTRAINT fk_ledger_requests_portfolio FOREIGN KEY (portfolio_id) REFERENCES portfolios(id),
+    CONSTRAINT ck_ledger_requests_status CHECK (status IN ('SUCCEEDED', 'REJECTED')),
+    CONSTRAINT ck_ledger_requests_outcome CHECK (
+        (status = 'SUCCEEDED' AND result_kind IS NOT NULL AND result_id IS NOT NULL AND code IS NULL) OR
+        (status = 'REJECTED' AND code IS NOT NULL AND result_kind IS NULL AND result_id IS NULL))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 -- +goose Down
+DROP TABLE IF EXISTS ledger_requests;
 ALTER TABLE position_transactions DROP FOREIGN KEY fk_position_transactions_cancels;
 DROP INDEX uq_position_transactions_cancels_event ON position_transactions;
 ALTER TABLE position_transactions DROP COLUMN cancels_event_id;

@@ -233,12 +233,27 @@ func NewServer(
 		protected.GET("/chips/sync/:job_id", cph.GetSyncJob)
 
 		positionAnalyzer := portfolio.NewAnalyzer(analysisClient, positionRepo, srZoneRepo, candleRepo, positionConfig)
-		ph := handler.NewPositionHandler(positionRepo, portfolioRepoForScope, log)
+		// T-098 7.2：成交、ADJUSTMENT 與現金帳、待交割、撤銷的寫入都走 CashLedgerRepo（portfolio 級冪等登記）。
+		ledgerRepo := store.NewCashLedgerRepo(db)
+		ph := handler.NewPositionHandler(positionRepo, ledgerRepo, portfolioRepoForScope, log)
 		protected.GET("/positions", ph.List)
 		protected.GET("/positions/:symbol", ph.Get)
 		protected.GET("/positions/:symbol/transactions", ph.ListTransactions)
 		protected.POST("/positions/:symbol/transactions", ph.AddTransaction)
 		protected.POST("/positions/:symbol/adjustments", ph.Adjust)
+
+		lh := handler.NewCashLedgerHandler(ledgerRepo, portfolioRepoForScope, log)
+		protected.GET("/cash/account", lh.GetAccount)
+		protected.POST("/cash/account", lh.OpenAccount)
+		protected.GET("/cash/events", lh.ListEvents)
+		protected.POST("/cash/events", lh.RecordEvent)
+		protected.GET("/cash/preview", lh.Preview)
+		protected.GET("/settlements", lh.ListSettlements)
+		protected.GET("/settlements/gaps", lh.ListGaps)
+		protected.GET("/settlements/opening-candidates", lh.ListOpeningCandidates)
+		protected.POST("/settlements/:id/confirm", lh.Confirm)
+		protected.POST("/trades/:event_id/settlement", lh.CreateSettlement)
+		protected.POST("/trades/:event_id/cancel", lh.Cancel)
 
 		// T-089 D2：資料狀態要最新日 K、SR 快照的來源回查與共用的交易日判斷（請求時才從 scheduler 取，跟 intraday 相同）
 		tah := handler.NewTradeAnalysisHandler(

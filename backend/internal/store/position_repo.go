@@ -33,7 +33,6 @@ type PositionRepo interface {
 	List(ctx context.Context, portfolioID uint64) ([]Position, error)
 	Get(ctx context.Context, portfolioID uint64, symbol string) (*Position, error)
 	ListTransactions(ctx context.Context, portfolioID uint64, symbol string, limit int) ([]PositionTransaction, error)
-	ApplyEvent(ctx context.Context, portfolioID uint64, event *PositionTransaction, expectedVersion int64) (*Position, error)
 	CreateAnalysis(ctx context.Context, analysis *PositionAnalysis) (uint64, error)
 	GetAnalysis(ctx context.Context, portfolioID uint64, id uint64) (*PositionAnalysis, error)
 	ListAnalyses(ctx context.Context, portfolioID uint64, symbol string, limit int) ([]PositionAnalysis, error)
@@ -47,6 +46,8 @@ type positionRepo struct {
 	// afterAccountRead：測試專用（正式環境是 nil）。cashAccountAsOf 在 PostgreSQL／MySQL 讀完帳戶列之後呼叫；
 	// 回歸測試在這裡提交未來入金，確認餘額⛔ 不混入帳戶列讀完之後才提交的事件（7.1 複審 P2）。
 	afterAccountRead func()
+	// hooks：帳務寫入共用流程的測試掛點（正式環境是零值），見 ledger_requests.go。
+	hooks ledgerHooks
 }
 
 // clock 回傳統一成 UTC、截到微秒的「現在」。同一個請求只取一次，餘額、明細與交割狀態都用同一個值。
@@ -100,7 +101,7 @@ func (r *positionRepo) Get(ctx context.Context, portfolioID uint64, symbol strin
 	return &row, nil
 }
 
-// ListTransactions 回傳原成交與撤銷事件；被撤銷的原成交帶 cancelled_by_event_id。
+// ListTransactions 回傳原成交與撤銷事件；被撤銷的原成交帶 cancelled_by_event_id 與撤銷的時間、理由。
 // 撤銷關係用 LEFT JOIN 從完整事件帳取得，撤銷事件分在另一頁也能標示原成交（T-098 C9）。
 func (r *positionRepo) ListTransactions(ctx context.Context, portfolioID uint64, symbol string, limit int) ([]PositionTransaction, error) {
 	if err := requirePortfolioID(portfolioID); err != nil {
@@ -110,21 +111,13 @@ func (r *positionRepo) ListTransactions(ctx context.Context, portfolioID uint64,
 	err := r.db.SelectContext(ctx, &rows, r.db.Rebind(`
 			SELECT t.id,t.portfolio_id,t.symbol,t.event_type,t.occurred_at,t.shares,t.price,t.fee,t.tax,
 			       t.target_shares,t.target_avg_cost,t.note,t.cancels_event_id,
-			       c.id AS cancelled_by_event_id,t.created_at
+			       c.id AS cancelled_by_event_id,c.occurred_at AS cancelled_at,c.note AS cancel_reason,t.created_at
 			FROM position_transactions t
 			LEFT JOIN position_transactions c ON c.cancels_event_id=t.id
 			WHERE t.portfolio_id=? AND t.symbol=?
 			ORDER BY t.occurred_at DESC,t.id DESC LIMIT ?
 		`), portfolioID, symbol, limit)
 	return rows, err
-}
-
-func (r *positionRepo) ApplyEvent(ctx context.Context, portfolioID uint64, event *PositionTransaction, expectedVersion int64) (*Position, error) {
-	result, err := r.ApplyTrade(ctx, portfolioID, event, expectedVersion, nil)
-	if err != nil {
-		return nil, err
-	}
-	return result.Position, nil
 }
 
 // validateNewPositionEvent 檢查新寫入的事件（舊事件的重放口徑⛔ 不受影響）。

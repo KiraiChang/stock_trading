@@ -91,8 +91,35 @@ CREATE INDEX idx_portfolio_cash_events_account_effective
 ALTER TABLE position_transactions ADD COLUMN cancels_event_id BIGINT NULL REFERENCES position_transactions(id);
 CREATE UNIQUE INDEX uq_position_transactions_cancels_event ON position_transactions (cancels_event_id);
 
+-- portfolio 級冪等登記（T-098 7.2，計畫書 v0.19）：一把鍵一列，⛔ 不分端點；成功（附結果參照）與拒絕都登記。
+-- 所有帳務寫入在 portfolio 鎖內先查這張表：同操作同指紋回原結果或原拒絕，換操作或異指紋回衝突。
+-- 拒絕首版⛔ 不清理（清除條件要先定義鍵與 operation_created_at 的綁定，見 docs/todo.md）。
+CREATE TABLE ledger_requests (
+    id                   BIGSERIAL    PRIMARY KEY,
+    portfolio_id         BIGINT       NOT NULL REFERENCES portfolios(id),
+    idempotency_key      VARCHAR(64)  NOT NULL,
+    operation            VARCHAR(32)  NOT NULL,
+    request_hash         CHAR(64)     NOT NULL,
+    status               VARCHAR(10)  NOT NULL,
+    result_kind          VARCHAR(24)  NULL,
+    result_id            BIGINT       NULL,
+    code                 VARCHAR(40)  NULL,
+    message              TEXT         NULL,
+    details              TEXT         NULL,
+    actor_user_id        BIGINT       NULL,
+    operation_created_at TIMESTAMPTZ  NOT NULL,
+    created_at           TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uq_ledger_requests_key UNIQUE (portfolio_id, idempotency_key),
+    CONSTRAINT ck_ledger_requests_status CHECK (status IN ('SUCCEEDED', 'REJECTED')),
+    CONSTRAINT ck_ledger_requests_outcome CHECK (
+        (status = 'SUCCEEDED' AND result_kind IS NOT NULL AND result_id IS NOT NULL AND code IS NULL) OR
+        (status = 'REJECTED' AND code IS NOT NULL AND result_kind IS NULL AND result_id IS NULL))
+);
+CREATE INDEX idx_ledger_requests_created_at ON ledger_requests (created_at);
+
 -- +goose Down
 SET LOCAL lock_timeout = '5s';
+DROP TABLE IF EXISTS ledger_requests;
 DROP INDEX IF EXISTS uq_position_transactions_cancels_event;
 ALTER TABLE position_transactions DROP COLUMN IF EXISTS cancels_event_id;
 DROP TABLE IF EXISTS portfolio_cash_events;

@@ -320,7 +320,8 @@ Svelte 單頁應用（`frontend/src/routes/`），登入後由 Sidebar 切換：
 | Dashboard | `dashboard` | 監控清單（即時報價/RSI/量比/趨勢/訊號/★監聽切換）+ K線圖（可疊加 MA5/MA20/MA60，個別開關）+ 訊號面板 |
 | 個股分析 | `analysis` | 輸入股票代號觸發分析（`POST /analysis`），顯示支撐/壓力/進場/停損/停利，可對歷史分析手動重新驗證或刪除 |
 | 支撐/壓力機率分析 | `sr-zones` | 輸入股票代號觸發 SR Zone Scoring（`POST /sr-zones`），顯示機率模型算出的區間、機率、EV/RR、可拆解交易分數；另有「訓練/更新機率模型」區塊（`POST /sr-zones/train`）。詳見 [sr-zone-scoring.md](./sr-zone-scoring.md) |
-| Trade Analysis | `positions` / `trade-analysis` | 輸入股票代號產生 FLAT/LONG 共用交易決策；底層使用 immutable ledger、AVG projection、SR Zone snapshot 與 `position_analyses` 快照 |
+| Trade Analysis | `positions` / `trade-analysis` | 輸入股票代號產生 FLAT/LONG 共用交易決策；底層使用 immutable ledger、AVG projection、SR Zone snapshot 與 `position_analyses` 快照 ；成交表單有成交時間、預計交割日（現金帳已開且不早於期初切點時必填）與送出前的試算，交易流水標出已撤銷的成交（T-098 7.2） |
+| 帳務 | `ledger` | 跟著目前選的 portfolio：現金帳（開帳、現在餘額與投影餘額、入出金與差額更正、明細）、待交割（交割確認、撤銷、逾期以台北日期標示）、切點之後的缺口、切點前成交的期初待交割，以及這個 portfolio 所有未確認的帳務操作（可用原內容重送）。API 見 [api-reference.md](./api-reference.md)「Cash Ledger API」（T-098 7.2） |
 | 歷史資料回補 | `backfill` | 勾選監控清單股票回補 K 棒（`POST /market/backfill`）；下方另有「手動計算指標」（`POST /indicators/:symbol/compute`）與「手動評估訊號」（`POST /signals/:symbol/evaluate`）兩個區塊，任意股票代號都可用 |
 | 策略回測 | `backtest` | 送出回測任務（`POST /backtest`）、輪詢狀態、查看結果與逐筆交易 |
 | 籌碼分析 | `chips` | 查詢籌碼摘要、歷史分數、券商分點排行，並可手動同步籌碼資料（`POST /chips/sync`） |
@@ -336,6 +337,25 @@ WebSocket 訂閱不是整份監控清單，而是只對監控清單裡標記 `wa
 K線圖的 MA5/MA20/MA60 是前端用已載入的 candles 收盤價自行計算（rolling
 window），不是另外呼叫 API，因為 `/indicators/:symbol` 只回傳最新一筆快照，
 沒有整段歷史序列。
+
+### 帳務寫入的重送（T-098 7.2）
+
+成交、ADJUSTMENT 與帳務頁的所有寫入都經過 `frontend/src/lib/ledgerOps.ts`，⛔ 不直接發 POST。目的是讓「回應遺失、逾時、
+重新整理、多個分頁」時都不會重複入帳，也不會把結果未知的操作當成失敗改內容再送。
+
+* **啟用條件**：需要瀏覽器的 Web Locks（`navigator.locks`）與 `crypto.randomUUID()`，兩者只在安全環境（HTTPS 或 localhost）提供。
+  缺任何一項時帳務頁與成交表單只提供讀取與試算、寫入按鈕停用，並顯示「這個環境無法安全地防止重複送出，請改用 HTTPS」；⛔ 沒有退路。
+* **一筆操作一把鍵、先存後送**：建立新操作時產生一次冪等鍵，把完整請求（body 的原始位元組，含成交時間與 `operation_created_at`）
+  以鍵為索引存進 localStorage（`trading_ledger_op:<鍵>`），存成功才送出；寫不進去就⛔ 不送出。
+* **跨分頁寫入鎖**：每個 portfolio 一把 Web Locks 獨占鎖（`trading-ledger-write:<portfolio>`），從存入（或重讀）持有到回應處理完。
+  新操作先看同一個範圍（表單種類＋對象，例如 `cash-event`、`trade:2330`、`confirm:12`）有沒有未確認的操作，有就⛔ 不建立；
+  重送拿到鎖後先重讀紀錄，已被別的分頁結束就取消。每個請求 30 秒逾時（中止、當成未確認、保留紀錄）再釋放鎖。
+* **結束一筆的條件**：只有 2xx 或帶 `write_outcome: "not_written"` 的錯誤會刪掉凍結紀錄；收到 `not_written` 後下一次送出即使內容相同也用新鍵。
+  401、403、`IDEMPOTENCY_CONFLICT`、`LEDGER_BUSY`、5xx、連線失敗、逾時、沒有標示的 4xx 一律保持未確認：表單鎖定、只能用原內容與原鍵重送。
+  `IDEMPOTENCY_CONFLICT` 只有使用者在帳務頁明確選「核對完畢、捨棄」並再確認一次才刪。
+* 頁面載入時 localStorage 裡還在的每一筆都是未確認；帳務頁列出這個 portfolio 所有未確認的操作（含各標的的成交）。
+  其他分頁靠 `storage` 事件同步畫面（只同步畫面、⛔ 不用來防競爭）。
+* 表單的時間以台北時間輸入（`datetime-local`，到秒），送出時轉成帶 `+08:00` 的 RFC3339；`operation_created_at` 用 UTC、到秒。
 
 ### 手動觸發端點（不限監控清單）
 

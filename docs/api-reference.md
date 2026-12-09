@@ -2404,14 +2404,20 @@ transaction/projection 時視為 `FLAT`，有股數時為 `LONG`。交易決策�
   且呼叫者必須是該 group 的 `OWNER` / `ADMIN`。
 - `GET /positions?portfolio_id=...`：列出目前 LONG positions；`portfolio_id` 為必要 query。
 - `GET /positions/:symbol?portfolio_id=...`：取得 projection；空手回傳股數、AVG、version 均為 0。
-- `GET /positions/:symbol/transactions?portfolio_id=...`：取得 immutable ledger。
+- `GET /positions/:symbol/transactions?portfolio_id=...`：取得 immutable ledger。被撤銷的原成交帶
+  `cancelled_by_event_id`、`cancelled_at`、`cancel_reason`；`TRADE_CANCELLED` 事件帶 `cancels_event_id`。
 - `POST /positions/:symbol/transactions`：新增 BUY/SELL；body 包含
-  `portfolio_id`、`event_type`、`shares`、`price`、`fee`、`tax`、`occurred_at`、
-  `expected_version`、`note`。SELL 不得超賣。
+  `portfolio_id`、`event_type`、`shares`、`price`、`fee`、`tax`、`occurred_at`（**必填**，RFC3339）、
+  `expected_version`、`note`，以及帳務寫入共用的 `idempotency_key`、`operation_created_at`（**必填**，見下方
+  「Cash Ledger API」）與 `expected_settle_date`（`YYYY-MM-DD`；現金帳已開、且成交時間不早於期初切點時必填，
+  未開帳或早於切點時忽略）。SELL 不得超賣。回 `{event, position, settlement, replayed}`：新寫入 201、同鍵重送 200；
+  已開帳且在切點之後的成交同一事務建立待交割（`settlement`），否則 `settlement` 是 `null`。
 - `POST /positions/:symbol/adjustments`：新增 ADJUSTMENT；body 包含更正後
-  `portfolio_id`、`target_shares`、`target_avg_cost`、`expected_version` 與必填 `reason`。
+  `portfolio_id`、`target_shares`、`target_avg_cost`、`expected_version`、必填 `reason`、`occurred_at`，
+  以及必填的 `idempotency_key`、`operation_created_at`。回應同成交。
   ADJUSTMENT 只校正 projection，不代表成交、不改變 `realized_pnl`；實際交易使用
   BUY/SELL transaction。
+- 成交與 ADJUSTMENT 的錯誤照「Cash Ledger API」的錯誤契約（`code`、`write_outcome`）。
 
 所有 position / trade-analysis endpoints 都會檢查目前 JWT 使用者是否可存取該 `portfolio_id`。
 讀取 endpoints 需要 read access；BUY/SELL/ADJUSTMENT 與 `POST /trade-analysis/analyze`
@@ -2427,6 +2433,65 @@ transaction/projection 時視為 `FLAT`，有股數時為 `LONG`。交易決策�
 最低 RR 1.5、突破後無上方壓力時以 2R 推導停利目標、停利減碼 50%。設定由
 `backend/config.yaml::position_analysis` 覆寫。分析 evidence 的
 `take_profit_source` 為 `RESISTANCE_ZONE` 或 `BREAKOUT_R_MULTIPLE`，可區分停利價來源。
+
+## Cash Ledger API（T-098 7.2）
+
+portfolio 的現金帳、待交割與撤銷。權限同 position：讀取要 read access，寫入要 write access。金額與股數一律是十進位字串
+（NUMERIC(18,4)，輸入也接受 JSON 數字、照字面解析）。時間一律 RFC3339；日期（預計交割日）是 `YYYY-MM-DD`，以台北日期解讀。
+
+### 端點
+
+| 端點 | 說明 |
+|---|---|
+| `GET /cash/account?portfolio_id=` | 未開帳回 `{initialized:false, account:null}`（200）；已開帳回 `account`：`balance`（`as_of` 當下已生效的現金）、`projected_balance`（含未來生效的事件）、`scheduled_count`、`opening_effective_at`（期初切點）、`version` |
+| `POST /cash/account` | 開帳：`amount`、`effective_at`（切點）、`reason`、`evidence`。回 `{account, event, replayed, settlement_gaps}`；`settlement_gaps` 是切點之後、缺待交割的有效成交 ID |
+| `GET /cash/events?portfolio_id=&limit=` | 現金明細，新到舊（預設 50、上限 500）；`scheduled=true` 是還沒生效的預定事件 |
+| `POST /cash/events` | 入金 `DEPOSIT`、出金 `WITHDRAWAL`（金額收正數、依類型定號）、差額更正 `CORRECTION`（帶正負的非零差額）：`event_type`、`amount`、`effective_at`、`effective_seq`（同時次序，預設 0）、選填 `expected_version`、`reason`、`evidence`、`ref_event_id` |
+| `GET /cash/preview?portfolio_id=&side=&shares=&price=&fee=&tax=&settle_date=` | 成交試算（唯讀）：同一個讀取快照、同一個 `as_of` 算出現在餘額、預定流出、待付、這筆應付與保守差額（`conservative = balance − scheduled_outflow − pending_pay − this_payable`）；預定流入、待收、這筆應收另列、⛔ 不計入。期限是 `settle_date` 台北日終；沒給時 `no_deadline=true`、所有預定流出與待付都扣 |
+| `GET /settlements?portfolio_id=&status=` | 待交割清單（`PENDING`／`SETTLED`／`CANCELLED`），每筆附原成交（`trade`：標的、方向、股數、單價、費稅、成交時間、金額）；已確認但現金事件還沒生效的 `cash_effective=false` |
+| `GET /settlements/gaps?portfolio_id=` | 切點之後、缺待交割的有效 BUY／SELL（未開帳回空） |
+| `GET /settlements/opening-candidates?portfolio_id=&symbol=&from=` | 期初待交割候選：切點之前、沒有待交割列、未撤銷的 BUY／SELL；`from` 預設切點前 14 天 |
+| `POST /settlements/:id/confirm` | 交割確認：`expected_version`、`effective_at`、`effective_seq`、`reason`、`evidence`。回 `{account, event, settlement, replayed}`（200） |
+| `POST /trades/:event_id/settlement` | 補建待交割（缺口成交與期初待交割共用）：`expected_settle_date`、選填 `currency`。新寫入 201、重送 200；他鍵補建同一成交回 `SETTLEMENT_EXISTS` |
+| `POST /trades/:event_id/cancel` | 撤銷未交割成交：`reason`、`expected_settlement_version`（缺口成交忽略）。回 `{position, settlement, cancel_event_id, replayed}`（200） |
+
+### 冪等鍵與操作的建立時間
+
+* 所有帳務寫入（成交、ADJUSTMENT、開帳、入出金與更正、交割確認、補建、撤銷）都**必填** `idempotency_key`（`[A-Za-z0-9_-]`，1～64 字元）
+  與 `operation_created_at`（客戶端建立這筆操作的時間，重送時原樣送出；⛔ 不算進內容指紋）。
+* 每個 portfolio 的鍵登記在 `ledger_requests`（一把鍵一列，成功與拒絕都記、⛔ 不分端點）。同鍵同內容重送回原結果（成功回 200 與
+  `replayed:true`；拒絕回原本的 `code`、細節與 `write_outcome`）；同鍵換端點或換內容回 `IDEMPOTENCY_CONFLICT`、⛔ 不寫入任何紀錄。
+  一把鍵被拒絕就是最終結果，補足條件後要用新鍵。
+* 寫入一律先鎖 portfolio，再查登記表，之後才判時間與業務規則。找不到既有結果時：`operation_created_at` 早於伺服器現在 330 天以上回
+  `OPERATION_EXPIRED`，晚於伺服器現在 1 天以上回 `INVALID`，兩者都先記下拒絕再回。
+* 交割確認與撤銷另外接受「換鍵、同內容」取回已完成的結果（同一筆待交割已用相同內容交割或撤銷），新鍵也登記成成功；
+  換鍵、不同內容則回 `SETTLEMENT_NOT_PENDING`。
+
+### 錯誤契約
+
+錯誤回應：`{"error": 訊息, "code": 穩定代碼, "details": {...}, "write_outcome": "not_written"}`；`details` 與 `write_outcome` 視情況才有。
+
+| `code` | HTTP | 細節 |
+|---|---|---|
+| `INVALID` | 400 | 格式、精度、時間等輸入錯誤 |
+| `SETTLEMENT_REQUIRED` | 422 | 已開帳、成交在切點之後，卻沒給預計交割日 |
+| `CASH_INSUFFICIENT` | 422 | `currency`、`shortfall`、`earliest_at`（最早不足時點） |
+| `CASH_ORDER_AMBIGUOUS` | 422 | `effective_at`、`effective_seq`（同一時點有多筆、要補同時次序） |
+| `VERSION_CONFLICT` | 409 | 持股、現金帳或待交割的版本不符 |
+| `IDEMPOTENCY_CONFLICT` | 409 | 同鍵換端點或換內容 |
+| `SETTLEMENT_NOT_PENDING` | 409 | 已交割或已撤銷 |
+| `SETTLEMENT_EXISTS` | 409 | `settlement_id`：這筆成交已有的待交割列 |
+| `CASH_ACCOUNT_EXISTS`／`CASH_ACCOUNT_NOT_INITIALIZED` | 409 | — |
+| `OPERATION_EXPIRED` | 409 | 見上 |
+| `NOT_FOUND` | 404 | 待交割或成交不存在（或不屬於這個 portfolio） |
+| `LEDGER_BUSY` | 503 | 等鎖（PostgreSQL `lock_timeout` 5 秒、MySQL `innodb_lock_wait_timeout` 5 秒）、語句（15 秒）或 handler 整體（20 秒）逾時；用原鍵重送 |
+
+`write_outcome: "not_written"` 表示後端保證這次與同鍵的原請求**都沒有寫入**，只在兩種情況帶：store 已持久保存的拒絕（上表除了
+`IDEMPOTENCY_CONFLICT`、`LEDGER_BUSY` 之外的業務錯誤），以及送進 store 前只看請求內容的格式錯誤（`INVALID`）。
+`IDEMPOTENCY_CONFLICT`、`LEDGER_BUSY`、401、403、5xx 一律⛔ 不帶，前端要當成結果未確認、保留原鍵重送。
+`GET /cash/preview` 等讀取端點的格式錯誤回 400 與 `code: INVALID`，⛔ 不帶 `write_outcome`。
+
+前端的做法（凍結請求、跨分頁寫入鎖、只有成功或 `not_written` 才結束一筆）見 `architecture.md` 的「帳務寫入的重送」。
 
 ## Legacy Holdings API（已移除）
 

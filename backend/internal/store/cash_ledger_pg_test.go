@@ -1,6 +1,7 @@
 package store
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -21,6 +22,10 @@ func requireStorePG(t *testing.T) {
 }
 
 // 兩個連線同時用同一個冪等鍵登錄同一筆成交：兩份都成功、一份是重送，拿到同一個成交與待交割 ID。
+func tradeReq(f *ledgerFixture, key string, settle time.Time) TradeRequest {
+	return TradeRequest{IdempotencyKey: key, OperationCreatedAt: f.now, ExpectedSettleDate: &settle}
+}
+
 func TestPostgresConcurrentTradeResend(t *testing.T) {
 	requireStorePG(t)
 	f := newLedgerFixture(t)
@@ -33,7 +38,7 @@ func TestPostgresConcurrentTradeResend(t *testing.T) {
 		if _, err := f.cash.ApplyTrade(f.ctx, f.pid, &PositionTransaction{
 			Symbol: symbol, EventType: PositionEventBuy, OccurredAt: f.at(9 + i),
 			Shares: nullDec("1"), Price: nullDec("10"), Fee: decimal.Zero, Tax: decimal.Zero,
-		}, 0, &TradeSettlementRequest{ExpectedSettleDate: f.at(9 + i).Add(48 * time.Hour), IdempotencyKey: "seed-" + key}); err != nil {
+		}, 0, tradeReq(f, "seed-"+key, f.at(9+i).Add(48*time.Hour))); err != nil {
 			t.Fatal(err)
 		}
 		var wg sync.WaitGroup
@@ -48,7 +53,7 @@ func TestPostgresConcurrentTradeResend(t *testing.T) {
 				results[g], errs[g] = f.cash.ApplyTrade(f.ctx, f.pid, &PositionTransaction{
 					Symbol: symbol, EventType: PositionEventBuy, OccurredAt: f.at(10 + i),
 					Shares: nullDec("1"), Price: nullDec("10"), Fee: decimal.Zero, Tax: decimal.Zero,
-				}, 1, &TradeSettlementRequest{ExpectedSettleDate: f.at(10 + i).Add(48 * time.Hour), IdempotencyKey: key})
+				}, 1, tradeReq(f, key, f.at(10+i).Add(48*time.Hour)))
 			}(g)
 		}
 		close(start)
@@ -87,6 +92,7 @@ func TestPostgresConcurrentOpenAndTrade(t *testing.T) {
 			<-start
 			opened, openErr = f.cash.OpenCashAccount(f.ctx, OpenCashAccountRequest{
 				PortfolioID: pid, Amount: mustDec("1000"), EffectiveAt: f.at(0), IdempotencyKey: "open",
+				OperationCreatedAt: f.now,
 			})
 		}()
 		go func() {
@@ -95,7 +101,7 @@ func TestPostgresConcurrentOpenAndTrade(t *testing.T) {
 			traded, tradeErr = f.cash.ApplyTrade(f.ctx, pid, &PositionTransaction{
 				Symbol: "2330", EventType: PositionEventBuy, OccurredAt: f.at(5),
 				Shares: nullDec("1"), Price: nullDec("10"), Fee: decimal.Zero, Tax: decimal.Zero,
-			}, 0, &TradeSettlementRequest{ExpectedSettleDate: f.at(5).Add(48 * time.Hour), IdempotencyKey: "buy"})
+			}, 0, tradeReq(f, "buy", f.at(5).Add(48*time.Hour)))
 		}()
 		close(start)
 		wg.Wait()
@@ -314,4 +320,310 @@ func TestPostgresBalanceIgnoresEventCommittedAfterAccountRead(t *testing.T) {
 	if after.Balance.String() != "100" || after.ProjectedBalance.String() != "400" || after.ScheduledCount != 1 {
 		t.Fatalf("寫入後：餘額仍是 100、投影 400、預定 1：%+v", after)
 	}
+}
+
+// ── T-098 7.2（v0.16～v0.19）：只在 PostgreSQL 跑的並行驗證 ──────────────────────────
+
+func (f *ledgerFixture) depositTo(pid uint64, amount string, min int, key string) (*CashLedgerResult, error) {
+	return f.cash.RecordCashEvent(f.ctx, CashEventRequest{PortfolioID: pid, EventType: CashEventDeposit,
+		Amount: mustDec(amount), EffectiveAt: f.at(min), IdempotencyKey: key, Reason: "test", OperationCreatedAt: f.now})
+}
+
+// A 逾時但仍在途、B 同鍵先被拒、補入金後 A 才進入寫入交易：A 回原拒絕、出金⛔ 沒有發生。
+func TestPostgresLedgerRejectedWhileInFlight(t *testing.T) {
+	requireStorePG(t)
+	f := newLedgerFixture(t)
+	f.open("100")
+	slow := NewCashLedgerRepo(f.cash.(*positionRepo).db).(*positionRepo)
+	slow.now = func() time.Time { return f.now }
+	entered, release := make(chan struct{}), make(chan struct{})
+	slow.hooks.beforeLock = func(string) { close(entered); <-release }
+	var aErr error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, aErr = slow.RecordCashEvent(f.ctx, CashEventRequest{PortfolioID: f.pid, EventType: CashEventWithdrawal,
+			Amount: mustDec("150"), EffectiveAt: f.at(10), IdempotencyKey: "w", Reason: "test", OperationCreatedAt: f.now})
+	}()
+	<-entered
+	_, err := f.withdrawal("150", 10, "w", f.now)
+	asRejected(t, err, LedgerCodeCashInsufficient, false)
+	if _, err := f.cashEvent(CashEventDeposit, "100", 5, 0, "d"); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	<-done
+	asRejected(t, aErr, LedgerCodeCashInsufficient, true)
+	if b := f.balance(); b != "200" || f.count(`portfolio_cash_events WHERE event_type='WITHDRAWAL'`) != 0 {
+		t.Fatalf("出金⛔ 不能發生，餘額 %s", b)
+	}
+}
+
+// 查無帳戶時同時開帳：入金與開帳並行，再送同鍵——結果一致，⛔ 不會一邊回 not_written、一邊入帳。
+func TestPostgresLedgerMissingAccountRace(t *testing.T) {
+	requireStorePG(t)
+	f := newLedgerFixture(t)
+	rejected, written := 0, 0
+	for i := 0; i < 20; i++ {
+		pid := uint64(300 + i)
+		createTestPortfolio(t, f.pos, pid)
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		var openErr, depErr error
+		var dep *CashLedgerResult
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, openErr = f.cash.OpenCashAccount(f.ctx, OpenCashAccountRequest{PortfolioID: pid, Amount: mustDec("10"),
+				EffectiveAt: f.at(0), IdempotencyKey: "open", OperationCreatedAt: f.now})
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			dep, depErr = f.depositTo(pid, "5", 5, "dep")
+		}()
+		close(start)
+		wg.Wait()
+		if openErr != nil {
+			t.Fatal(openErr)
+		}
+		again, againErr := f.depositTo(pid, "5", 5, "dep")
+		var n int
+		if err := f.cash.(*positionRepo).db.Get(&n, f.cash.(*positionRepo).db.Rebind(
+			`SELECT COUNT(*) FROM portfolio_cash_events WHERE portfolio_id=? AND event_type='DEPOSIT'`), pid); err != nil {
+			t.Fatal(err)
+		}
+		switch {
+		case depErr != nil:
+			asRejected(t, depErr, LedgerCodeAccountMissing, false)
+			asRejected(t, againErr, LedgerCodeAccountMissing, true)
+			if n != 0 {
+				t.Fatalf("第 %d 輪：入金被拒卻有 %d 筆入金", i, n)
+			}
+			rejected++
+		default:
+			if againErr != nil || !again.Replayed || again.Event.ID != dep.Event.ID || n != 1 {
+				t.Fatalf("第 %d 輪：入金成功後重送要回原結果：%+v %v（入金 %d 筆）", i, again, againErr, n)
+			}
+			written++
+		}
+	}
+	t.Logf("入金先到（記下未開帳）%d 輪、開帳先到（入金成功）%d 輪", rejected, written)
+}
+
+// 查無待交割／成交時同時建立：交割確認指向下一個待交割 ID、撤銷指向下一個成交 ID，同時有成交建立它們。
+func TestPostgresLedgerMissingRowRace(t *testing.T) {
+	requireStorePG(t)
+	f := newLedgerFixture(t)
+	db := f.cash.(*positionRepo).db
+	outcomes := map[string]int{}
+	for i := 0; i < 15; i++ {
+		pid := uint64(400 + i)
+		createTestPortfolio(t, f.pos, pid)
+		if _, err := f.cash.OpenCashAccount(f.ctx, OpenCashAccountRequest{PortfolioID: pid, Amount: mustDec("1000"),
+			EffectiveAt: f.at(0), IdempotencyKey: "open", OperationCreatedAt: f.now}); err != nil {
+			t.Fatal(err)
+		}
+		var nextSettlement, nextTrade uint64
+		if err := db.Get(&nextSettlement, `SELECT COALESCE(MAX(id),0)+1 FROM position_trade_settlements`); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Get(&nextTrade, `SELECT COALESCE(MAX(id),0)+1 FROM position_transactions`); err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		var trade *TradeResult
+		var tradeErr, confErr, cancelErr error
+		var conf *CashLedgerResult
+		var cancel *CancelTradeResult
+		confReq := ConfirmSettlementRequest{PortfolioID: pid, SettlementID: nextSettlement, ExpectedVersion: 1,
+			EffectiveAt: f.at(20), IdempotencyKey: "conf", OperationCreatedAt: f.now}
+		cancelReq := CancelTradeRequest{PortfolioID: pid, TradeEventID: nextTrade, Reason: "x", ExpectedSettlementVersion: 1,
+			IdempotencyKey: "cancel", OperationCreatedAt: f.now}
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			<-start
+			trade, tradeErr = f.cash.ApplyTrade(f.ctx, pid, &PositionTransaction{Symbol: "2330", EventType: PositionEventBuy,
+				OccurredAt: f.at(10), Shares: nullDec("1"), Price: nullDec("100")}, 0, tradeReq(f, "buy", f.at(10).Add(48*time.Hour)))
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			conf, confErr = f.cash.ConfirmSettlement(f.ctx, confReq)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			cancel, cancelErr = f.cash.CancelTrade(f.ctx, cancelReq)
+		}()
+		close(start)
+		wg.Wait()
+		if tradeErr != nil {
+			t.Fatal(tradeErr)
+		}
+		if trade.Settlement.ID != nextSettlement || trade.Event.ID != nextTrade {
+			t.Fatalf("第 %d 輪：預測的 ID 不符（待交割 %d／%d、成交 %d／%d）", i, trade.Settlement.ID, nextSettlement,
+				trade.Event.ID, nextTrade)
+		}
+		confAgain, confAgainErr := f.cash.ConfirmSettlement(f.ctx, confReq)
+		cancelAgain, cancelAgainErr := f.cash.CancelTrade(f.ctx, cancelReq)
+		// 交割確認：第一次與重送要一致
+		var rej *LedgerRejectedError
+		if confErr == nil {
+			if confAgainErr != nil || !confAgain.Replayed || confAgain.Event.ID != conf.Event.ID {
+				t.Fatalf("第 %d 輪：交割成功後重送要回原結果：%v", i, confAgainErr)
+			}
+			outcomes["confirm-ok"]++
+		} else if errors.As(confErr, &rej) {
+			again := asRejected(t, confAgainErr, rej.Code, true)
+			_ = again
+			outcomes["confirm-"+rej.Code]++
+		} else {
+			t.Fatalf("第 %d 輪：交割確認回非預期錯誤 %v", i, confErr)
+		}
+		if cancelErr == nil {
+			if cancelAgainErr != nil || !cancelAgain.Replayed || cancelAgain.CancelEvent != cancel.CancelEvent {
+				t.Fatalf("第 %d 輪：撤銷成功後重送要回原結果：%v", i, cancelAgainErr)
+			}
+			outcomes["cancel-ok"]++
+		} else if errors.As(cancelErr, &rej) {
+			asRejected(t, cancelAgainErr, rej.Code, true)
+			outcomes["cancel-"+rej.Code]++
+		} else {
+			t.Fatalf("第 %d 輪：撤銷回非預期錯誤 %v", i, cancelErr)
+		}
+		// 帳一致：交割與撤銷⛔ 不會同時成功；現金事件只在交割成功時有一筆
+		var settlements, cancels int
+		if err := db.Get(&settlements, db.Rebind(`SELECT COUNT(*) FROM portfolio_cash_events WHERE portfolio_id=? AND event_type='SETTLEMENT'`), pid); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Get(&cancels, db.Rebind(`SELECT COUNT(*) FROM position_transactions WHERE portfolio_id=? AND event_type='TRADE_CANCELLED'`), pid); err != nil {
+			t.Fatal(err)
+		}
+		if (confErr == nil) != (settlements == 1) || (cancelErr == nil) != (cancels == 1) || settlements+cancels > 1 {
+			t.Fatalf("第 %d 輪：交割 %d 筆、撤銷 %d 筆，與回應不一致（%v／%v）", i, settlements, cancels, confErr, cancelErr)
+		}
+	}
+	t.Logf("結果分布：%v", outcomes)
+}
+
+// 同 portfolio 的交割確認、撤銷、入金並行：⛔ 不死結；同一筆的交割與撤銷只有一個成功。
+func TestPostgresLedgerNoDeadlock(t *testing.T) {
+	requireStorePG(t)
+	f := newLedgerFixture(t)
+	f.open("100000")
+	for i := 0; i < 15; i++ {
+		base := 10 + i*10
+		var version int64
+		if pos, err := f.pos.Get(f.ctx, f.pid, "2330"); err == nil {
+			version = pos.Version // 前幾輪的撤銷也會推進持股版本
+		}
+		b1, err := f.trade(PositionEventBuy, "1", "10", "0", "0", base, version, fmt.Sprintf("b1-%d", i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		b2, err := f.trade(PositionEventBuy, "1", "10", "0", "0", base+1, version+1, fmt.Sprintf("b2-%d", i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		errs := make([]error, 5)
+		run := func(k int, fn func() error) {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				errs[k] = fn()
+			}()
+		}
+		run(0, func() error { _, err := f.confirm(b1.Settlement, base+5, 0, fmt.Sprintf("c1-%d", i)); return err })
+		run(1, func() error {
+			_, err := f.cash.CancelTrade(f.ctx, CancelTradeRequest{PortfolioID: f.pid, TradeEventID: b2.Event.ID, Reason: "x",
+				ExpectedSettlementVersion: b2.Settlement.Version, IdempotencyKey: fmt.Sprintf("x2-%d", i), OperationCreatedAt: f.now})
+			return err
+		})
+		run(2, func() error {
+			_, err := f.cashEvent(CashEventDeposit, "1", base+2, 0, fmt.Sprintf("d-%d", i))
+			return err
+		})
+		// 同一筆（b1）的交割與撤銷互搶
+		run(3, func() error {
+			_, err := f.cash.CancelTrade(f.ctx, CancelTradeRequest{PortfolioID: f.pid, TradeEventID: b1.Event.ID, Reason: "x",
+				ExpectedSettlementVersion: b1.Settlement.Version, IdempotencyKey: fmt.Sprintf("x1-%d", i), OperationCreatedAt: f.now})
+			return err
+		})
+		run(4, func() error {
+			_, err := f.cashEvent(CashEventDeposit, "1", base+3, 0, fmt.Sprintf("e-%d", i))
+			return err
+		})
+		close(start)
+		wg.Wait()
+		for _, k := range []int{1, 2, 4} {
+			if errs[k] != nil {
+				t.Fatalf("第 %d 輪：第 %d 個操作失敗 %v", i, k, errs[k])
+			}
+		}
+		if (errs[0] == nil) == (errs[3] == nil) {
+			t.Fatalf("第 %d 輪：同一筆的交割與撤銷要剛好一個成功：%v／%v", i, errs[0], errs[3])
+		}
+		for _, err := range []error{errs[0], errs[3]} {
+			if err != nil {
+				var rej *LedgerRejectedError
+				if !errors.As(err, &rej) || (rej.Code != LedgerCodeNotPending && rej.Code != LedgerCodeVersionConflict) {
+					t.Fatalf("第 %d 輪：輸的那一個要是持久拒絕（已交割／已撤銷或版本衝突），得到 %v", i, err)
+				}
+			}
+		}
+	}
+}
+
+// 逾時上限（v0.17）：另一個交易佔住 portfolio 的鎖時，寫入在 5 秒左右回 LEDGER_BUSY、⛔ 沒有留下資料；
+// 鎖釋放後用原鍵重送成功；其他 portfolio 的寫入⛔ 不受影響。
+func TestPostgresLedgerBusyTimeout(t *testing.T) {
+	requireStorePG(t)
+	f := newLedgerFixture(t)
+	f.open("100")
+	other := createTestPortfolio(t, f.pos, 900)
+	db := f.cash.(*positionRepo).db
+	holder, err := db.Beginx()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := holder.Exec(`SELECT id FROM portfolios WHERE id=$1 FOR UPDATE`, f.pid); err != nil {
+		t.Fatal(err)
+	}
+	began := time.Now()
+	_, err = f.cashEvent(CashEventDeposit, "10", 5, 0, "busy")
+	elapsed := time.Since(began)
+	if code, _, _ := LedgerErrorCode(err); code != LedgerCodeBusy || !errors.Is(err, ErrLedgerBusy) {
+		t.Fatalf("等鎖逾時要回 LEDGER_BUSY，得到 %v", err)
+	}
+	var rej *LedgerRejectedError
+	if errors.As(err, &rej) {
+		t.Fatalf("LEDGER_BUSY ⛔ 不能是持久拒絕")
+	}
+	if elapsed < 4*time.Second || elapsed > 10*time.Second {
+		t.Fatalf("逾時要在 5 秒左右，實際 %v", elapsed)
+	}
+	if _, err := f.cash.OpenCashAccount(f.ctx, OpenCashAccountRequest{PortfolioID: other, Amount: mustDec("1"),
+		EffectiveAt: f.at(0), IdempotencyKey: "open-other", OperationCreatedAt: f.now}); err != nil {
+		t.Fatalf("其他 portfolio ⛔ 不受影響：%v", err)
+	}
+	if err := holder.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.count(`ledger_requests WHERE idempotency_key='busy'`); n != 0 {
+		t.Fatalf("逾時⛔ 不能留下登記，得到 %d", n)
+	}
+	if r, err := f.cashEvent(CashEventDeposit, "10", 5, 0, "busy"); err != nil || r.Replayed {
+		t.Fatalf("鎖釋放後原鍵重送要成功寫入：%+v %v", r, err)
+	}
+	if b := f.balance(); b != "110" {
+		t.Fatalf("只入帳一次，餘額 %s", b)
+	}
+	t.Logf("等鎖逾時 %v", elapsed)
 }

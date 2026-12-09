@@ -52,3 +52,24 @@ describe('apiFetch', () => {
     expect(vi.mocked(authLogout)).toHaveBeenCalledOnce()
   })
 })
+
+describe('apiFetch 帳務錯誤細節（T-098 7.2）', () => {
+  it('帶出 code、details 與 write_outcome', async () => {
+    mockFetchOnce({ ok: false, status: 422, json: async () => ({
+      error: 'cash insufficient', code: 'CASH_INSUFFICIENT',
+      details: { currency: 'TWD', shortfall: '900', earliest_at: '2026-12-07T02:00:00Z' }, write_outcome: 'not_written',
+    }) })
+    await expect(apiFetch('/cash/events', { method: 'POST' })).rejects.toMatchObject({
+      status: 422, code: 'CASH_INSUFFICIENT', writeOutcome: 'not_written',
+      details: { currency: 'TWD', shortfall: '900', earliest_at: '2026-12-07T02:00:00Z' },
+    })
+  })
+
+  it('沒有 write_outcome 或值不認得 → writeOutcome 是 undefined', async () => {
+    mockFetchOnce({ ok: false, status: 409, json: async () => ({ error: 'x', code: 'IDEMPOTENCY_CONFLICT', write_outcome: 'maybe' }) })
+    const err = (await apiFetch('/x').catch((e) => e)) as ApiError
+    expect(err).toBeInstanceOf(ApiError)
+    expect(err.code).toBe('IDEMPOTENCY_CONFLICT')
+    expect(err.writeOutcome).toBeUndefined()
+  })
+})

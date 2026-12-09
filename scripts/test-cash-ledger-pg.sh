@@ -5,6 +5,8 @@
 #   - 同鍵成交並行重送回同一筆成交與待交割（FOR UPDATE 的序列化）
 #   - 開帳與成交並行時，成交要嘛建了待交割、要嘛列在開帳的缺口
 #   - 一個帳戶 5 萬筆事件時讀寫的耗時（數字記進計畫書）
+#   - 7.2：拒絕的終態（在途請求晚到）、查無帳戶／待交割／成交時同時建立、同 portfolio 並行不死結、
+#     等鎖逾時回 LEDGER_BUSY（TestLedger 開頭的通用案例也在 PostgreSQL 跑一次）
 #
 # ⛔ 不連 dev 或 live 的資料庫。每次執行都用自己的 project、網路、volume（名稱帶執行序號），⛔ 不發布 port；
 # 收尾只清理這一次建立的資源。做法與記憶體的取捨同 test-bouncereplay-pg.sh。
@@ -164,5 +166,5 @@ docker run --rm \
   -v "$BIN_DIR":/out:ro \
   "$RUN_IMAGE" \
   /out/store-pg.test -test.v -test.count=1 \
-  -test.run '^(TestPosition|TestApplyPosition|TestCash|TestTrade|TestCancelPendingTrade|TestSettlement|TestFuture|TestOpenAccount|TestPostgres)'
+  -test.run '^(TestPosition|TestApplyPosition|TestCash|TestTrade|TestCancelPendingTrade|TestSettlement|TestFuture|TestOpenAccount|TestLedger|TestPostgres)'
 echo "==> [4/4] 持股帳與現金帳的 PostgreSQL 測試通過"

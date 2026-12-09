@@ -16,6 +16,9 @@
     mdhm, pickSummaryPlan, shortDate, tradePlanStatus, type TradeAnalysisOutcome,
   } from '../lib/utils/tradePlanStatus'
   import { formatLedgerDecimal, ledgerSign, parseLedgerDecimal, type LedgerDecimalResult } from '../lib/utils/decimal'
+  import { getCashAccount, ledgerCodeLabel, previewTrade, type TradePreview, type TradeWriteResult } from '../lib/api/ledger'
+  import { describeUnconfirmed, ledgerOps, opsChanged, UNSUPPORTED_MESSAGE, type FrozenOp, type LedgerOutcome } from '../lib/ledgerOps'
+  import { formatTaipei, isBefore, isDateInput, taipeiInputToRFC3339, taipeiNowInput } from '../lib/utils/ledgerTime'
 
   // ── T-089 D5：請求鏈固定選擇 ─────────────────────────────────
   // 每條請求鏈（載入：持倉 → 流水 → 歷史；分析；買賣與更正）在開始時取一份「選擇」（投組 id＋代號）與遞增的序號，
@@ -40,6 +43,13 @@
   let writtenSeqByKey: Record<string, number | undefined> = {}
   let positionsSeq = 0
 
+  // ── T-098 7.2：現金帳狀態、試算、凍結操作 ─────────────────────
+  // 每個 portfolio 的開帳狀態與期初切點（決定預計交割日是否必填）；讀不到時當成未知（⛔ 不猜）
+  let cashByPortfolio: Record<number, { initialized: boolean; cutoff: string | null } | undefined> = {}
+  let previewByKey: Record<string, TradePreview | undefined> = {}
+  let noticeByKey: Record<string, string | undefined> = {}
+  const ledgerWritable = ledgerOps.supported()
+
   let portfolios: Portfolio[] = []
   let portfoliosLoaded = false
   let creatingPortfolio = false
@@ -55,8 +65,9 @@
   let viewing: TradePlan | null = null // 使用者從分析歷史點選的那一筆
 
   let eventType: 'BUY' | 'SELL' = 'BUY'
-  const emptyTrade = () => ({ shares: '', price: '', fee: '0', tax: '0', note: '' })
-  const emptyAdjustment = () => ({ shares: '', avgCost: '', reason: '' })
+  // 成交時間在打開表單時就填入「現在」（台北時間、到秒），成為內容的一部分（T-098 7.2）
+  const emptyTrade = () => ({ shares: '', price: '', fee: '0', tax: '0', note: '', occurredAt: taipeiNowInput(), settleDate: '' })
+  const emptyAdjustment = () => ({ shares: '', avgCost: '', reason: '', occurredAt: taipeiNowInput() })
   let trade = emptyTrade()
   let adjustment = emptyAdjustment()
 
@@ -71,6 +82,17 @@
   $: curError = curKey ? [actionErrorByKey[curKey], loadErrorByKey[curKey]].filter(Boolean).join('；') : ''
   $: curOutcome = curKey ? outcomeByKey[curKey] ?? null : null
   $: loading = curKey !== '' && loadingKey === curKey
+  $: curNotice = curKey ? noticeByKey[curKey] : undefined
+  $: curPreview = curKey ? previewByKey[curKey] : undefined
+  $: cash = sel ? cashByPortfolio[sel.portfolioID] : undefined
+  $: occurredRFC = taipeiInputToRFC3339(trade.occurredAt)
+  // 預計交割日：已開帳且成交時間不早於切點 → 必填；早於切點 → 停用；未開帳 → 不適用（跟 API 同一條件）
+  $: settleMode = !cash?.initialized ? 'off'
+    : occurredRFC && cash.cutoff && isBefore(occurredRFC, cash.cutoff) ? 'before' : 'required'
+  $: $opsChanged, tradePending = sel && ledgerWritable ? ledgerOps.findScope(sel.portfolioID, `trade:${sel.symbol}`) : null
+  $: $opsChanged, adjustPending = sel && ledgerWritable ? ledgerOps.findScope(sel.portfolioID, `adjust:${sel.symbol}`) : null
+  let tradePending: FrozenOp | null = null
+  let adjustPending: FrozenOp | null = null
   $: summaryPlan = pickSummaryPlan(analyses)
   $: shownPlan = viewing ?? summaryPlan
   $: status = sel && !loading
@@ -94,7 +116,7 @@
 
   onMount(async () => {
     await loadPortfolioOptions()
-    await loadPositions()
+    await Promise.all([loadPositions(), loadCash($selectedPortfolioID)])
     // T-089 D4：從觀察清單按「計畫」進來時帶入那一檔，自動載入持倉與分析歷史（只讀、⛔ 不自動分析，Q1）
     const preset = $selectedSymbol.trim().toUpperCase()
     // 開頁期間使用者已經自己選了別檔時⛔ 不覆蓋（review 2026-11-26 [P2]）
@@ -116,6 +138,15 @@
       pageError = err instanceof ApiError ? err.message : '載入 Portfolio 失敗'
     } finally {
       portfoliosLoaded = true
+    }
+  }
+
+  async function loadCash(portfolioID: number) {
+    if (portfolioID <= 0) return
+    const res = await getCashAccount(portfolioID).catch(() => null)
+    cashByPortfolio = {
+      ...cashByPortfolio,
+      [portfolioID]: res ? { initialized: res.initialized, cutoff: res.account?.opening_effective_at ?? null } : undefined,
     }
   }
 
@@ -154,7 +185,7 @@
     const symbol = sel?.symbol ?? symbolInput.trim().toUpperCase()
     // 投組切換立即確定選擇（review 2026-11-26 [P2]）：⛔ 不等持倉清單回來才選，否則期間使用者選的別檔會被跳回
     const loading = symbol ? select(symbol) : (switchTo(null), Promise.resolve())
-    await Promise.all([loading, loadPositions()])
+    await Promise.all([loading, loadPositions(), loadCash(nextID)])
   }
 
   function changePortfolioFromEvent(event: Event) {
@@ -174,7 +205,7 @@
       selectedPortfolioID.set(created.id)
       // 建立後直接回到原本那一檔（同樣立即確定選擇，再等持倉清單）
       const symbol = symbolInput.trim().toUpperCase()
-      await Promise.all([symbol ? select(symbol) : Promise.resolve(), loadPositions()])
+      await Promise.all([symbol ? select(symbol) : Promise.resolve(), loadPositions(), loadCash(created.id)])
     } catch (err) {
       pageError = err instanceof ApiError ? err.message : '建立 Portfolio 失敗'
     } finally {
@@ -216,7 +247,7 @@
       analyses = hist.analyses
       dataStatus = hist.data_status
       viewing = null
-      adjustment = { shares: String(pos.shares), avgCost: String(pos.avg_cost), reason: '' }
+      adjustment = { shares: String(pos.shares), avgCost: String(pos.avg_cost), reason: '', occurredAt: taipeiNowInput() }
       setLoadError(k, undefined)
     } catch (err) {
       if (!isCurrent(s) || latestLoadSeq[k] !== mySeq) return
@@ -256,6 +287,92 @@
     if (isCurrent(s)) await load(s)
   }
 
+  // 寫入結果的共同處置（T-098 7.2「前端的重送規則」）：只有已寫入或確定未寫入會結束這筆；其他保持未確認、
+  // 表單鎖定、只能用原內容重送。結果記在發出請求的那個鍵，選擇換掉時⛔ 不顯示在別檔。
+  async function settleWrite(s: Selection, label: string, out: LedgerOutcome<TradeWriteResult>, onOk: () => void) {
+    const k = keyOf(s)
+    switch (out.kind) {
+      case 'ok': {
+        markWritten(k)
+        const st = out.data?.settlement
+        const settleText = st ? `；${st.direction === 'PAY' ? '待付' : '待收'} ${dec(st.amount)}，預計 ${st.expected_settle_date.slice(5, 10)} 交割` : ''
+        noticeByKey = { ...noticeByKey, [k]: out.replayed ? `${label}：沿用原成交${settleText}` : `${label}已寫入${settleText}` }
+        if (isCurrent(s)) {
+          onOk()
+          await load(s)
+          await loadPositions()
+        }
+        return
+      }
+      case 'rejected': {
+        const code = out.error.code && out.error.code !== 'INVALID' ? `${ledgerCodeLabel[out.error.code] ?? out.error.code}；` : ''
+        setError(k, `${label}失敗：${code}${out.error.message}`)
+        if (out.error.code === 'VERSION_CONFLICT' && isCurrent(s)) await load(s)
+        return
+      }
+      case 'unconfirmed':
+        setError(k, `${label}${describeUnconfirmed(out.reason, out.error)}`)
+        return
+      case 'pending_exists':
+        setError(k, `有一筆未確認的${label}（${out.op.label}），請先用原內容重送`)
+        return
+      case 'storage_failed':
+        setError(k, '無法保存請求（瀏覽器儲存空間不可用），未送出')
+        return
+      case 'unsupported':
+        setError(k, UNSUPPORTED_MESSAGE)
+        return
+      case 'gone':
+        if (isCurrent(s)) await load(s)
+        return
+    }
+  }
+
+  async function runPreview(s: Selection, input: { side: 'BUY' | 'SELL'; shares: string; price: string; fee: string; tax: string; settle_date?: string }) {
+    if (!cashByPortfolio[s.portfolioID]?.initialized) return
+    const k = keyOf(s)
+    let res: TradePreview | undefined
+    try {
+      res = (await previewTrade(s.portfolioID, input)) ?? undefined
+    } catch {
+      res = undefined // 試算失敗⛔ 不擋送出
+    }
+    previewByKey = { ...previewByKey, [k]: res }
+  }
+
+  // 成交與更正共用的前置檢查；回傳 null 時錯誤已記在這個鍵
+  function tradeInput(k: string) {
+    const fields = ledgerFields(k, {
+      股數: parseLedgerDecimal(trade.shares),
+      價格: parseLedgerDecimal(trade.price),
+      手續費: parseLedgerDecimal(trade.fee, { fallback: '0' }),
+      交易稅: parseLedgerDecimal(trade.tax, { fallback: '0' }),
+    })
+    if (!fields) return null
+    if (!occurredRFC) {
+      setError(k, '成交時間格式不正確')
+      return null
+    }
+    let settleDate: string | undefined
+    if (settleMode === 'required') {
+      if (!isDateInput(trade.settleDate)) {
+        setError(k, '現金帳已開帳：切點之後的成交要填預計交割日（YYYY-MM-DD）')
+        return null
+      }
+      settleDate = trade.settleDate.trim()
+    }
+    return { fields, occurredAt: occurredRFC, settleDate }
+  }
+
+  async function previewCurrent() {
+    if (!sel) return
+    const k = keyOf(sel)
+    const parsed = tradeInput(k)
+    if (!parsed) return
+    setError(k, undefined)
+    await runPreview(sel, { side: eventType, shares: parsed.fields.股數, price: parsed.fields.價格, fee: parsed.fields.手續費, tax: parsed.fields.交易稅, settle_date: parsed.settleDate })
+  }
+
   async function saveTrade() {
     if (!sel || !current) return
     if (!canWritePortfolio) {
@@ -265,14 +382,10 @@
     const s = sel
     const k = keyOf(s)
     if (busyByKey[k]) return
+    const parsed = tradeInput(k)
+    if (!parsed) return
+    const { fields } = parsed
     // expected_version 用這份選擇當時的持倉版本
-    const fields = ledgerFields(k, {
-      股數: parseLedgerDecimal(trade.shares),
-      價格: parseLedgerDecimal(trade.price),
-      手續費: parseLedgerDecimal(trade.fee, { fallback: '0' }),
-      交易稅: parseLedgerDecimal(trade.tax, { fallback: '0' }),
-    })
-    if (!fields) return
     const input = {
       portfolio_id: s.portfolioID,
       event_type: eventType,
@@ -280,23 +393,20 @@
       price: fields.價格,
       fee: fields.手續費,
       tax: fields.交易稅,
+      occurred_at: parsed.occurredAt,
+      ...(parsed.settleDate ? { expected_settle_date: parsed.settleDate } : {}),
       expected_version: current.version,
       note: trade.note.trim(),
     }
     const label = eventType === 'BUY' ? '買進' : '賣出'
     setBusy(k, 'writing')
     setError(k, undefined)
+    noticeByKey = { ...noticeByKey, [k]: undefined }
     try {
-      await addPositionTransaction(s.symbol, input)
-      markWritten(k)
-      if (isCurrent(s)) {
-        trade = emptyTrade()
-        await load(s)
-        await loadPositions()
-      }
-    } catch (err) {
-      // 選擇已經換掉時⛔ 不顯示在別檔；錯誤記在發出請求的那個鍵，回到那個鍵才看得到
-      setError(k, `${label}寫入失敗：${err instanceof ApiError ? err.message : '交易寫入失敗'}`)
+      // 送出前試算（只提示、⛔ 不擋送出）
+      await runPreview(s, { side: eventType, shares: input.shares, price: input.price, fee: input.fee, tax: input.tax, settle_date: parsed.settleDate })
+      const out = await addPositionTransaction(s.symbol, input)
+      await settleWrite(s, label, out, () => { trade = emptyTrade() })
     } finally {
       setBusy(k, undefined)
     }
@@ -320,24 +430,41 @@
       更正後AVG: parseLedgerDecimal(adjustment.avgCost, { fallback: '0' }),
     })
     if (!fields) return
+    const occurredAt = taipeiInputToRFC3339(adjustment.occurredAt)
+    if (!occurredAt) {
+      setError(k, '更正時間格式不正確')
+      return
+    }
     const input = {
       portfolio_id: s.portfolioID,
       target_shares: fields.更正後股數,
       target_avg_cost: fields.更正後AVG,
       expected_version: current.version,
       reason: adjustment.reason.trim(),
+      occurred_at: occurredAt,
     }
     setBusy(k, 'writing')
     setError(k, undefined)
+    noticeByKey = { ...noticeByKey, [k]: undefined }
     try {
-      await adjustPosition(s.symbol, input)
-      markWritten(k)
-      if (isCurrent(s)) {
-        await load(s)
-        await loadPositions()
-      }
-    } catch (err) {
-      setError(k, `更正失敗：${err instanceof ApiError ? err.message : '更正失敗'}`)
+      const out = await adjustPosition(s.symbol, input)
+      await settleWrite(s, '更正', out, () => {})
+    } finally {
+      setBusy(k, undefined)
+    }
+  }
+
+  // 用原內容與原鍵重送未確認的成交或更正
+  async function resendPending(op: FrozenOp, label: string) {
+    if (!sel) return
+    const s = sel
+    const k = keyOf(s)
+    if (busyByKey[k]) return
+    setBusy(k, 'writing')
+    setError(k, undefined)
+    try {
+      const out = await ledgerOps.resend<TradeWriteResult>(op.key, op.portfolioID)
+      await settleWrite(s, label, out, () => { if (label !== '更正') trade = emptyTrade() })
     } finally {
       setBusy(k, undefined)
     }
@@ -389,6 +516,8 @@
     <h1 class="text-white font-semibold">交易分析</h1>
     {#if pageError}<p class="text-rise text-sm">{pageError}</p>{/if}
     {#if curError}<p class="text-rise text-sm" data-testid="plan-error">{curError}</p>{/if}
+    {#if curNotice}<p class="text-green-300 text-sm" data-testid="trade-notice">{curNotice}</p>{/if}
+    {#if !ledgerWritable}<p class="text-yellow-300 text-xs" data-testid="ledger-unsupported">{UNSUPPORTED_MESSAGE}；成交與更正的寫入已停用。</p>{/if}
 
     <div class="bg-panel border border-border rounded-xl p-4 space-y-3">
       <div class="flex gap-3 flex-wrap">
@@ -505,8 +634,43 @@
           <input bind:value={trade.fee} type="text" inputmode="decimal" placeholder="手續費" class="bg-surface border border-border rounded px-2 py-2 text-white" />
           <input bind:value={trade.tax} type="text" inputmode="decimal" placeholder="交易稅" class="bg-surface border border-border rounded px-2 py-2 text-white" />
           <input bind:value={trade.note} placeholder="備註" data-testid="trade-note" class="bg-surface border border-border rounded px-2 py-2 text-white" />
+          <input bind:value={trade.occurredAt} type="datetime-local" step="1" data-testid="trade-occurred" title="成交時間（台北）" class="col-span-2 bg-surface border border-border rounded px-2 py-2 text-white" />
+          {#if settleMode !== 'off'}
+            <input bind:value={trade.settleDate} placeholder="預計交割日 YYYY-MM-DD" data-testid="trade-settle-date" disabled={settleMode === 'before'}
+              class="col-span-2 bg-surface border border-border rounded px-2 py-2 text-white disabled:opacity-50" />
+          {/if}
         </div>
-        <button class="w-full bg-indigo-600 text-white rounded py-2 disabled:opacity-50" data-testid="save-trade" disabled={!!curBusy || !current || !canWritePortfolio} on:click={saveTrade}>寫入不可變交易</button>
+        {#if settleMode === 'before'}
+          <p class="text-xs text-muted" data-testid="settle-before-cutoff">切點之前的成交不建待交割（需要時到帳務頁「期初待交割」登錄）。</p>
+        {:else if settleMode === 'required'}
+          <p class="text-xs text-muted">現金帳已開帳：預計交割日必填，成交會同時建立待交割。</p>
+        {:else if cash && !cash.initialized}
+          <p class="text-xs text-muted">現金帳未開帳：成交只寫持股。</p>
+        {/if}
+        {#if curPreview}
+          <div class="border border-border rounded p-2 text-xs space-y-1" data-testid="trade-preview">
+            <p class="text-muted">試算（{curPreview.no_deadline ? '未填預計交割日：所有預定流出與待付都扣' : `至 ${curPreview.settle_date} 台北日終`}）</p>
+            <p class="text-white">現在餘額 {dec(curPreview.balance)} − 預定流出 {dec(curPreview.scheduled_outflow)}（{curPreview.scheduled_outflow_count} 筆）− 待付 {dec(curPreview.pending_pay)}（{curPreview.pending_pay_count} 筆）− 這筆應付 {dec(curPreview.this_payable)}</p>
+            <p class={ledgerSign(curPreview.conservative) < 0 ? 'text-rise' : 'text-green-300'} data-testid="preview-conservative">
+              保守差額 {dec(curPreview.conservative)}{ledgerSign(curPreview.conservative) < 0 ? '（可能不足，只提示、⛔ 不擋送出）' : ''}
+            </p>
+            <p class="text-muted">另列：預定流入 {dec(curPreview.scheduled_inflow)}、待收 {dec(curPreview.pending_receive)}、這筆應收 {dec(curPreview.this_receivable)}（⛔ 不計入）</p>
+          </div>
+        {/if}
+        {#if tradePending}
+          <div class="border border-yellow-700/60 rounded p-2 text-xs space-y-1" data-testid="trade-pending">
+            <p class="text-yellow-300">未確認的成交：{tradePending.label}（建立 {formatTaipei(tradePending.createdAt)}）</p>
+            <p class="text-muted">結果還沒確定，只能用原內容重送；拿到明確結果後才能做新的成交。</p>
+            <button class="w-full bg-indigo-600 text-white rounded py-1 disabled:opacity-50" data-testid="resend-trade"
+              disabled={!!curBusy} on:click={() => tradePending && resendPending(tradePending, '成交')}>用原內容重送</button>
+          </div>
+        {/if}
+        <div class="flex gap-2">
+          <button class="flex-1 border border-border text-muted rounded py-2 disabled:opacity-50" data-testid="preview-trade"
+            disabled={!!curBusy || !current || !cash?.initialized} on:click={previewCurrent}>試算</button>
+          <button class="flex-[2] bg-indigo-600 text-white rounded py-2 disabled:opacity-50" data-testid="save-trade"
+            disabled={!!curBusy || !current || !canWritePortfolio || !ledgerWritable || !!tradePending} on:click={saveTrade}>寫入不可變交易</button>
+        </div>
       </div>
 
       <div class="bg-panel border border-border rounded-xl p-4 space-y-2">
@@ -514,7 +678,16 @@
         <input bind:value={adjustment.shares} type="text" inputmode="decimal" placeholder="更正後股數" data-testid="adjust-shares" class="w-full bg-surface border border-border rounded px-2 py-2 text-white" />
         <input bind:value={adjustment.avgCost} type="text" inputmode="decimal" placeholder="更正後 AVG" data-testid="adjust-avg" class="w-full bg-surface border border-border rounded px-2 py-2 text-white" />
         <input bind:value={adjustment.reason} placeholder="必填：更正原因" data-testid="adjust-reason" class="w-full bg-surface border border-border rounded px-2 py-2 text-white" />
-        <button class="w-full border border-yellow-700 text-yellow-300 rounded py-2 disabled:opacity-50" data-testid="save-adjustment" disabled={!!curBusy || !current || !canWritePortfolio} on:click={saveAdjustment}>新增更正事件</button>
+        <input bind:value={adjustment.occurredAt} type="datetime-local" step="1" data-testid="adjust-occurred" title="更正時間（台北）" class="w-full bg-surface border border-border rounded px-2 py-2 text-white" />
+        {#if adjustPending}
+          <div class="border border-yellow-700/60 rounded p-2 text-xs space-y-1" data-testid="adjust-pending">
+            <p class="text-yellow-300">未確認的更正：{adjustPending.label}（建立 {formatTaipei(adjustPending.createdAt)}）</p>
+            <button class="w-full bg-indigo-600 text-white rounded py-1 disabled:opacity-50" data-testid="resend-adjust"
+              disabled={!!curBusy} on:click={() => adjustPending && resendPending(adjustPending, '更正')}>用原內容重送</button>
+          </div>
+        {/if}
+        <button class="w-full border border-yellow-700 text-yellow-300 rounded py-2 disabled:opacity-50" data-testid="save-adjustment"
+          disabled={!!curBusy || !current || !canWritePortfolio || !ledgerWritable || !!adjustPending} on:click={saveAdjustment}>新增更正事件</button>
       </div>
     </div>
 
@@ -610,9 +783,18 @@
         <h2 class="text-white text-sm font-semibold mb-3">不可變交易流水</h2>
         <div class="space-y-2 max-h-80 overflow-auto">
           {#each transactions as tx}
-            <div class="border border-border rounded p-2 text-xs flex justify-between">
-              <span class="text-white">{tx.event_type} {dec(tx.shares ?? tx.target_shares)} @ {dec(tx.price ?? tx.target_avg_cost)}</span>
-              <span class="text-muted">{dt(tx.occurred_at)}</span>
+            <div class="border border-border rounded p-2 text-xs space-y-1 {tx.cancelled_by_event_id ? 'opacity-60' : ''}" data-testid="tx-row">
+              <div class="flex justify-between">
+                {#if tx.event_type === 'TRADE_CANCELLED'}
+                  <span class="text-yellow-300">撤銷 #{tx.cancels_event_id}{tx.note ? `：${tx.note}` : ''}</span>
+                {:else}
+                  <span class="text-white {tx.cancelled_by_event_id ? 'line-through' : ''}">#{tx.id} {tx.event_type} {dec(tx.shares ?? tx.target_shares)} @ {dec(tx.price ?? tx.target_avg_cost)}</span>
+                {/if}
+                <span class="text-muted">{dt(tx.occurred_at)}</span>
+              </div>
+              {#if tx.cancelled_by_event_id}
+                <p class="text-rise" data-testid="tx-cancelled">已撤銷（{tx.cancelled_at ? dt(tx.cancelled_at) : '—'}）{tx.cancel_reason ? `：${tx.cancel_reason}` : ''}</p>
+              {/if}
             </div>
           {/each}
         </div>

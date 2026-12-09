@@ -15,15 +15,15 @@ import (
 
 // T-098 現金與資金異動帳本（store 層）。規格見 docs/plans/t098-portfolio-cash-ledger.md。
 //
-// 鎖順序（避免死結）：
+// 鎖順序（避免死結；T-098 7.2 v0.18 起所有帳務寫入先鎖 portfolios，見 ledger_requests.go）：
 //   - 成交：portfolios → positions → 讀 portfolio_cash_accounts（⛔ 不鎖）→ 寫 position_trade_settlements
 //   - 補建待交割：portfolios → 寫 position_trade_settlements
 //   - 開帳：portfolios → 寫 portfolio_cash_accounts
-//   - 撤銷：position_trade_settlements → positions
-//   - 交割：position_trade_settlements → portfolio_cash_accounts
-//   - 入出金／更正：portfolio_cash_accounts
-// portfolios 那一列是成交與開帳的同步點：現金帳那一列還沒建立時也鎖得到，成交才⛔ 不會在開帳並行時漏建待交割。
-// 撤銷、交割、入出金⛔ 不碰 portfolios，跟成交不會互等。
+//   - 撤銷：portfolios → position_trade_settlements → positions
+//   - 交割：portfolios → position_trade_settlements → portfolio_cash_accounts
+//   - 入出金／更正：portfolios → portfolio_cash_accounts
+// portfolios 那一列是所有帳務寫入的同步點：現金帳、待交割那一列還沒建立時也鎖得到，「查無此列並登記拒絕」
+// 與「建立這一列」一定一前一後；成交也⛔ 不會在開帳並行時漏建待交割。
 // SQLite 沒有 FOR UPDATE；正式程式的 SQLite pool 只有一條連線（寫入本來就排隊），另靠版本守衛的
 // UPDATE（RowsAffected==0 → 衝突）與唯一鍵維持正確。
 //
@@ -158,6 +158,8 @@ type TradeSettlement struct {
 	// 估值時跟 PENDING 一樣算應收／應付）。讀取時算、⛔ 不存 DB。
 	CashEffectiveAt *time.Time `db:"-" json:"cash_effective_at"`
 	CashEffective   bool       `db:"-" json:"cash_effective"`
+	// Trade：原成交的內容（標的、方向、股數、單價、費稅、成交時間）。讀取時補、⛔ 不存 DB（T-098 7.2）。
+	Trade *SettlementTrade `db:"-" json:"trade,omitempty"`
 }
 
 const cashAccountColumns = `id,portfolio_id,currency,projected_balance,version,last_event_id,opening_effective_at,
@@ -170,19 +172,36 @@ const settlementColumns = `id,portfolio_id,trade_event_id,currency,direction,amo
 	cash_event_id,cancel_event_id,cancel_request_hash,cancelled_by_user_id,idempotency_key,request_hash,
 	created_by_user_id,version,created_at,updated_at`
 
-// TradeSettlementRequest：成交登錄時建立待交割的輸入。預計交割日由使用者依券商資料輸入。
+// TradeSettlementRequest：為既有成交補建待交割的輸入（缺口與期初待交割）。預計交割日由使用者依券商資料輸入。
 type TradeSettlementRequest struct {
 	Currency           string
 	ExpectedSettleDate time.Time
 	IdempotencyKey     string
 	ActorUserID        uint64
+	OperationCreatedAt time.Time
+}
+
+// TradeRequest：登錄持股事件（BUY／SELL／ADJUSTMENT 等）的帳務欄位。冪等鍵一律必填（v0.18）。
+// ExpectedSettleDate：現金帳已開、且成交時間不早於期初切點時必填；其他情況忽略。
+type TradeRequest struct {
+	IdempotencyKey     string
+	OperationCreatedAt time.Time
+	ActorUserID        uint64
+	Currency           string
+	ExpectedSettleDate *time.Time
 }
 
 type TradeResult struct {
-	Position   *Position        `json:"position"`
-	Settlement *TradeSettlement `json:"settlement"`
+	Event      *PositionTransaction `json:"event"`
+	Position   *Position            `json:"position"`
+	Settlement *TradeSettlement     `json:"settlement"`
 	// Replayed：同一冪等鍵、同內容的重送，回傳的是既有結果，這次⛔ 沒有寫入。
 	Replayed bool `json:"replayed"`
+}
+
+type CreateSettlementResult struct {
+	Settlement *TradeSettlement `json:"settlement"`
+	Replayed   bool             `json:"replayed"`
 }
 
 type CancelTradeRequest struct {
@@ -192,6 +211,8 @@ type CancelTradeRequest struct {
 	// ExpectedSettlementVersion：待交割列的預期版本。缺待交割列的錯登成交（重升版盤點）忽略此值。
 	ExpectedSettlementVersion int64
 	ActorUserID               uint64
+	IdempotencyKey            string
+	OperationCreatedAt        time.Time
 }
 
 type CancelTradeResult struct {
@@ -210,6 +231,8 @@ type OpenCashAccountRequest struct {
 	IdempotencyKey string
 	Reason         string
 	Evidence       string
+	// OperationCreatedAt：前端建立這筆操作的時間（見 LedgerMeta）。
+	OperationCreatedAt time.Time
 }
 
 type CashEventRequest struct {
@@ -226,6 +249,8 @@ type CashEventRequest struct {
 	Reason          string
 	Evidence        string
 	RefEventID      uint64
+	// OperationCreatedAt：前端建立這筆操作的時間（見 LedgerMeta）。
+	OperationCreatedAt time.Time
 }
 
 type ConfirmSettlementRequest struct {
@@ -238,6 +263,8 @@ type ConfirmSettlementRequest struct {
 	IdempotencyKey  string
 	Reason          string
 	Evidence        string
+	// OperationCreatedAt：前端建立這筆操作的時間（見 LedgerMeta）。
+	OperationCreatedAt time.Time
 }
 
 type CashLedgerResult struct {
@@ -253,11 +280,14 @@ type CashLedgerResult struct {
 // CashLedgerRepo 是現金帳、待交割與撤銷的 store 介面。跟 PositionRepo 同一個實作，
 // 成交與待交割才能在同一個 transaction 寫入。
 type CashLedgerRepo interface {
-	ApplyTrade(ctx context.Context, portfolioID uint64, event *PositionTransaction, expectedVersion int64, settle *TradeSettlementRequest) (*TradeResult, error)
+	ApplyTrade(ctx context.Context, portfolioID uint64, event *PositionTransaction, expectedVersion int64, req TradeRequest) (*TradeResult, error)
 	CancelTrade(ctx context.Context, req CancelTradeRequest) (*CancelTradeResult, error)
-	CreateSettlementForTrade(ctx context.Context, portfolioID, tradeEventID uint64, req TradeSettlementRequest) (*TradeSettlement, error)
+	CreateSettlementForTrade(ctx context.Context, portfolioID, tradeEventID uint64, req TradeSettlementRequest) (*CreateSettlementResult, error)
 	GetSettlement(ctx context.Context, portfolioID, id uint64) (*TradeSettlement, error)
 	ListSettlements(ctx context.Context, portfolioID uint64, status string) ([]TradeSettlement, error)
+	ListSettlementGaps(ctx context.Context, portfolioID uint64) ([]SettlementTrade, error)
+	ListOpeningCandidates(ctx context.Context, portfolioID uint64, symbol string, from *time.Time) (*OpeningCandidates, error)
+	PreviewTrade(ctx context.Context, portfolioID uint64, req TradePreviewRequest) (*TradePreview, error)
 	ConfirmSettlement(ctx context.Context, req ConfirmSettlementRequest) (*CashLedgerResult, error)
 	GetCashAccount(ctx context.Context, portfolioID uint64, currency string) (*CashAccount, error)
 	ListCashEvents(ctx context.Context, portfolioID uint64, currency string, limit int) ([]CashEvent, error)
@@ -316,138 +346,6 @@ func settlementFor(event *PositionTransaction) (string, decimal.Decimal, error) 
 func tradeRequestHash(event *PositionTransaction, currency string, settleDate time.Time) string {
 	return ledgerRequestHash("TRADE", event.PortfolioID, event.Symbol, event.EventType, event.OccurredAt,
 		event.Shares, event.Price, event.Fee, event.Tax, event.Note, currency, ledgerDate(settleDate).Format("2006-01-02"))
-}
-
-func normalizeSettlementRequest(req *TradeSettlementRequest) error {
-	currency, err := normalizeCurrency(req.Currency)
-	if err != nil {
-		return err
-	}
-	req.Currency = currency
-	if req.ExpectedSettleDate.IsZero() {
-		return fmt.Errorf("%w: expected settle date is required", ErrSettlementRequired)
-	}
-	req.ExpectedSettleDate = ledgerDate(req.ExpectedSettleDate)
-	if err := checkIdempotencyKey(req.IdempotencyKey); err != nil {
-		return fmt.Errorf("%w: %v", ErrSettlementRequired, err)
-	}
-	return nil
-}
-
-// ApplyTrade 寫入一筆持股事件；若該 portfolio／幣別已初始化現金帳、且成交在期初切點（含）之後，
-// 同一事務建立待交割（必須提供 settle）。現金帳尚未初始化時照舊只寫持股帳、⛔ 不建待交割。
-// 帶 settle 的重送：同冪等鍵同內容回傳既有結果，同鍵異內容回 ErrLedgerIdempotencyConflict。
-//
-// 順序：鎖 portfolio（跟開帳共用的同步點）→ 判冪等 → 鎖持股、檢查版本 → 讀現金帳決定要不要建待交割。
-// 冪等在序列化之後才判：並行的同鍵重送，後到的那份會看到先到那份已提交的結果，回原成交，
-// ⛔ 不會因為版本已被先到那份推進而回版本衝突。萬一仍撞到冪等鍵的唯一鍵（例如 SQLite 的外部 writer），
-// 整筆重試一次，重試會走到上面的重送判定。
-func (r *positionRepo) ApplyTrade(ctx context.Context, portfolioID uint64, event *PositionTransaction, expectedVersion int64, settle *TradeSettlementRequest) (*TradeResult, error) {
-	if err := requirePortfolioID(portfolioID); err != nil {
-		return nil, err
-	}
-	original := *event
-	res, err := r.applyTradeOnce(ctx, portfolioID, event, expectedVersion, settle)
-	if err != nil && settle != nil && isUniqueViolation(err) {
-		*event = original
-		return r.applyTradeOnce(ctx, portfolioID, event, expectedVersion, settle)
-	}
-	return res, err
-}
-
-func (r *positionRepo) applyTradeOnce(ctx context.Context, portfolioID uint64, event *PositionTransaction, expectedVersion int64, settle *TradeSettlementRequest) (*TradeResult, error) {
-	event.PortfolioID = portfolioID
-	event.OccurredAt = ledgerTime(event.OccurredAt)
-	if err := validateNewPositionEvent(event); err != nil {
-		return nil, err
-	}
-	isTrade := event.EventType == PositionEventBuy || event.EventType == PositionEventSell
-	currency := CashCurrencyTWD
-	var hash string
-	if settle != nil {
-		if err := normalizeSettlementRequest(settle); err != nil {
-			return nil, err
-		}
-		currency = settle.Currency
-		hash = tradeRequestHash(event, currency, settle.ExpectedSettleDate)
-	}
-	tx, err := r.db.BeginTxx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-
-	// ⚠️ 鎖 portfolio 必須是事務裡的第一個查詢：MySQL（REPEATABLE READ）的快照在第一個一般讀取時才建立，
-	// 排在鎖之後，下面的冪等查詢才看得到先到那份已提交的列。
-	if err := r.lockPortfolio(ctx, tx, portfolioID); err != nil {
-		return nil, err
-	}
-	if settle != nil {
-		existing, err := r.getSettlementByKey(ctx, tx, portfolioID, settle.IdempotencyKey)
-		if err != nil {
-			return nil, err
-		}
-		if existing != nil {
-			if existing.RequestHash != hash {
-				return nil, ErrLedgerIdempotencyConflict
-			}
-			pos, err := r.getPositionTx(ctx, tx, portfolioID, event.Symbol)
-			if err != nil {
-				return nil, err
-			}
-			return &TradeResult{Position: pos, Settlement: existing, Replayed: true}, nil
-		}
-	}
-
-	current, existed, err := r.lockPosition(ctx, tx, portfolioID, event.Symbol)
-	if err != nil {
-		return nil, err
-	}
-	if current.Version != expectedVersion {
-		return nil, ErrPositionVersionConflict
-	}
-	needSettlement := false
-	if isTrade {
-		account, err := r.getCashAccountTx(ctx, tx, portfolioID, currency, false)
-		if err != nil {
-			return nil, err
-		}
-		needSettlement = account != nil && !event.OccurredAt.Before(account.OpeningEffectiveAt)
-	}
-	if needSettlement && settle == nil {
-		return nil, ErrSettlementRequired
-	}
-	eventID, err := r.insertEvent(ctx, tx, event)
-	if err != nil {
-		return nil, err
-	}
-	event.ID = eventID
-	next, err := r.replayPosition(ctx, tx, portfolioID, event.Symbol)
-	if err != nil {
-		return nil, err
-	}
-	next.Version = current.Version + 1
-	next.LastEventID = eventID
-	if err := r.upsertPosition(ctx, tx, &next, existed, expectedVersion); err != nil {
-		return nil, err
-	}
-	result := &TradeResult{}
-	if needSettlement {
-		s, err := r.insertSettlement(ctx, tx, event, *settle, hash, SettlementPending)
-		if err != nil {
-			return nil, err
-		}
-		result.Settlement = s
-	}
-	pos, err := r.getPositionTx(ctx, tx, portfolioID, event.Symbol)
-	if err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	result.Position = pos
-	return result, nil
 }
 
 func (r *positionRepo) insertSettlement(ctx context.Context, tx *sqlx.Tx, trade *PositionTransaction, req TradeSettlementRequest, hash, status string) (*TradeSettlement, error) {
@@ -535,200 +433,6 @@ func (r *positionRepo) tradeCancelledTx(ctx context.Context, tx *sqlx.Tx, tradeE
 	return n > 0, err
 }
 
-// CreateSettlementForTrade 為既有成交補建待交割：啟用時切點前成交、切點後才交割的期初待交割，
-// 以及重升版盤點中舊版寫出、缺待交割的有效成交（T-098 第三節第 4、6 點）。
-func (r *positionRepo) CreateSettlementForTrade(ctx context.Context, portfolioID, tradeEventID uint64, req TradeSettlementRequest) (*TradeSettlement, error) {
-	if err := requirePortfolioID(portfolioID); err != nil {
-		return nil, err
-	}
-	if err := normalizeSettlementRequest(&req); err != nil {
-		return nil, err
-	}
-	tx, err := r.db.BeginTxx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-	if err := r.lockPortfolio(ctx, tx, portfolioID); err != nil {
-		return nil, err
-	}
-	trade, err := r.getTradeEventTx(ctx, tx, portfolioID, tradeEventID)
-	if err != nil {
-		return nil, err
-	}
-	hash := tradeRequestHash(trade, req.Currency, req.ExpectedSettleDate)
-	existing, err := r.getSettlementByKey(ctx, tx, portfolioID, req.IdempotencyKey)
-	if err != nil {
-		return nil, err
-	}
-	if existing != nil {
-		if existing.RequestHash != hash || existing.TradeEventID != tradeEventID {
-			return nil, ErrLedgerIdempotencyConflict
-		}
-		return existing, nil
-	}
-	if s, err := r.getSettlementByTradeTx(ctx, tx, portfolioID, tradeEventID, false); err != nil {
-		return nil, err
-	} else if s != nil {
-		return nil, ErrSettlementExists
-	}
-	if cancelled, err := r.tradeCancelledTx(ctx, tx, tradeEventID); err != nil {
-		return nil, err
-	} else if cancelled {
-		return nil, fmt.Errorf("%w: trade %d is cancelled", ErrSettlementNotPending, tradeEventID)
-	}
-	account, err := r.getCashAccountTx(ctx, tx, portfolioID, req.Currency, false)
-	if err != nil {
-		return nil, err
-	}
-	if account == nil {
-		return nil, ErrCashAccountNotFound
-	}
-	s, err := r.insertSettlement(ctx, tx, trade, req, hash, SettlementPending)
-	if err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return s, nil
-}
-
-// CancelTrade 撤銷一筆未交割的 BUY／SELL：追加 TRADE_CANCELLED、重放持股、待交割標為已撤銷，同一事務提交。
-// 識別鍵是原成交 ID：同理由重送回傳原結果，不同理由回 ErrLedgerIdempotencyConflict；已交割回
-// ErrSettlementNotPending。重放後若後續賣出超賣，整筆退回（錯誤帶第一筆受影響的事件 ID）。
-// 現金帳已初始化、成交在切點之後卻缺待交割列（舊版寫出的錯登成交），同一事務補建一列已撤銷的對應列。
-func (r *positionRepo) CancelTrade(ctx context.Context, req CancelTradeRequest) (*CancelTradeResult, error) {
-	if err := requirePortfolioID(req.PortfolioID); err != nil {
-		return nil, err
-	}
-	req.Reason = strings.TrimSpace(req.Reason)
-	if req.Reason == "" {
-		return nil, fmt.Errorf("%w: cancel reason is required", ErrPositionInvalidEvent)
-	}
-	hash := ledgerRequestHash("CANCEL", req.PortfolioID, req.TradeEventID, req.Reason)
-	tx, err := r.db.BeginTxx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-
-	s, err := r.getSettlementByTradeTx(ctx, tx, req.PortfolioID, req.TradeEventID, true)
-	if err != nil {
-		return nil, err
-	}
-	trade, err := r.getTradeEventTx(ctx, tx, req.PortfolioID, req.TradeEventID)
-	if err != nil {
-		return nil, err
-	}
-	if s != nil {
-		switch s.Status {
-		case SettlementCancelled:
-			if !s.CancelRequestHash.Valid || s.CancelRequestHash.String != hash {
-				return nil, ErrLedgerIdempotencyConflict
-			}
-			pos, err := r.getPositionTx(ctx, tx, req.PortfolioID, trade.Symbol)
-			if err != nil {
-				return nil, err
-			}
-			return &CancelTradeResult{Position: pos, Settlement: s, CancelEvent: uint64(s.CancelEventID.Int64), Replayed: true}, nil
-		case SettlementSettled:
-			return nil, fmt.Errorf("%w: trade %d is already settled", ErrSettlementNotPending, req.TradeEventID)
-		}
-		if s.Version != req.ExpectedSettlementVersion {
-			return nil, ErrSettlementVersionConflict
-		}
-	} else {
-		account, err := r.getCashAccountTx(ctx, tx, req.PortfolioID, CashCurrencyTWD, false)
-		if err != nil {
-			return nil, err
-		}
-		if account == nil || trade.OccurredAt.Before(account.OpeningEffectiveAt) {
-			return nil, fmt.Errorf("%w: trade %d has no pending settlement", ErrSettlementNotFound, req.TradeEventID)
-		}
-	}
-	if cancelled, err := r.tradeCancelledTx(ctx, tx, req.TradeEventID); err != nil {
-		return nil, err
-	} else if cancelled {
-		return nil, ErrLedgerIdempotencyConflict
-	}
-
-	current, existed, err := r.lockPosition(ctx, tx, req.PortfolioID, trade.Symbol)
-	if err != nil {
-		return nil, err
-	}
-	if !existed {
-		return nil, fmt.Errorf("%w: position projection missing for %s", ErrPositionInvalidEvent, trade.Symbol)
-	}
-	cancelEvent := &PositionTransaction{
-		PortfolioID: req.PortfolioID, Symbol: trade.Symbol, EventType: PositionEventTradeCancelled,
-		OccurredAt: r.clock(), Note: req.Reason,
-		CancelsEventID: NewNullInt64(int64(req.TradeEventID)),
-	}
-	cancelID, err := r.insertEvent(ctx, tx, cancelEvent)
-	if err != nil {
-		return nil, err
-	}
-	next, err := r.replayPosition(ctx, tx, req.PortfolioID, trade.Symbol)
-	if err != nil {
-		return nil, err
-	}
-	next.Version = current.Version + 1
-	next.LastEventID = cancelID
-	if err := r.upsertPosition(ctx, tx, &next, true, current.Version); err != nil {
-		return nil, err
-	}
-	var settlementID uint64
-	if s != nil {
-		res, err := tx.ExecContext(ctx, tx.Rebind(`UPDATE position_trade_settlements
-				SET status=?, cancel_event_id=?, cancel_request_hash=?, cancelled_by_user_id=?,
-				    version=version+1, updated_at=CURRENT_TIMESTAMP
-				WHERE id=? AND version=? AND status=?`),
-			SettlementCancelled, cancelID, hash, nullUserID(req.ActorUserID), s.ID, s.Version, SettlementPending)
-		if err != nil {
-			return nil, err
-		}
-		if n, err := res.RowsAffected(); err != nil {
-			return nil, err
-		} else if n == 0 {
-			return nil, ErrSettlementVersionConflict
-		}
-		settlementID = s.ID
-	} else {
-		gap := TradeSettlementRequest{
-			Currency: CashCurrencyTWD, ExpectedSettleDate: ledgerDate(trade.OccurredAt),
-			IdempotencyKey: fmt.Sprintf("cancel-gap:%d", trade.ID), ActorUserID: req.ActorUserID,
-		}
-		direction, amount, err := settlementFor(trade)
-		if err != nil {
-			return nil, err
-		}
-		settlementID, err = insertReturningID(ctx, tx, r.driver, `INSERT INTO position_trade_settlements
-				(portfolio_id,trade_event_id,currency,direction,amount,expected_settle_date,status,
-				 cancel_event_id,cancel_request_hash,cancelled_by_user_id,
-				 idempotency_key,request_hash,created_by_user_id,version)
-				VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,1)`,
-			req.PortfolioID, trade.ID, gap.Currency, direction, amount, gap.ExpectedSettleDate, SettlementCancelled,
-			cancelID, hash, nullUserID(req.ActorUserID),
-			gap.IdempotencyKey, tradeRequestHash(trade, gap.Currency, gap.ExpectedSettleDate), nullUserID(req.ActorUserID))
-		if err != nil {
-			return nil, err
-		}
-	}
-	settlement, err := r.getSettlementTx(ctx, tx, req.PortfolioID, settlementID, false)
-	if err != nil {
-		return nil, err
-	}
-	pos, err := r.getPositionTx(ctx, tx, req.PortfolioID, trade.Symbol)
-	if err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return &CancelTradeResult{Position: pos, Settlement: settlement, CancelEvent: cancelID}, nil
-}
-
 func (r *positionRepo) GetSettlement(ctx context.Context, portfolioID, id uint64) (*TradeSettlement, error) {
 	if err := requirePortfolioID(portfolioID); err != nil {
 		return nil, err
@@ -771,7 +475,7 @@ func (r *positionRepo) ListSettlements(ctx context.Context, portfolioID uint64, 
 	return rows, nil
 }
 
-// decorateSettlements 補上已確認交割的現金生效時間，以及 now 當下是否已生效。
+// decorateSettlements 補上已確認交割的現金生效時間、now 當下是否已生效，以及原成交的內容。
 func (r *positionRepo) decorateSettlements(ctx context.Context, q sqlx.QueryerContext, rows []TradeSettlement, now time.Time) error {
 	index := map[int64][]int{}
 	var ids []int64
@@ -807,7 +511,7 @@ func (r *positionRepo) decorateSettlements(ctx context.Context, q sqlx.QueryerCo
 		}
 		ids = ids[n:]
 	}
-	return nil
+	return r.decorateSettlementTrades(ctx, q, rows)
 }
 
 func (r *positionRepo) getCashAccountTx(ctx context.Context, tx *sqlx.Tx, portfolioID uint64, currency string, lock bool) (*CashAccount, error) {
@@ -1159,86 +863,6 @@ func validateCashText(reason, evidence string) error {
 	return nil
 }
 
-// OpenCashAccount 初始化 portfolio／幣別的現金帳：每組一次，允許確認為零，保存對帳切點與操作者。
-func (r *positionRepo) OpenCashAccount(ctx context.Context, req OpenCashAccountRequest) (*CashLedgerResult, error) {
-	if err := requirePortfolioID(req.PortfolioID); err != nil {
-		return nil, err
-	}
-	currency, err := normalizeCurrency(req.Currency)
-	if err != nil {
-		return nil, err
-	}
-	if err := checkLedgerDecimal("amount", req.Amount); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrCashInvalidEvent, err)
-	}
-	if req.Amount.IsNegative() {
-		return nil, fmt.Errorf("%w: opening amount must be >= 0", ErrCashInvalidEvent)
-	}
-	if req.EffectiveAt.IsZero() {
-		return nil, fmt.Errorf("%w: opening effective time is required", ErrCashInvalidEvent)
-	}
-	if err := checkIdempotencyKey(req.IdempotencyKey); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrCashInvalidEvent, err)
-	}
-	if err := validateCashText(req.Reason, req.Evidence); err != nil {
-		return nil, err
-	}
-	effectiveAt := ledgerTime(req.EffectiveAt)
-	hash := ledgerRequestHash(CashEventOpening, req.PortfolioID, currency, req.Amount, effectiveAt, 0,
-		strings.TrimSpace(req.Reason), strings.TrimSpace(req.Evidence))
-	tx, err := r.db.BeginTxx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-	// 跟成交共用 portfolio 的鎖：開帳提交前，並行的成交會等在這裡，之後讀得到新帳戶、照規則建待交割。
-	if err := r.lockPortfolio(ctx, tx, req.PortfolioID); err != nil {
-		return nil, err
-	}
-	if existing, err := r.getCashAccountTx(ctx, tx, req.PortfolioID, currency, true); err != nil {
-		return nil, err
-	} else if existing != nil {
-		ev, err := r.getCashEventByKeyTx(ctx, tx, existing.ID, req.IdempotencyKey)
-		if err != nil {
-			return nil, err
-		}
-		if ev != nil && ev.EventType == CashEventOpening && ev.RequestHash == hash {
-			if err := r.applyAsOf(ctx, tx, existing, r.clock()); err != nil {
-				return nil, err
-			}
-			return &CashLedgerResult{Account: existing, Event: r.markScheduled(ev, existing.AsOf), Replayed: true}, nil
-		}
-		return nil, ErrCashAccountExists
-	}
-	accountID, err := insertReturningID(ctx, tx, r.driver, `INSERT INTO portfolio_cash_accounts
-			(portfolio_id,currency,projected_balance,version,opening_effective_at,created_by_user_id)
-			VALUES (?,?,0,1,?,?)`, req.PortfolioID, currency, effectiveAt, nullUserID(req.ActorUserID))
-	if err != nil {
-		return nil, err
-	}
-	account := &CashAccount{ID: accountID, PortfolioID: req.PortfolioID, Currency: currency, Version: 1, OpeningEffectiveAt: effectiveAt}
-	event := &CashEvent{
-		EventType: CashEventOpening, Amount: req.Amount, EffectiveAt: effectiveAt,
-		IdempotencyKey: req.IdempotencyKey, RequestHash: hash,
-		Reason: strings.TrimSpace(req.Reason), Evidence: strings.TrimSpace(req.Evidence),
-	}
-	if req.ActorUserID != 0 {
-		event.ActorUserID = NewNullInt64(int64(req.ActorUserID))
-	}
-	updated, saved, err := r.appendCashEvent(ctx, tx, account, event)
-	if err != nil {
-		return nil, err
-	}
-	gaps, err := r.settlementGapsTx(ctx, tx, req.PortfolioID, effectiveAt)
-	if err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return &CashLedgerResult{Account: updated, Event: saved, SettlementGaps: gaps}, nil
-}
-
 // settlementGapsTx 列出 portfolio 在切點（含）之後、缺待交割列且未撤銷的 BUY／SELL 成交 ID。
 // 開帳跟成交共用 portfolio 的鎖：先提交的成交一定出現在這裡，後提交的成交一定讀得到帳戶並建待交割，
 // ⛔ 不會有兩邊都漏掉的成交。SQLite 的時間是字串，切點的比較在 Go 做。
@@ -1266,234 +890,4 @@ func (r *positionRepo) settlementGapsTx(ctx context.Context, tx *sqlx.Tx, portfo
 		}
 	}
 	return ids, nil
-}
-
-// RecordCashEvent 寫入入金、出金或現金差額更正。依實際生效時間入帳，⛔ 不能早於期初切點；
-// 任一受影響的歷史餘額小於零就整筆拒絕。
-func (r *positionRepo) RecordCashEvent(ctx context.Context, req CashEventRequest) (*CashLedgerResult, error) {
-	if err := requirePortfolioID(req.PortfolioID); err != nil {
-		return nil, err
-	}
-	currency, err := normalizeCurrency(req.Currency)
-	if err != nil {
-		return nil, err
-	}
-	if err := checkLedgerDecimal("amount", req.Amount); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrCashInvalidEvent, err)
-	}
-	reason, evidence := strings.TrimSpace(req.Reason), strings.TrimSpace(req.Evidence)
-	var signed decimal.Decimal
-	switch req.EventType {
-	case CashEventDeposit, CashEventWithdrawal:
-		if !req.Amount.IsPositive() {
-			return nil, fmt.Errorf("%w: %s amount must be positive", ErrCashInvalidEvent, req.EventType)
-		}
-		signed = req.Amount
-		if req.EventType == CashEventWithdrawal {
-			signed = req.Amount.Neg()
-		}
-	case CashEventCorrection:
-		if req.Amount.IsZero() {
-			return nil, fmt.Errorf("%w: correction amount must be non-zero", ErrCashInvalidEvent)
-		}
-		if reason == "" {
-			return nil, fmt.Errorf("%w: correction reason is required", ErrCashInvalidEvent)
-		}
-		signed = req.Amount
-	default:
-		return nil, fmt.Errorf("%w: unsupported cash event type %q", ErrCashInvalidEvent, req.EventType)
-	}
-	if req.EffectiveAt.IsZero() {
-		return nil, fmt.Errorf("%w: effective time is required", ErrCashInvalidEvent)
-	}
-	if req.EffectiveSeq < 0 {
-		return nil, fmt.Errorf("%w: effective_seq must be >= 0", ErrCashInvalidEvent)
-	}
-	if err := checkIdempotencyKey(req.IdempotencyKey); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrCashInvalidEvent, err)
-	}
-	if err := validateCashText(reason, evidence); err != nil {
-		return nil, err
-	}
-	effectiveAt := ledgerTime(req.EffectiveAt)
-	hash := ledgerRequestHash(req.EventType, req.PortfolioID, currency, signed, effectiveAt, req.EffectiveSeq,
-		reason, evidence, req.RefEventID)
-	tx, err := r.db.BeginTxx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-	account, err := r.getCashAccountTx(ctx, tx, req.PortfolioID, currency, true)
-	if err != nil {
-		return nil, err
-	}
-	if account == nil {
-		return nil, ErrCashAccountNotFound
-	}
-	if ev, err := r.getCashEventByKeyTx(ctx, tx, account.ID, req.IdempotencyKey); err != nil {
-		return nil, err
-	} else if ev != nil {
-		if ev.RequestHash != hash {
-			return nil, ErrLedgerIdempotencyConflict
-		}
-		if err := r.applyAsOf(ctx, tx, account, r.clock()); err != nil {
-			return nil, err
-		}
-		return &CashLedgerResult{Account: account, Event: r.markScheduled(ev, account.AsOf), Replayed: true}, nil
-	}
-	if req.ExpectedVersion != nil && *req.ExpectedVersion != account.Version {
-		return nil, ErrCashVersionConflict
-	}
-	if effectiveAt.Before(account.OpeningEffectiveAt) {
-		return nil, fmt.Errorf("%w: effective time is before the opening cut-off", ErrCashInvalidEvent)
-	}
-	event := &CashEvent{
-		EventType: req.EventType, Amount: signed, EffectiveAt: effectiveAt, EffectiveSeq: req.EffectiveSeq,
-		IdempotencyKey: req.IdempotencyKey, RequestHash: hash, Reason: reason, Evidence: evidence,
-	}
-	if req.ActorUserID != 0 {
-		event.ActorUserID = NewNullInt64(int64(req.ActorUserID))
-	}
-	if req.RefEventID != 0 {
-		ref, err := r.getCashEventTx(ctx, tx, req.RefEventID)
-		if errors.Is(err, sql.ErrNoRows) || (err == nil && ref.AccountID != account.ID) {
-			return nil, fmt.Errorf("%w: referenced event %d is not in this account", ErrCashInvalidEvent, req.RefEventID)
-		}
-		if err != nil {
-			return nil, err
-		}
-		event.RefEventID = NewNullInt64(int64(req.RefEventID))
-	}
-	updated, saved, err := r.appendCashEvent(ctx, tx, account, event)
-	if err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return &CashLedgerResult{Account: updated, Event: saved}, nil
-}
-
-// ConfirmSettlement 以實際現金生效時間確認交割：買入扣應付、賣出入應收，同一事務寫現金事件、
-// 現金投影與待交割狀態。任一受影響的歷史餘額小於零就拒絕，待交割與持股保留、現金不變。
-// 已交割的再送（同鍵或換鍵）：內容相同回傳既有結果，不同內容拒絕。
-func (r *positionRepo) ConfirmSettlement(ctx context.Context, req ConfirmSettlementRequest) (*CashLedgerResult, error) {
-	if err := requirePortfolioID(req.PortfolioID); err != nil {
-		return nil, err
-	}
-	if req.EffectiveAt.IsZero() {
-		return nil, fmt.Errorf("%w: effective time is required", ErrCashInvalidEvent)
-	}
-	if req.EffectiveSeq < 0 {
-		return nil, fmt.Errorf("%w: effective_seq must be >= 0", ErrCashInvalidEvent)
-	}
-	if err := checkIdempotencyKey(req.IdempotencyKey); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrCashInvalidEvent, err)
-	}
-	reason, evidence := strings.TrimSpace(req.Reason), strings.TrimSpace(req.Evidence)
-	if err := validateCashText(reason, evidence); err != nil {
-		return nil, err
-	}
-	effectiveAt := ledgerTime(req.EffectiveAt)
-	hash := ledgerRequestHash(CashEventSettlement, req.PortfolioID, req.SettlementID, effectiveAt, req.EffectiveSeq, reason, evidence)
-	tx, err := r.db.BeginTxx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-	s, err := r.getSettlementTx(ctx, tx, req.PortfolioID, req.SettlementID, true)
-	if err != nil {
-		return nil, err
-	}
-	if s == nil {
-		return nil, ErrSettlementNotFound
-	}
-	switch s.Status {
-	case SettlementSettled:
-		ev, err := r.getCashEventTx(ctx, tx, uint64(s.CashEventID.Int64))
-		if err != nil {
-			return nil, err
-		}
-		if ev.RequestHash != hash {
-			if ev.IdempotencyKey == req.IdempotencyKey {
-				return nil, ErrLedgerIdempotencyConflict
-			}
-			return nil, fmt.Errorf("%w: settlement %d is already settled", ErrSettlementNotPending, s.ID)
-		}
-		// 重送只鎖了待交割列、沒有帳戶鎖：餘額用單一快照讀（同 GetCashAccount）。
-		now := r.clock()
-		account, err := r.cashAccountAsOf(ctx, tx, req.PortfolioID, s.Currency, now)
-		if err != nil {
-			return nil, err
-		}
-		rows := []TradeSettlement{*s}
-		if err := r.decorateSettlements(ctx, tx, rows, now); err != nil {
-			return nil, err
-		}
-		return &CashLedgerResult{Account: account, Event: r.markScheduled(ev, now), Settlement: &rows[0], Replayed: true}, nil
-	case SettlementCancelled:
-		return nil, fmt.Errorf("%w: settlement %d is cancelled", ErrSettlementNotPending, s.ID)
-	}
-	if s.Version != req.ExpectedVersion {
-		return nil, ErrSettlementVersionConflict
-	}
-	account, err := r.getCashAccountTx(ctx, tx, req.PortfolioID, s.Currency, true)
-	if err != nil {
-		return nil, err
-	}
-	if account == nil {
-		return nil, ErrCashAccountNotFound
-	}
-	if ev, err := r.getCashEventByKeyTx(ctx, tx, account.ID, req.IdempotencyKey); err != nil {
-		return nil, err
-	} else if ev != nil {
-		return nil, ErrLedgerIdempotencyConflict
-	}
-	trade, err := r.getTradeEventTx(ctx, tx, req.PortfolioID, s.TradeEventID)
-	if err != nil {
-		return nil, err
-	}
-	if effectiveAt.Before(account.OpeningEffectiveAt) || effectiveAt.Before(trade.OccurredAt) {
-		return nil, fmt.Errorf("%w: settlement time must not precede the trade or the opening cut-off", ErrCashInvalidEvent)
-	}
-	amount := s.Amount
-	if s.Direction == SettlementPay {
-		amount = amount.Neg()
-	}
-	event := &CashEvent{
-		EventType: CashEventSettlement, Amount: amount, EffectiveAt: effectiveAt, EffectiveSeq: req.EffectiveSeq,
-		IdempotencyKey: req.IdempotencyKey, RequestHash: hash, Reason: reason, Evidence: evidence,
-		SettlementID: NewNullInt64(int64(s.ID)),
-	}
-	if req.ActorUserID != 0 {
-		event.ActorUserID = NewNullInt64(int64(req.ActorUserID))
-	}
-	updated, saved, err := r.appendCashEvent(ctx, tx, account, event)
-	if err != nil {
-		return nil, err
-	}
-	res, err := tx.ExecContext(ctx, tx.Rebind(`UPDATE position_trade_settlements
-			SET status=?, cash_event_id=?, version=version+1, updated_at=CURRENT_TIMESTAMP
-			WHERE id=? AND version=? AND status=?`),
-		SettlementSettled, saved.ID, s.ID, s.Version, SettlementPending)
-	if err != nil {
-		return nil, err
-	}
-	if n, err := res.RowsAffected(); err != nil {
-		return nil, err
-	} else if n == 0 {
-		return nil, ErrSettlementVersionConflict
-	}
-	settled, err := r.getSettlementTx(ctx, tx, req.PortfolioID, s.ID, false)
-	if err != nil {
-		return nil, err
-	}
-	rows := []TradeSettlement{*settled}
-	if err := r.decorateSettlements(ctx, tx, rows, updated.AsOf); err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return &CashLedgerResult{Account: updated, Event: saved, Settlement: &rows[0]}, nil
 }

@@ -11,6 +11,7 @@
   import SRZones from './routes/SRZones.svelte'
   import Chips from './routes/Chips.svelte'
   import Positions from './routes/Positions.svelte'
+  import Ledger from './routes/Ledger.svelte'
 import EvaluationUniverse from './routes/EvaluationUniverse.svelte'
 </script>
 
@@ -29,6 +30,8 @@ import EvaluationUniverse from './routes/EvaluationUniverse.svelte'
     <SRZones />
   {:else if $currentRoute === 'positions'}
     <Positions />
+  {:else if $currentRoute === 'ledger'}
+    <Ledger />
   {:else if $currentRoute === 'chips'}
     <Chips />
   {:else if $currentRoute === 'evaluation-universe'}

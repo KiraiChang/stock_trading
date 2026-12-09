@@ -42,6 +42,7 @@ func (f *ledgerFixture) open(amount string) *CashLedgerResult {
 	f.t.Helper()
 	res, err := f.cash.OpenCashAccount(f.ctx, OpenCashAccountRequest{
 		PortfolioID: f.pid, Amount: mustDec(amount), EffectiveAt: f.at(0), IdempotencyKey: "open-1", Reason: "對帳單",
+		OperationCreatedAt: f.now,
 	})
 	if err != nil {
 		f.t.Fatal(err)
@@ -52,25 +53,29 @@ func (f *ledgerFixture) open(amount string) *CashLedgerResult {
 func (f *ledgerFixture) cashEvent(typ, amount string, min, seq int, key string) (*CashLedgerResult, error) {
 	return f.cash.RecordCashEvent(f.ctx, CashEventRequest{
 		PortfolioID: f.pid, EventType: typ, Amount: mustDec(amount), EffectiveAt: f.at(min), EffectiveSeq: seq,
-		IdempotencyKey: key, Reason: "test",
+		IdempotencyKey: key, Reason: "test", OperationCreatedAt: f.now,
 	})
 }
 
 func (f *ledgerFixture) trade(typ, shares, price, fee, tax string, min int, version int64, key string) (*TradeResult, error) {
-	var settle *TradeSettlementRequest
-	if key != "" {
-		settle = &TradeSettlementRequest{ExpectedSettleDate: f.at(min).Add(48 * time.Hour), IdempotencyKey: key}
+	// key 空字串：自動產生新鍵、⛔ 不給預計交割日；有 key：同時給預計交割日（成交後 2 天）。
+	req := TradeRequest{IdempotencyKey: key, OperationCreatedAt: f.now}
+	if key == "" {
+		req.IdempotencyKey = nextTestKey()
+	} else {
+		d := f.at(min).Add(48 * time.Hour)
+		req.ExpectedSettleDate = &d
 	}
 	return f.cash.ApplyTrade(f.ctx, f.pid, &PositionTransaction{
 		Symbol: "2330", EventType: typ, OccurredAt: f.at(min),
 		Shares: nullDec(shares), Price: nullDec(price), Fee: mustDec(fee), Tax: mustDec(tax),
-	}, version, settle)
+	}, version, req)
 }
 
 func (f *ledgerFixture) confirm(s *TradeSettlement, min, seq int, key string) (*CashLedgerResult, error) {
 	return f.cash.ConfirmSettlement(f.ctx, ConfirmSettlementRequest{
 		PortfolioID: f.pid, SettlementID: s.ID, ExpectedVersion: s.Version,
-		EffectiveAt: f.at(min), EffectiveSeq: seq, IdempotencyKey: key,
+		EffectiveAt: f.at(min), EffectiveSeq: seq, IdempotencyKey: key, OperationCreatedAt: f.now,
 	})
 }
 
@@ -129,7 +134,7 @@ func TestCashAccountOpeningAndIdempotency(t *testing.T) {
 	if _, err := f.cash.GetCashAccount(f.ctx, f.pid, "TWD"); !errors.Is(err, ErrCashAccountNotFound) {
 		t.Fatalf("尚未初始化要回 ErrCashAccountNotFound，得到 %v", err)
 	}
-	if _, err := f.cashEvent(CashEventDeposit, "100", 1, 0, "d1"); !errors.Is(err, ErrCashAccountNotFound) {
+	if _, err := f.cashEvent(CashEventDeposit, "100", 1, 0, "d0"); !errors.Is(err, ErrCashAccountNotFound) {
 		t.Fatalf("未初始化⛔ 不能入金，得到 %v", err)
 	}
 	first := f.open("0")
@@ -141,13 +146,19 @@ func TestCashAccountOpeningAndIdempotency(t *testing.T) {
 		t.Fatalf("同鍵同內容重送要回傳原結果：%+v", again)
 	}
 	_, err := f.cash.OpenCashAccount(f.ctx, OpenCashAccountRequest{
-		PortfolioID: f.pid, Amount: mustDec("5"), EffectiveAt: f.at(0), IdempotencyKey: "open-2",
+		PortfolioID: f.pid, Amount: mustDec("5"), EffectiveAt: f.at(0), IdempotencyKey: "open-2", OperationCreatedAt: f.now,
 	})
 	if !errors.Is(err, ErrCashAccountExists) {
 		t.Fatalf("期初重複要拒絕，得到 %v", err)
 	}
 	if _, err := f.cashEvent(CashEventDeposit, "100", -1, 0, "early"); !errors.Is(err, ErrCashInvalidEvent) {
 		t.Fatalf("早於期初切點要拒絕，得到 %v", err)
+	}
+	// 7.2：被拒的鍵是終態——開帳之後同鍵同內容再送，仍回原本的「未開帳」、⛔ 沒有入金。
+	var rej *LedgerRejectedError
+	if _, err := f.cashEvent(CashEventDeposit, "100", 1, 0, "d0"); !errors.As(err, &rej) || !rej.Replayed ||
+		rej.Code != LedgerCodeAccountMissing {
+		t.Fatalf("被拒的鍵再送要回原拒絕，得到 %v", err)
 	}
 	if _, err := f.cashEvent(CashEventDeposit, "100.5", 1, 0, "d1"); err != nil {
 		t.Fatal(err)
@@ -166,6 +177,7 @@ func TestCashAccountOpeningAndIdempotency(t *testing.T) {
 	}
 	if _, err := f.cash.OpenCashAccount(f.ctx, OpenCashAccountRequest{
 		PortfolioID: f.pid, Currency: "USD", Amount: mustDec("1"), EffectiveAt: f.at(0), IdempotencyKey: "usd",
+		OperationCreatedAt: f.now,
 	}); !errors.Is(err, ErrCashInvalidEvent) {
 		t.Fatalf("首版只收 TWD，得到 %v", err)
 	}
@@ -204,6 +216,7 @@ func TestCashNonNegativeReplay(t *testing.T) {
 	}
 	if _, err := f.cash.RecordCashEvent(f.ctx, CashEventRequest{
 		PortfolioID: f.pid, EventType: CashEventCorrection, Amount: mustDec("1"), EffectiveAt: f.at(50), IdempotencyKey: "c-noreason",
+		OperationCreatedAt: f.now,
 	}); !errors.Is(err, ErrCashInvalidEvent) {
 		t.Fatalf("更正要有理由，得到 %v", err)
 	}
@@ -278,7 +291,13 @@ func TestTradeSettlementFlow(t *testing.T) {
 	if _, err := f.confirm(s, 20, 0, "settle-early"); !errors.Is(err, ErrCashInsufficient) {
 		t.Fatalf("交割時間早於入金要不足（⛔ 不能把入金回填），得到 %v", err)
 	}
-	done, err := f.confirm(s, 60, 0, "settle-1")
+	// 7.2：settle-1 已被拒（終態），補入金後同鍵再送仍回原本的不足；要用新鍵發起新操作。
+	var rej *LedgerRejectedError
+	if _, err := f.confirm(s, 60, 0, "settle-1"); !errors.As(err, &rej) || !rej.Replayed ||
+		rej.Code != LedgerCodeCashInsufficient || rej.Details["shortfall"] != "501.3999" {
+		t.Fatalf("被拒的鍵再送要回原拒絕（同樣的差額），得到 %v", err)
+	}
+	done, err := f.confirm(s, 60, 0, "settle-1b")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -294,6 +313,7 @@ func TestTradeSettlementFlow(t *testing.T) {
 	}
 	if _, err := f.cash.CancelTrade(f.ctx, CancelTradeRequest{
 		PortfolioID: f.pid, TradeEventID: s.TradeEventID, Reason: "錯登", ExpectedSettlementVersion: s.Version,
+		IdempotencyKey: "cancel-settled", OperationCreatedAt: f.now,
 	}); !errors.Is(err, ErrSettlementNotPending) {
 		t.Fatalf("已交割⛔ 不能撤銷，得到 %v", err)
 	}
@@ -330,7 +350,7 @@ func TestCancelPendingTrade(t *testing.T) {
 	}
 	cancel := CancelTradeRequest{
 		PortfolioID: f.pid, TradeEventID: second.Settlement.TradeEventID, Reason: "錯登",
-		ExpectedSettlementVersion: second.Settlement.Version,
+		ExpectedSettlementVersion: second.Settlement.Version, IdempotencyKey: "cancel-1", OperationCreatedAt: f.now,
 	}
 	out, err := f.cash.CancelTrade(f.ctx, cancel)
 	if err != nil {
@@ -349,7 +369,16 @@ func TestCancelPendingTrade(t *testing.T) {
 	}
 	cancel.Reason = "別的理由"
 	if _, err := f.cash.CancelTrade(f.ctx, cancel); !errors.Is(err, ErrLedgerIdempotencyConflict) {
-		t.Fatalf("異內容再次申請要衝突，得到 %v", err)
+		t.Fatalf("同鍵異內容要衝突，得到 %v", err)
+	}
+	// 7.2：換鍵也⛔ 不能再撤銷同一筆成交——不同理由回已撤銷，同理由回原結果（新鍵也登記成功）。
+	cancel.IdempotencyKey = "cancel-2"
+	if _, err := f.cash.CancelTrade(f.ctx, cancel); !errors.Is(err, ErrSettlementNotPending) {
+		t.Fatalf("換鍵異理由要回 ErrSettlementNotPending，得到 %v", err)
+	}
+	cancel.IdempotencyKey, cancel.Reason = "cancel-3", "錯登"
+	if re, err := f.cash.CancelTrade(f.ctx, cancel); err != nil || !re.Replayed || re.CancelEvent != out.CancelEvent {
+		t.Fatalf("換鍵同理由要回原結果：%+v %v", re, err)
 	}
 	if _, err := f.confirm(out.Settlement, 30, 0, "settle-cancelled"); !errors.Is(err, ErrSettlementNotPending) {
 		t.Fatalf("已撤銷⛔ 不能交割，得到 %v", err)
@@ -376,6 +405,7 @@ func TestCancelPendingTrade(t *testing.T) {
 	firstNow, _ := f.cash.GetSettlement(f.ctx, f.pid, first.Settlement.ID)
 	_, err = f.cash.CancelTrade(f.ctx, CancelTradeRequest{
 		PortfolioID: f.pid, TradeEventID: firstNow.TradeEventID, Reason: "錯登", ExpectedSettlementVersion: firstNow.Version,
+		IdempotencyKey: "cancel-first", OperationCreatedAt: f.now,
 	})
 	if !errors.Is(err, ErrPositionInvalidEvent) {
 		t.Fatalf("撤銷造成後續超賣要整筆退回，得到 %v", err)
@@ -390,7 +420,7 @@ func TestSettlementGapRepair(t *testing.T) {
 	f := newLedgerFixture(t)
 	f.open("10000")
 	// 模擬舊版：直接寫持股帳、⛔ 沒有待交割
-	gapBuy, err := f.pos.ApplyEvent(f.ctx, f.pid, &PositionTransaction{
+	gapBuy, err := applyEvent(f.pos, f.ctx, f.pid, &PositionTransaction{
 		Symbol: "2330", EventType: PositionEventBuy, OccurredAt: f.at(-5),
 		Shares: nullDec("10"), Price: nullDec("10"),
 	}, 0)
@@ -414,16 +444,22 @@ func TestSettlementGapRepair(t *testing.T) {
 		return id
 	}
 	validID, wrongID := ins(10, "11"), ins(11, "12")
-	s, err := f.cash.CreateSettlementForTrade(f.ctx, f.pid, validID, TradeSettlementRequest{
-		ExpectedSettleDate: f.at(10).Add(48 * time.Hour), IdempotencyKey: "gap-1",
+	created, err := f.cash.CreateSettlementForTrade(f.ctx, f.pid, validID, TradeSettlementRequest{
+		ExpectedSettleDate: f.at(10).Add(48 * time.Hour), IdempotencyKey: "gap-1", OperationCreatedAt: f.now,
 	})
-	if err != nil || !s.Amount.Equal(mustDec("110")) || s.Status != SettlementPending {
-		t.Fatalf("補建待交割：%+v %v", s, err)
+	if err != nil || created.Replayed {
+		t.Fatalf("補建待交割：%+v %v", created, err)
 	}
-	if _, err := f.cash.CreateSettlementForTrade(f.ctx, f.pid, validID, TradeSettlementRequest{
-		ExpectedSettleDate: f.at(10).Add(48 * time.Hour), IdempotencyKey: "gap-2",
-	}); !errors.Is(err, ErrSettlementExists) {
-		t.Fatalf("同一成交⛔ 不能有兩筆待交割，得到 %v", err)
+	s := created.Settlement
+	if !s.Amount.Equal(mustDec("110")) || s.Status != SettlementPending || s.Trade == nil || s.Trade.ID != validID {
+		t.Fatalf("補建待交割（附原成交）：%+v", s)
+	}
+	_, err = f.cash.CreateSettlementForTrade(f.ctx, f.pid, validID, TradeSettlementRequest{
+		ExpectedSettleDate: f.at(10).Add(48 * time.Hour), IdempotencyKey: "gap-2", OperationCreatedAt: f.now,
+	})
+	var rej *LedgerRejectedError
+	if !errors.Is(err, ErrSettlementExists) || !errors.As(err, &rej) || rej.Details["settlement_id"] != s.ID {
+		t.Fatalf("同一成交⛔ 不能有兩筆待交割（細節帶既有那一列），得到 %v", err)
 	}
 	// 投影要先跟上舊版寫入（舊版會重放），這裡用 ADJUSTMENT 以外的方式：重放一次
 	pr := f.cash.(*positionRepo)
@@ -440,14 +476,16 @@ func TestSettlementGapRepair(t *testing.T) {
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	out, err := f.cash.CancelTrade(f.ctx, CancelTradeRequest{PortfolioID: f.pid, TradeEventID: wrongID, Reason: "舊版錯登"})
+	out, err := f.cash.CancelTrade(f.ctx, CancelTradeRequest{PortfolioID: f.pid, TradeEventID: wrongID, Reason: "舊版錯登",
+		IdempotencyKey: "cancel-wrong", OperationCreatedAt: f.now})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if out.Settlement.Status != SettlementCancelled || !out.Position.Shares.Equal(mustDec("20")) {
 		t.Fatalf("錯登成交撤銷並補一列已撤銷的對應列：%+v", out)
 	}
-	if _, err := f.cash.CancelTrade(f.ctx, CancelTradeRequest{PortfolioID: f.pid, TradeEventID: gapBuy.LastEventID, Reason: "x"}); !errors.Is(err, ErrSettlementNotFound) {
+	if _, err := f.cash.CancelTrade(f.ctx, CancelTradeRequest{PortfolioID: f.pid, TradeEventID: gapBuy.LastEventID, Reason: "x",
+		IdempotencyKey: "cancel-pre", OperationCreatedAt: f.now}); !errors.Is(err, ErrSettlementNotFound) {
 		t.Fatalf("切點前的成交⛔ 沒有待交割、⛔ 不能撤銷，得到 %v", err)
 	}
 }
@@ -515,6 +553,7 @@ func TestFutureSettlementTakesEffectLater(t *testing.T) {
 	}
 	if _, err := f.cash.CancelTrade(f.ctx, CancelTradeRequest{
 		PortfolioID: f.pid, TradeEventID: res.Settlement.TradeEventID, Reason: "x", ExpectedSettlementVersion: done.Settlement.Version,
+		IdempotencyKey: "cancel-x", OperationCreatedAt: f.now,
 	}); !errors.Is(err, ErrSettlementNotPending) {
 		t.Fatalf("已確認的交割⛔ 不能撤銷（不看現金生效時間），得到 %v", err)
 	}
@@ -544,7 +583,7 @@ func TestOpenAccountReportsSettlementGaps(t *testing.T) {
 	}
 	if _, err := f.cash.ApplyTrade(f.ctx, 999, &PositionTransaction{
 		Symbol: "2330", EventType: PositionEventBuy, OccurredAt: f.at(1), Shares: nullDec("1"), Price: nullDec("1"),
-	}, 0, nil); !errors.Is(err, ErrPortfolioNotFound) {
+	}, 0, TradeRequest{IdempotencyKey: "nope", OperationCreatedAt: f.now}); !errors.Is(err, ErrPortfolioNotFound) {
 		t.Fatalf("portfolio 不存在要回 ErrPortfolioNotFound，得到 %v", err)
 	}
 }

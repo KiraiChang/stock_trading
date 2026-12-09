@@ -18,6 +18,15 @@ vi.mock('../lib/api/portfolios', async (importOriginal) => ({
   listPortfolios: vi.fn(),
   createPortfolio: vi.fn(),
 }))
+vi.mock('../lib/api/ledger', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../lib/api/ledger')>()),
+  getCashAccount: vi.fn(),
+  previewTrade: vi.fn(),
+}))
+vi.mock('../lib/ledgerOps', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../lib/ledgerOps')>()),
+  ledgerOps: { supported: vi.fn(() => true), findScope: vi.fn(() => null), resend: vi.fn(), list: vi.fn(() => []) },
+}))
 vi.mock('../lib/api/tradeAnalysis', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../lib/api/tradeAnalysis')>()),
   analyzeTrade: vi.fn(),
@@ -31,6 +40,8 @@ import {
 import { createPortfolio, listPortfolios } from '../lib/api/portfolios'
 import { analyzeTrade, listTradeAnalyses } from '../lib/api/tradeAnalysis'
 import { selectedPortfolioID } from '../lib/stores/portfolio'
+import { getCashAccount, previewTrade, type TradePreview, type TradeWriteResult } from '../lib/api/ledger'
+import { ledgerOps, opsChanged, type FrozenOp, type LedgerOutcome } from '../lib/ledgerOps'
 import { selectedSymbol } from '../lib/stores/market'
 
 // ── 測試資料 ───────────────────────────────────────────────────
@@ -74,6 +85,19 @@ function history(symbol: string, pid: number): TradePlanHistory {
   return { analyses: histories[`${pid}|${symbol}`] ?? [], data_status: ds() }
 }
 
+// 寫入結果（T-098 7.2：addPositionTransaction／adjustPosition 回傳分類後的結果）
+type Outcome = LedgerOutcome<TradeWriteResult>
+const frozen = (over: Partial<FrozenOp> = {}): FrozenOp => ({
+  key: 'k1', portfolioID: 1, scope: 'trade:2330', label: '買進 2330 1000 @ 50', path: '/positions/2330/transactions',
+  body: '{}', createdAt: '2026-12-07T01:00:00Z', ...over,
+})
+function ok(pos: Position, over: Partial<TradeWriteResult> = {}, replayed = false): Outcome {
+  return { kind: 'ok', data: { event: {} as TradeWriteResult['event'], position: pos, settlement: null, replayed, ...over }, replayed, op: frozen() }
+}
+function rejected(err: ApiError): Outcome {
+  return { kind: 'rejected', error: err, op: frozen() }
+}
+
 function deferred<T>() {
   let resolve!: (v: T) => void
   let reject!: (e: unknown) => void
@@ -91,6 +115,7 @@ function useDefaults(portfolios: Portfolio[] = [portfolio(1), portfolio(2)]) {
   vi.mocked(getPosition).mockImplementation(async (symbol, pid) => position(symbol, pid))
   vi.mocked(listPositionTransactions).mockResolvedValue([])
   vi.mocked(listTradeAnalyses).mockImplementation(async (symbol, pid) => history(symbol, pid))
+  vi.mocked(getCashAccount).mockResolvedValue({ initialized: false, account: null })
 }
 
 beforeEach(() => {
@@ -103,6 +128,10 @@ beforeEach(() => {
   vi.mocked(createPortfolio).mockReset()
   vi.mocked(analyzeTrade).mockReset()
   vi.mocked(listTradeAnalyses).mockReset()
+  vi.mocked(getCashAccount).mockReset()
+  vi.mocked(previewTrade).mockReset()
+  vi.mocked(ledgerOps.findScope).mockReset().mockReturnValue(null)
+  vi.mocked(ledgerOps.resend).mockReset()
   histories = { '1|2330': [plan(11, '2330', 1)], '1|2454': [plan(21, '2454', 1)], '2|2330': [plan(31, '2330', 2)] }
   selectedSymbol.set('')
   selectedPortfolioID.set(1)
@@ -298,7 +327,7 @@ describe('Positions 分析回應晚到（T-089 D5）', () => {
 describe('Positions 寫入回應晚到（T-089 D5）', () => {
   it('A 送出買進、切到 B，A 才回成功 → B ⛔ 不變、⛔ 沒有用 B 重新載入；回到 A 看得到新的持倉', async () => {
     await open('2330')
-    const slow = deferred<Position>()
+    const slow = deferred<Outcome>()
     vi.mocked(addPositionTransaction).mockImplementationOnce(() => slow.promise)
     await fireEvent.input(screen.getByTestId('trade-shares'), { target: { value: '1000' } })
     await fireEvent.input(screen.getByTestId('trade-price'), { target: { value: '50' } })
@@ -308,7 +337,7 @@ describe('Positions 寫入回應晚到（T-089 D5）', () => {
     await fireEvent.input(screen.getByTestId('adjust-reason'), { target: { value: 'B 填到一半' } })
     const calls = vi.mocked(getPosition).mock.calls.length
     SHARES['1|2330'] = 1100
-    slow.resolve(position('2330', 1, 1))
+    slow.resolve(ok(position('2330', 1, 1)))
     await flush()
     expect(shares()).toBe('200')
     expect((screen.getByTestId('adjust-reason') as HTMLInputElement).value).toBe('B 填到一半')
@@ -321,12 +350,12 @@ describe('Positions 寫入回應晚到（T-089 D5）', () => {
 
   it('A 送出更正、切到 B，A 才回失敗（409）→ B ⛔ 沒有錯誤；回到 A 才顯示更正失敗', async () => {
     await open('2330')
-    const slow = deferred<Position>()
+    const slow = deferred<Outcome>()
     vi.mocked(adjustPosition).mockImplementationOnce(() => slow.promise)
     await fireEvent.input(screen.getByTestId('adjust-reason'), { target: { value: '修正' } })
     await fireEvent.click(screen.getByTestId('save-adjustment'))
     await switchSymbol('2454')
-    slow.reject(new ApiError(409, 'version conflict'))
+    slow.resolve(rejected(new ApiError(409, 'version conflict', { writeOutcome: 'not_written' })))
     await flush()
     expect(screen.queryByTestId('plan-error')).toBeNull()
     await switchSymbol('2330')
@@ -382,7 +411,7 @@ describe('Positions 切換投組（同一檔）', () => {
 
   it('寫入：投組 1 送出買進、切到投組 2，投組 1 才回成功 → 投組 2 ⛔ 不變；回到投組 1 看得到新的持倉', async () => {
     await open('2330')
-    const slow = deferred<Position>()
+    const slow = deferred<Outcome>()
     vi.mocked(addPositionTransaction).mockImplementationOnce(() => slow.promise)
     await fireEvent.input(screen.getByTestId('trade-shares'), { target: { value: '1000' } })
     await fireEvent.input(screen.getByTestId('trade-price'), { target: { value: '50' } })
@@ -390,7 +419,7 @@ describe('Positions 切換投組（同一檔）', () => {
     await switchPortfolio(2)
     const calls = vi.mocked(getPosition).mock.calls.length
     SHARES['1|2330'] = 1100
-    slow.resolve(position('2330', 1, 1))
+    slow.resolve(ok(position('2330', 1, 1)))
     await flush()
     expect(shares()).toBe('300')
     expect(vi.mocked(getPosition).mock.calls.length).toBe(calls)
@@ -406,7 +435,7 @@ describe('Positions review 2026-11-26', () => {
   it('[P1] 買進已成功、重新載入失敗 → ⛔ 不能仍標「最新」；重新載入成功後才恢復', async () => {
     await open('2330')
     expect(screen.getByTestId('plan-status').getAttribute('data-state')).toBe('latest')
-    vi.mocked(addPositionTransaction).mockResolvedValueOnce(position('2330', 1, 1))
+    vi.mocked(addPositionTransaction).mockResolvedValueOnce(ok(position('2330', 1, 1)))
     vi.mocked(getPosition).mockImplementation(async (symbol, pid) => position(symbol, pid, 1))
     vi.mocked(listTradeAnalyses).mockRejectedValueOnce(new ApiError(500, 'history down'))
     await fireEvent.input(screen.getByTestId('trade-shares'), { target: { value: '1000' } })
@@ -427,7 +456,7 @@ describe('Positions review 2026-11-26', () => {
 
   it('[P1] 更正成功、重新載入失敗 → 同樣⛔ 不是「最新」', async () => {
     await open('2330')
-    vi.mocked(adjustPosition).mockResolvedValueOnce(position('2330', 1, 1))
+    vi.mocked(adjustPosition).mockResolvedValueOnce(ok(position('2330', 1, 1)))
     vi.mocked(getPosition).mockRejectedValueOnce(new ApiError(500, 'position down'))
     await fireEvent.input(screen.getByTestId('adjust-reason'), { target: { value: '修正' } })
     await fireEvent.click(screen.getByTestId('save-adjustment'))
@@ -507,7 +536,7 @@ describe('Positions 帳務輸入（T-098 P3）', () => {
 
   it('4 位以內照輸入的原字串送出', async () => {
     await open('2330')
-    vi.mocked(addPositionTransaction).mockResolvedValueOnce(position('2330', 1, 1))
+    vi.mocked(addPositionTransaction).mockResolvedValueOnce(ok(position('2330', 1, 1)))
     await fireEvent.input(screen.getByTestId('trade-shares'), { target: { value: '1000' } })
     await fireEvent.input(screen.getByTestId('trade-price'), { target: { value: '1234567890.1234' } })
     await fireEvent.click(screen.getByTestId('save-trade'))
@@ -515,5 +544,132 @@ describe('Positions 帳務輸入（T-098 P3）', () => {
     expect(addPositionTransaction).toHaveBeenCalledWith('2330', expect.objectContaining({
       shares: '1000', price: '1234567890.1234', fee: '0', tax: '0',
     }))
+  })
+})
+
+// ── T-098 7.2：成交表單的預計交割日、試算、凍結重送與已撤銷標示 ─────────────
+
+function account(cutoff: string) {
+  return {
+    initialized: true,
+    account: {
+      id: 1, portfolio_id: 1, currency: 'TWD', projected_balance: '1000', balance: '1000', as_of: '', scheduled_count: 0,
+      version: 1, opening_effective_at: cutoff, created_at: '', updated_at: '',
+    },
+  }
+}
+
+async function fillTrade(over: { occurred?: string; settle?: string } = {}) {
+  await fireEvent.input(screen.getByTestId('trade-shares'), { target: { value: '10' } })
+  await fireEvent.input(screen.getByTestId('trade-price'), { target: { value: '100' } })
+  if (over.occurred) await fireEvent.input(screen.getByTestId('trade-occurred'), { target: { value: over.occurred } })
+  if (over.settle !== undefined) await fireEvent.input(screen.getByTestId('trade-settle-date'), { target: { value: over.settle } })
+}
+
+describe('Positions 成交與現金帳（T-098 7.2）', () => {
+  it('未開帳：⛔ 沒有預計交割日欄位，送出帶成交時間（RFC3339 +08:00）', async () => {
+    await open('2330')
+    expect(screen.queryByTestId('trade-settle-date')).toBeNull()
+    vi.mocked(addPositionTransaction).mockResolvedValueOnce(ok(position('2330', 1, 1)))
+    await fillTrade({ occurred: '2026-12-07T09:30:15' })
+    await fireEvent.click(screen.getByTestId('save-trade'))
+    await flush()
+    const input = vi.mocked(addPositionTransaction).mock.calls[0][1]
+    expect(input.occurred_at).toBe('2026-12-07T09:30:15+08:00')
+    expect(input).not.toHaveProperty('expected_settle_date')
+    expect(previewTrade).not.toHaveBeenCalled()
+  })
+
+  it('已開帳：等於切點與晚於切點留空 ⛔ 不能送出；早於切點欄位停用、可送出', async () => {
+    vi.mocked(getCashAccount).mockResolvedValue(account('2026-12-07T01:00:00Z')) // 台北 09:00
+    await open('2330')
+    for (const occurred of ['2026-12-07T09:00:00', '2026-12-07T10:00:00']) {
+      await fillTrade({ occurred, settle: '' })
+      await fireEvent.click(screen.getByTestId('save-trade'))
+      await flush()
+      expect(addPositionTransaction).not.toHaveBeenCalled()
+      expect(screen.getByTestId('plan-error').textContent).toContain('預計交割日')
+    }
+    await fillTrade({ occurred: '2026-12-07T08:59:59' })
+    expect((screen.getByTestId('trade-settle-date') as HTMLInputElement).disabled).toBe(true)
+    expect(screen.getByTestId('settle-before-cutoff')).toBeTruthy()
+    vi.mocked(addPositionTransaction).mockResolvedValueOnce(ok(position('2330', 1, 1)))
+    await fireEvent.click(screen.getByTestId('save-trade'))
+    await flush()
+    expect(vi.mocked(addPositionTransaction).mock.calls[0][1]).not.toHaveProperty('expected_settle_date')
+  })
+
+  it('已開帳：送出前試算（不足只提示）、成功後顯示建立的待交割', async () => {
+    vi.mocked(getCashAccount).mockResolvedValue(account('2026-12-01T01:00:00Z'))
+    vi.mocked(previewTrade).mockResolvedValue({
+      initialized: true, currency: 'TWD', as_of: '', settle_date: '2026-12-09', deadline: '', no_deadline: false,
+      balance: '1000', scheduled_outflow: '700', scheduled_outflow_count: 1, pending_pay: '0', pending_pay_count: 0,
+      this_payable: '500', scheduled_inflow: '0', scheduled_inflow_count: 0, pending_receive: '0', pending_receive_count: 0,
+      this_receivable: '0', conservative: '-200',
+    } satisfies TradePreview)
+    await open('2330')
+    vi.mocked(addPositionTransaction).mockResolvedValueOnce(ok(position('2330', 1, 1), {
+      settlement: { direction: 'PAY', amount: '1010', expected_settle_date: '2026-12-09T00:00:00Z' } as TradeWriteResult['settlement'],
+    }))
+    await fillTrade({ occurred: '2026-12-07T10:00:00', settle: '2026-12-09' })
+    await fireEvent.click(screen.getByTestId('save-trade'))
+    await flush()
+    expect(previewTrade).toHaveBeenCalledWith(1, expect.objectContaining({ side: 'BUY', shares: '10', price: '100', settle_date: '2026-12-09' }))
+    expect(screen.getByTestId('preview-conservative').textContent).toContain('-200')
+    expect(addPositionTransaction).toHaveBeenCalledWith('2330', expect.objectContaining({ expected_settle_date: '2026-12-09' }))
+    expect(screen.getByTestId('trade-notice').textContent).toContain('待付 1,010，預計 12-09 交割')
+  })
+
+  it('結果未確認 → 顯示未確認；有未確認的成交時 ⛔ 不能建立新成交、只能原內容重送（沿用原成交）', async () => {
+    await open('2330')
+    vi.mocked(addPositionTransaction).mockResolvedValueOnce({ kind: 'unconfirmed', reason: 'network', error: new TypeError('x'), op: frozen() })
+    await fillTrade()
+    await fireEvent.click(screen.getByTestId('save-trade'))
+    await flush()
+    expect(screen.getByTestId('plan-error').textContent).toContain('結果未確認')
+    vi.mocked(ledgerOps.findScope).mockImplementation((pid, scope) => (pid === 1 && scope === 'trade:2330' ? frozen() : null))
+    opsChanged.update((n) => n + 1)
+    await flush()
+    expect((screen.getByTestId('save-trade') as HTMLButtonElement).disabled).toBe(true)
+    vi.mocked(ledgerOps.resend).mockResolvedValueOnce(ok(position('2330', 1, 1), {}, true))
+    await fireEvent.click(screen.getByTestId('resend-trade'))
+    await flush()
+    expect(ledgerOps.resend).toHaveBeenCalledWith('k1', 1)
+    expect(screen.getByTestId('trade-notice').textContent).toContain('沿用原成交')
+  })
+
+  it('確定未寫入（not_written）→ 顯示錯誤代碼說明、表單保留內容', async () => {
+    await open('2330')
+    vi.mocked(addPositionTransaction).mockResolvedValueOnce(rejected(new ApiError(422, 'settlement required', { code: 'SETTLEMENT_REQUIRED', writeOutcome: 'not_written' })))
+    await fillTrade()
+    await fireEvent.click(screen.getByTestId('save-trade'))
+    await flush()
+    expect(screen.getByTestId('plan-error').textContent).toContain('切點之後的成交要填預計交割日')
+    expect((screen.getByTestId('trade-shares') as HTMLInputElement).value).toBe('10')
+  })
+
+  it('交易流水：被撤銷的原成交標「已撤銷」附時間與理由；TRADE_CANCELLED 標出撤銷哪一筆', async () => {
+    vi.mocked(listPositionTransactions).mockResolvedValue([
+      { id: 5, portfolio_id: 1, symbol: '2330', event_type: 'BUY', occurred_at: '2026-12-07T01:00:00Z', shares: '10', price: '100',
+        fee: '0', tax: '0', target_shares: null, target_avg_cost: null, note: '', cancelled_by_event_id: 6,
+        cancelled_at: '2026-12-07T02:00:00Z', cancel_reason: '錯登', created_at: '' },
+      { id: 6, portfolio_id: 1, symbol: '2330', event_type: 'TRADE_CANCELLED', occurred_at: '2026-12-07T02:00:00Z', shares: null, price: null,
+        fee: '0', tax: '0', target_shares: null, target_avg_cost: null, note: '錯登', cancels_event_id: 5, created_at: '' },
+    ])
+    await open('2330')
+    expect(screen.getByTestId('tx-cancelled').textContent).toContain('已撤銷')
+    expect(screen.getByTestId('tx-cancelled').textContent).toContain('錯登')
+    expect(screen.getAllByTestId('tx-row')[1].textContent).toContain('撤銷 #5')
+  })
+})
+
+describe('Positions 沒有 Web Locks（T-098 7.2）', () => {
+  it('寫入按鈕停用並說明；讀取照常', async () => {
+    vi.mocked(ledgerOps.supported).mockReturnValueOnce(false)
+    await open('2330')
+    expect(screen.getByTestId('ledger-unsupported')).toBeTruthy()
+    expect((screen.getByTestId('save-trade') as HTMLButtonElement).disabled).toBe(true)
+    expect((screen.getByTestId('save-adjustment') as HTMLButtonElement).disabled).toBe(true)
+    expect(shares()).toBe('100')
   })
 })

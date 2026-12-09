@@ -1,4 +1,6 @@
 import { apiFetch } from './client'
+import { ledgerPaths, type TradeWriteResult } from './ledger'
+import { ledgerOps, type LedgerOutcome } from '../ledgerOps'
 
 // 持股帳的股數與金額是十進位字串（T-098：後端 NUMERIC(18,4)＋decimal，小數最多 4 位）；
 // 顯示前才轉成 number，送出時送字串、⛔ 不經過浮點運算。持倉分析（TradePlan）照舊是 number。
@@ -33,6 +35,9 @@ export interface PositionTransaction {
   // TRADE_CANCELLED 指向被撤銷的原成交；被撤銷的原成交帶 cancelled_by_event_id（T-098）
   cancels_event_id?: number | null
   cancelled_by_event_id?: number | null
+  // 撤銷這筆成交的時間與理由（T-098 7.2）
+  cancelled_at?: string | null
+  cancel_reason?: string | null
   created_at: string
 }
 
@@ -170,6 +175,8 @@ export async function listPositionTransactions(symbol: string, portfolioID: numb
   return response.transactions ?? []
 }
 
+// 成交與 ADJUSTMENT 的寫入（T-098 7.2）：一律經過 ledgerOps（凍結請求、冪等鍵、跨分頁寫入鎖），
+// 回傳寫入結果的分類（已寫入／確定未寫入／未確認…），⛔ 不再直接丟錯。occurred_at 必填（⛔ 不再由後端補「現在」）。
 export async function addPositionTransaction(symbol: string, input: {
   portfolio_id: number
   event_type: 'BUY' | 'SELL'
@@ -177,14 +184,16 @@ export async function addPositionTransaction(symbol: string, input: {
   price: DecimalString
   fee?: DecimalString
   tax?: DecimalString
-  occurred_at?: string
+  occurred_at: string
+  expected_settle_date?: string
   expected_version: number
   note?: string
-}): Promise<Position> {
-  const response = await apiFetch<{ position: Position }>(`/positions/${encodeURIComponent(symbol)}/transactions`, {
-    method: 'POST', body: JSON.stringify(input),
+}): Promise<LedgerOutcome<TradeWriteResult>> {
+  const { portfolio_id, ...body } = input
+  return ledgerOps.submit<TradeWriteResult>({
+    portfolioID: portfolio_id, scope: `trade:${symbol}`, path: ledgerPaths.trade(symbol), body,
+    label: `${input.event_type === 'BUY' ? '買進' : '賣出'} ${symbol} ${input.shares} @ ${input.price}`,
   })
-  return response.position
 }
 
 export async function adjustPosition(symbol: string, input: {
@@ -193,10 +202,11 @@ export async function adjustPosition(symbol: string, input: {
   target_avg_cost: DecimalString
   expected_version: number
   reason: string
-  occurred_at?: string
-}): Promise<Position> {
-  const response = await apiFetch<{ position: Position }>(`/positions/${encodeURIComponent(symbol)}/adjustments`, {
-    method: 'POST', body: JSON.stringify(input),
+  occurred_at: string
+}): Promise<LedgerOutcome<TradeWriteResult>> {
+  const { portfolio_id, ...body } = input
+  return ledgerOps.submit<TradeWriteResult>({
+    portfolioID: portfolio_id, scope: `adjust:${symbol}`, path: ledgerPaths.adjust(symbol), body,
+    label: `ADJUSTMENT ${symbol} → ${input.target_shares} 股 @ ${input.target_avg_cost}`,
   })
-  return response.position
 }

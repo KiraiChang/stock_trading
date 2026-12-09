@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { apiFetch } from './client'
+import { ledgerOps } from '../ledgerOps'
 import {
   addPositionTransaction,
   getPosition,
@@ -9,6 +10,9 @@ import {
 
 vi.mock('./client', () => ({
   apiFetch: vi.fn(),
+}))
+vi.mock('../ledgerOps', () => ({
+  ledgerOps: { submit: vi.fn(async () => ({ kind: 'unsupported' })) },
 }))
 
 beforeEach(() => {
@@ -28,18 +32,20 @@ describe('positions api portfolio scope', () => {
     expect(apiFetch).toHaveBeenNthCalledWith(3, '/positions/2330/transactions?portfolio_id=7')
   })
 
-  it('writes transaction with portfolio_id in body', async () => {
-    vi.mocked(apiFetch).mockResolvedValue({ position: { symbol: '2330', portfolio_id: 7 } })
-
+  it('成交寫入經過 ledgerOps（T-098 7.2）：portfolio 與範圍分開、body 帶成交時間', async () => {
     await addPositionTransaction('2330', {
       portfolio_id: 7,
       event_type: 'BUY',
       shares: '100',
       price: '10',
+      occurred_at: '2026-12-07T09:00:00+08:00',
       expected_version: 0,
     })
 
-    const [, init] = vi.mocked(apiFetch).mock.calls[0]
-    expect(JSON.parse(String(init?.body))).toMatchObject({ portfolio_id: 7, event_type: 'BUY' })
+    expect(apiFetch).not.toHaveBeenCalled()
+    expect(ledgerOps.submit).toHaveBeenCalledWith({
+      portfolioID: 7, scope: 'trade:2330', path: '/positions/2330/transactions', label: '買進 2330 100 @ 10',
+      body: { event_type: 'BUY', shares: '100', price: '10', occurred_at: '2026-12-07T09:00:00+08:00', expected_version: 0 },
+    })
   })
 })

@@ -6,6 +6,7 @@
     { label: '個股分析', icon: '◎', route: 'analysis' },
     { label: '支撐/壓力機率', icon: '◫', route: 'sr-zones' },
     { label: '交易分析', icon: '▣', route: 'positions' },
+    { label: '帳務', icon: '¤', route: 'ledger' },
     { label: '籌碼分析', icon: '⛁', route: 'chips' },
     { label: '歷史資料回補', icon: '⟳', route: 'backfill' },
     { label: '評估標的池', icon: '⊞', route: 'evaluation-universe' },

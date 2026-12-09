@@ -83,7 +83,32 @@ CREATE INDEX idx_portfolio_cash_events_account_effective
 ALTER TABLE position_transactions ADD COLUMN cancels_event_id INTEGER NULL;
 CREATE UNIQUE INDEX uq_position_transactions_cancels_event ON position_transactions (cancels_event_id);
 
+-- portfolio 級冪等登記（T-098 7.2）：說明見 postgres/083。
+CREATE TABLE ledger_requests (
+    id                   INTEGER      PRIMARY KEY AUTOINCREMENT,
+    portfolio_id         INTEGER      NOT NULL REFERENCES portfolios(id),
+    idempotency_key      TEXT         NOT NULL,
+    operation            TEXT         NOT NULL,
+    request_hash         TEXT         NOT NULL,
+    status               TEXT         NOT NULL,
+    result_kind          TEXT         NULL,
+    result_id            INTEGER      NULL,
+    code                 TEXT         NULL,
+    message              TEXT         NULL,
+    details              TEXT         NULL,
+    actor_user_id        INTEGER      NULL,
+    operation_created_at DATETIME     NOT NULL,
+    created_at           DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uq_ledger_requests_key UNIQUE (portfolio_id, idempotency_key),
+    CONSTRAINT ck_ledger_requests_status CHECK (status IN ('SUCCEEDED', 'REJECTED')),
+    CONSTRAINT ck_ledger_requests_outcome CHECK (
+        (status = 'SUCCEEDED' AND result_kind IS NOT NULL AND result_id IS NOT NULL AND code IS NULL) OR
+        (status = 'REJECTED' AND code IS NOT NULL AND result_kind IS NULL AND result_id IS NULL))
+);
+CREATE INDEX idx_ledger_requests_created_at ON ledger_requests (created_at);
+
 -- +goose Down
+DROP TABLE IF EXISTS ledger_requests;
 DROP INDEX IF EXISTS uq_position_transactions_cancels_event;
 ALTER TABLE position_transactions DROP COLUMN cancels_event_id;
 DROP TABLE IF EXISTS portfolio_cash_events;

@@ -45,16 +45,16 @@
     {/if}
     {#if valuation.holdings.length > 0}
       <table class="w-full text-xs" data-testid="valuation-holdings-table">
-        <thead><tr class="text-muted text-left"><th>標的</th><th class="text-right">股數</th><th class="text-right">價格</th><th>行情日期</th><th>狀態</th><th class="text-right">市值</th></tr></thead>
+        <thead><tr class="text-muted text-left"><th class="px-2">標的</th><th class="px-2 text-right">股數</th><th class="px-2 text-right">價格</th><th class="px-2">行情日期</th><th class="px-2">狀態</th><th class="px-2 text-right">市值</th></tr></thead>
         <tbody>
           {#each valuation.holdings as h}
             <tr class="text-white" data-testid="valuation-holding" data-status={h.price_status}>
-              <td>{h.symbol}</td>
-              <td class="text-right font-mono">{dec(h.shares)}</td>
-              <td class="text-right font-mono">{h.price === null ? '—' : dec(h.price)}</td>
-              <td>{h.price_date ?? '—'}</td>
-              <td class={h.price_status === 'ok' ? 'text-green-300' : 'text-yellow-300'}>{priceStatusLabel[h.price_status] ?? h.price_status}</td>
-              <td class="text-right font-mono {h.included ? '' : 'text-muted'}">{h.market_value === null ? '—' : dec(h.market_value)}</td>
+              <td class="px-2">{h.symbol}</td>
+              <td class="px-2 text-right font-mono">{dec(h.shares)}</td>
+              <td class="px-2 text-right font-mono">{h.price === null ? '—' : dec(h.price)}</td>
+              <td class="px-2">{h.price_date ?? '—'}</td>
+              <td class="px-2 {h.price_status === 'ok' ? 'text-green-300' : 'text-yellow-300'}">{priceStatusLabel[h.price_status] ?? h.price_status}</td>
+              <td class="px-2 text-right font-mono {h.included ? '' : 'text-muted'}">{h.market_value === null ? '—' : dec(h.market_value)}</td>
             </tr>
           {/each}
         </tbody>

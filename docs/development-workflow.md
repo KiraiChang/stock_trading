@@ -523,6 +523,18 @@ dev_token && curl -s -H "Authorization: Bearer $TOKEN" localhost:18080/api/v1/sc
   也會符合、把次數用掉；在處理函式裡只攔第一個 POST，其他一律 `continue_()`。用 `page.route` 控制的固定延遲是確定的，跟上一條的「較晚回應」不同。
 * 兩個分頁要放在同一個 browser context（共用 localStorage 與 Web Locks）。
 
+**同一個驗收庫換 image、換資料庫（T-098 7.3.3 的回退與備份還原演練）**：
+
+* 驗收 override 用變數指定 image、資料庫與自動 migration（例如 `image: ${T098_IMAGE:?}`、DSN 的庫名 `${T098_DB:?}`、
+  `DATABASE_AUTO_MIGRATE: "${T098_AUTOMIGRATE:-true}"`），每次換階段 `up -d --no-build --no-deps --force-recreate backend`，再核對 `pg_stat_activity` 的連線在哪個庫。
+* **舊版 image** 用 `git archive 分支 | tar -x -C 作業目錄` 再 `docker build -f 作業目錄/backend/Dockerfile -t 標籤 作業目錄`：只用已 commit 的內容，
+  而且⛔ 不經過 compose，⛔ 不會蓋掉 `latest`。
+* **舊版接新 schema**：dev 預設 `DATABASE_AUTO_MIGRATE=true`，舊版走套用的路（goose 沒事可做、只記目前版本），⛔ 不會跑「DB 多出較新版本」的檢查。
+  要驗 live 回退時的行為，把它設成 `false`（live 的設定），log 要有「database has migrations newer than this image (accepted)」。
+* `--force-recreate` 會換掉容器、先前的 log 跟著消失；每次重建前先 `docker logs 容器 > 作業目錄/階段.log 2>&1`，最後一起查 error 與 5xx。
+  一定要帶 `2>&1`：`docker logs` 把容器的 stderr 輸出到 stderr，只導 stdout 會漏掉寫在 stderr 的啟動與設定錯誤。
+* 在 zsh 裡用迴圈記 image ID 時寫 `"stock_trading_dev-${s}:latest"`（大括號）：`$s:latest` 的 `:l` 會被 zsh 當成變數修飾字，查到的是別的名字。
+
 **復原與丟棄**（成功或中途失敗都要做；服務復原先做、⛔ 不依賴資料丟棄）：
 
 1. 用「一般 compose＋驗收 override＋`--profile worker`」`stop` 停掉驗收期間的所有服務。

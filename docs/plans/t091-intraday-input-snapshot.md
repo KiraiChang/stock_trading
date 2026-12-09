@@ -317,6 +317,12 @@
 * **部署後確認**（唯讀）：版本 `e4c2b3b`、migration 82、`intraday_symbol_runs` 的 `snap_` 欄位 8 個、`SR_ANALYSIS_CRON=30 20 * * 1-5`；log 的 `scheduler instance started` 1、`scheduler started` 1、`panic`／`cron register failed` 0。
 * **回滾**：`./deploy.sh --rollback` 退回 `199cd5e` 的 image；migration 082 ⛔ 不退（只加可為 NULL 的欄位，舊程式⛔ 不讀它）。
 * **觀察窗口**：12-08 起 5 個交易日（以開窗前固定的預定交易日清單為準，休市日扣除並順延）。第一個交易日 13:35 之後跑首日檢查（3.6；腳本在 dev 用正式的 `candleFingerprint` 產生的資料驗過：重建成功、前段被修訂、暖身不足、前段相符而整份不符、沒有存證五類，以及 3.5 的 c1～c6 與持鎖 log 的各種缺件都抓得到）。
+* **首日檢查**（3.6，12-08；12-09 09:39 以 `D=2026-12-08` 跑 `t091d1.sh`，唯讀）：通過。
+  * 四個數：實際評估 562、有存證 562、可核對前段 562、重建成功 562；前段被修訂、暖身不足、前段相符而整份不符、沒有存證都是 0。
+  * check A（前段相符時整份相符）`mismatch 0 OK`；check B（前段被修訂 ≤ 10%）`0/562 = 0.0% OK`。
+  * 3.5 完整性：`scheduled|executed|55`；c1 第一行 `0|`，c1 其餘、c2～c6 都是空的。
+  * 持鎖 log（`backend-2026-12-08.log`）：started、finished、symbols 各 55 則；補抓、`run not created`、存證寫入失敗、等鎖逾時、`scheduler instance started` 都是 0；只有一個實例（`f6cb2588c64fd5b1`，165 則）；`runs 55, no finished 0, no started 0, instance diff 0`，DB 與 log 雙向對得上。
+  * 逐檔評估次數：53～54 次的 9 檔、`3630` 44 次、`6243` 35 次（合計 562）；比較可能是那些輪次沒有新的 1 分 K，⛔ 不判定，留給窗口結束後的重播對帳確認。
 * **交接 log 的匯出清單**（窗口結束後跟 I-140 的交接資料一起匯出；以 3.5「交接匯出」為準，下列是程式裡的實際 `msg` 字串）：
   * 檔案：backend 容器裡 `/app/logs/backend/backend-日期.log`，窗口內每一個預定交易日各一份（含休市順延的日子），另加窗口開始前一天（取開窗時的 `scheduler instance started`）。
   * 要的 `msg`：`intraday round symbols`、`intraday round started`、`intraday round finished`（三者都帶 `scheduler_instance`）、`intraday evidence unavailable: run not created`、`intraday evidence write failed`、`intraday round skipped: lock wait timeout`、`scheduler instance started`。
@@ -366,3 +372,4 @@
 | v1.7 實作複審通過 | 2026-12-07 | 上一輪 P2×2、P3×1 均已修正，複審未發現新的阻擋項目（aborted 輪次走中斷缺口並補最壞情況分母、受影響標的不明時擋整窗；A、B 自檢共用重建後的輸入；缺 `intraday_rounds` 與 started 時依 symbols 的排定時刻定位、缺 finished 時 B 不確定到窗口結束）；待上版 |
 | v1.7 上版時程 | 2026-12-07 | 使用者裁決跟 I-142 合併驗收（只看各自原本的問題有沒有修好）：12-07 `i142c.sh` 通過後 15:12～15:50 上版，第七節的前提改寫 |
 | v1.7 上 live | 2026-12-07 | 15:12 上 live（`e4c2b3b`，migration 082，rc 0，部署後確認全部符合）；紀錄在 7.1；觀察窗口 12-08 起 5 個交易日 |
+| 首日檢查通過 | 2026-12-09 | 12-08 的首日檢查（3.6）通過：562 筆全部有存證且重建成功、check A／B 都 OK、3.5 完整性與持鎖 log 都符合（7.1）；觀察窗口繼續 |

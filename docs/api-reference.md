@@ -2434,7 +2434,7 @@ transaction/projection 時視為 `FLAT`，有股數時為 `LONG`。交易決策�
 `backend/config.yaml::position_analysis` 覆寫。分析 evidence 的
 `take_profit_source` 為 `RESISTANCE_ZONE` 或 `BREAKOUT_R_MULTIPLE`，可區分停利價來源。
 
-## Cash Ledger API（T-098 7.2）
+## Cash Ledger API（T-098 7.2、7.3）
 
 portfolio 的現金帳、待交割與撤銷。權限同 position：讀取要 read access，寫入要 write access。金額與股數一律是十進位字串
 （NUMERIC(18,4)，輸入也接受 JSON 數字、照字面解析）。時間一律 RFC3339；日期（預計交割日）是 `YYYY-MM-DD`，以台北日期解讀。
@@ -2454,6 +2454,29 @@ portfolio 的現金帳、待交割與撤銷。權限同 position：讀取要 rea
 | `POST /settlements/:id/confirm` | 交割確認：`expected_version`、`effective_at`、`effective_seq`、`reason`、`evidence`。回 `{account, event, settlement, replayed}`（200） |
 | `POST /trades/:event_id/settlement` | 補建待交割（缺口成交與期初待交割共用）：`expected_settle_date`、選填 `currency`。新寫入 201、重送 200；他鍵補建同一成交回 `SETTLEMENT_EXISTS` |
 | `POST /trades/:event_id/cancel` | 撤銷未交割成交：`reason`、`expected_settlement_version`（缺口成交忽略）。回 `{position, settlement, cancel_event_id, replayed}`（200） |
+| `GET /valuation?portfolio_id=&currency=&as_of=&cash_event_bound=&position_event_bound=&settlement_bound=` | 估值（唯讀，7.3）：見下方「估值」 |
+
+### 估值（`GET /valuation`，T-098 7.3）
+
+淨值 ＝ 已入帳現金 ＋ 持股市值 ＋ 應收 − 應付，切點是 `as_of`（RFC3339，預設現在；晚於現在回 400 `INVALID`）。`currency` 只收 `TWD`。
+讀取要 read access；只讀、錯誤⛔ 不帶 `write_outcome`。計算口徑、缺口與重現的前提見 `architecture.md`「估值與淨值（T-098 7.3）」。
+
+* **重現**：三個上界 `cash_event_bound`、`position_event_bound`、`settlement_bound` 要一起帶或都不帶（非負整數；只帶一部分回 400）。
+  不帶時用讀取當下的上界，並在回應的 `bounds` 回傳；帶上先前回應的 `bounds` 重算，帳務部分（現金、持股、應收應付、開帳與缺待交割）逐字相同。
+  價格⛔ 不在重現範圍（日 K 會被修正或事後入庫）。
+* **回應**：
+
+  | 欄位 | 說明 |
+  |---|---|
+  | `as_of`、`currency`、`bounds` | 切點、幣別、這次用的上界（`cash_event_id`、`position_event_id`、`settlement_id`；沒有列是 0） |
+  | `market` | `settled_date`（切點的台北日期之前最近一個交易日）、`expected_date`（切點的台北時間 ≥ 13:30:00 且當天是交易日時是當天，否則等於 `settled_date`）、`after_close`、`calendar`（`confirmed`／`unconfirmed`） |
+  | `opened`、`opening_effective_at`、`cash` | 開帳：上界內、生效時間不晚於切點的 `OPENING` 事件；未開帳時 `cash` 是 null |
+  | `holdings[]` | 股數大於 0 的標的：`shares`、`avg_cost`、`price`、`price_date`、`price_status`（`ok`／`awaiting`／`stale`／`missing`／`calendar_unconfirmed`）、`market_value`（沒有價格時 null）、`included`（只有 `ok` 算進合計） |
+  | `holdings_value`、`receivable`、`payable` | `included` 的市值合計；切點時仍未入現金的應收、應付合計 |
+  | `settlements[]` | 那些應收應付：`settlement_id`、`trade_event_id`、`symbol`、`direction`、`amount`、`expected_settle_date`、`confirmed`（已確認、現金待生效）、`cash_effective_at`、`overdue` |
+  | `complete`、`nav` | 沒有任何缺口時 `complete=true`、`nav` 有值；否則 `nav` 是 null |
+  | `known_total`、`excluded[]` | 已知項目的合計，以及⛔ 沒有算進去的項目（`cash`、`holding:<代號>`、`settlement_gap:<成交 ID>`） |
+  | `gaps[]` | `code` 與相關欄位：`CASH_NOT_OPENED`；`PRICE_MISSING`／`PRICE_STALE`／`PRICE_AWAITING_TODAY`／`CALENDAR_UNCONFIRMED`（`symbol`、`price_date`）；`SETTLEMENT_GAP`（`trade_event_id`、`symbol`、`trade_occurred_at`）；`SETTLEMENT_OVERDUE`（`settlement_id`、`trade_event_id`、`symbol`、`expected_settle_date`）；`FX_UNAVAILABLE` 保留給 T-097、首版⛔ 不會出現 |
 
 ### 冪等鍵與操作的建立時間
 

@@ -243,6 +243,17 @@ func NewServer(
 		protected.POST("/positions/:symbol/adjustments", ph.Adjust)
 
 		lh := handler.NewCashLedgerHandler(ledgerRepo, portfolioRepoForScope, log)
+		// T-098 7.3：估值的價格狀態要共用的交易日判斷（請求時才從 scheduler 取，跟交易分析相同）。
+		lh.SetTradingDay(func() portfolio.DayJudge {
+			if sched == nil {
+				return nil
+			}
+			if j := sched.TradingDay(); j != nil {
+				return j
+			}
+			return nil
+		})
+		protected.GET("/valuation", lh.Valuation)
 		protected.GET("/cash/account", lh.GetAccount)
 		protected.POST("/cash/account", lh.OpenAccount)
 		protected.GET("/cash/events", lh.ListEvents)

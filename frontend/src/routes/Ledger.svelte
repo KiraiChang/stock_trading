@@ -1,11 +1,12 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import Layout from '../components/layout/Layout.svelte'
+  import ValuationCard from '../components/ledger/ValuationCard.svelte'
   import { ApiError } from '../lib/api/client'
   import { listPortfolios, type Portfolio } from '../lib/api/portfolios'
   import {
-    getCashAccount, ledgerCodeLabel, ledgerPaths, listCashEvents, listOpeningCandidates, listSettlementGaps, listSettlements,
-    type CashAccount, type CashEvent, type CashWriteResult, type CancelTradeResult, type CreateSettlementResult,
+    getCashAccount, getValuation, ledgerCodeLabel, ledgerPaths, listCashEvents, listOpeningCandidates, listSettlementGaps, listSettlements,
+    type CashAccount, type Valuation, type CashEvent, type CashWriteResult, type CancelTradeResult, type CreateSettlementResult,
     type SettlementTrade, type TradeSettlement,
   } from '../lib/api/ledger'
   import { ledgerOps, opsChanged, describeUnconfirmed, UNSUPPORTED_MESSAGE, SUPERSEDED_MESSAGE, type FrozenOp, type LedgerOutcome } from '../lib/ledgerOps'
@@ -15,6 +16,7 @@
 
   // T-098 7.2「帳務」頁：現金帳（開帳、餘額、入出金與更正、明細）、待交割（確認、撤銷）、缺口、期初待交割，
   // 以及這個 portfolio 所有未確認的帳務操作（含各標的的成交），可逐筆用原內容重送。
+  // 7.3：最上方的「淨值」卡（GET /valuation），寫入成功後跟其他區塊一起重新載入。
   // 寫入一律經過 ledgerOps（凍結請求、冪等鍵、跨分頁寫入鎖）。
 
   let portfolios: Portfolio[] = []
@@ -33,6 +35,9 @@
   let candidates: SettlementTrade[] = []
   let cutoff: string | null = null
   let candidateFilter = { symbol: '', from: '' }
+  // T-098 7.3：淨值卡。估值失敗只影響這張卡（⛔ 不擋其他區塊）。
+  let valuation: Valuation | null = null
+  let valuationError = ''
 
   const supported = ledgerOps.supported()
   let busy = false
@@ -73,6 +78,10 @@
     const mySeq = ++loadSeq
     if (p <= 0) return
     loading = true
+    const valuationLoad = getValuation(p).then(
+      (v) => ({ v, err: '' }),
+      (err) => ({ v: null, err: err instanceof ApiError ? err.message : '載入淨值失敗' }),
+    )
     try {
       const [acc, evs, sts, gs, cands] = await Promise.all([
         getCashAccount(p), listCashEvents(p, 50), listSettlements(p), listSettlementGaps(p),
@@ -91,6 +100,11 @@
       if (mySeq !== loadSeq) return
       loadError = err instanceof ApiError ? err.message : '載入帳務失敗'
     } finally {
+      const val = await valuationLoad
+      if (mySeq === loadSeq && p === $selectedPortfolioID) {
+        valuation = val.v
+        valuationError = val.err
+      }
       if (mySeq === loadSeq) loading = false
     }
   }
@@ -102,6 +116,7 @@
     account = null
     initialized = false
     events = []; settlements = []; gaps = []; candidates = []
+    valuation = null; valuationError = ''
     notice = ''
     await loadAll()
   }
@@ -337,6 +352,8 @@
         {/each}
       </div>
     {/if}
+
+    <ValuationCard {valuation} error={valuationError} {loading} />
 
     <div class="grid lg:grid-cols-2 gap-4">
       <div class="bg-panel border border-border rounded-xl p-4 space-y-2" data-testid="cash-account">

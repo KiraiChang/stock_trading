@@ -16,6 +16,7 @@ import (
 
 	"github.com/trading/backend/internal/config"
 	"github.com/trading/backend/internal/database"
+	"github.com/trading/backend/internal/portfolio"
 	"github.com/trading/backend/internal/store"
 )
 
@@ -63,6 +64,7 @@ func newLedgerAPI(t *testing.T, withUser bool) *ledgerAPI {
 	ledger := store.NewCashLedgerRepo(db)
 	ph := NewPositionHandler(store.NewPositionRepo(db), ledger, access, zap.NewNop())
 	lh := NewCashLedgerHandler(ledger, access, zap.NewNop())
+	lh.SetTradingDay(func() portfolio.DayJudge { return planJudgeStub{} })
 	r := gin.New()
 	if withUser {
 		r.Use(func(c *gin.Context) { c.Set("user_id", uint64(7)) })
@@ -87,6 +89,7 @@ func registerLedgerRoutes(r *gin.Engine, lh *CashLedgerHandler) {
 	r.POST("/settlements/:id/confirm", lh.Confirm)
 	r.POST("/trades/:event_id/settlement", lh.CreateSettlement)
 	r.POST("/trades/:event_id/cancel", lh.Cancel)
+	r.GET("/valuation", lh.Valuation)
 }
 
 func (a *ledgerAPI) ts(d time.Duration) string { return a.cutoff.Add(d).Format(time.RFC3339) }

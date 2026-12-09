@@ -293,6 +293,8 @@ type CashLedgerRepo interface {
 	ListCashEvents(ctx context.Context, portfolioID uint64, currency string, limit int) ([]CashEvent, error)
 	OpenCashAccount(ctx context.Context, req OpenCashAccountRequest) (*CashLedgerResult, error)
 	RecordCashEvent(ctx context.Context, req CashEventRequest) (*CashLedgerResult, error)
+	// GetLedgerValuation：T-098 7.3 估值的帳務事實（同一個唯讀快照，見 cash_ledger_valuation.go）。
+	GetLedgerValuation(ctx context.Context, req LedgerValuationRequest) (*LedgerValuation, error)
 }
 
 func NewCashLedgerRepo(db *sqlx.DB) CashLedgerRepo {

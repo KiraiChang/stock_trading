@@ -321,7 +321,7 @@ Svelte 單頁應用（`frontend/src/routes/`），登入後由 Sidebar 切換：
 | 個股分析 | `analysis` | 輸入股票代號觸發分析（`POST /analysis`），顯示支撐/壓力/進場/停損/停利，可對歷史分析手動重新驗證或刪除 |
 | 支撐/壓力機率分析 | `sr-zones` | 輸入股票代號觸發 SR Zone Scoring（`POST /sr-zones`），顯示機率模型算出的區間、機率、EV/RR、可拆解交易分數；另有「訓練/更新機率模型」區塊（`POST /sr-zones/train`）。詳見 [sr-zone-scoring.md](./sr-zone-scoring.md) |
 | Trade Analysis | `positions` / `trade-analysis` | 輸入股票代號產生 FLAT/LONG 共用交易決策；底層使用 immutable ledger、AVG projection、SR Zone snapshot 與 `position_analyses` 快照 ；成交表單有成交時間、預計交割日（現金帳已開且不早於期初切點時必填）與送出前的試算，交易流水標出已撤銷的成交（T-098 7.2） |
-| 帳務 | `ledger` | 跟著目前選的 portfolio：現金帳（開帳、現在餘額與投影餘額、入出金與差額更正、明細）、待交割（交割確認、撤銷、逾期以台北日期標示）、切點之後的缺口、切點前成交的期初待交割，以及這個 portfolio 所有未確認的帳務操作（可用原內容重送）。API 見 [api-reference.md](./api-reference.md)「Cash Ledger API」（T-098 7.2） |
+| 帳務 | `ledger` | 跟著目前選的 portfolio：現金帳（開帳、現在餘額與投影餘額、入出金與差額更正、明細）、待交割（交割確認、撤銷、逾期以台北日期標示）、切點之後的缺口、切點前成交的期初待交割，以及這個 portfolio 所有未確認的帳務操作（可用原內容重送）；最上方是「淨值」卡（現在的估值與缺口，T-098 7.3）。API 見 [api-reference.md](./api-reference.md)「Cash Ledger API」（T-098 7.2、7.3） |
 | 歷史資料回補 | `backfill` | 勾選監控清單股票回補 K 棒（`POST /market/backfill`）；下方另有「手動計算指標」（`POST /indicators/:symbol/compute`）與「手動評估訊號」（`POST /signals/:symbol/evaluate`）兩個區塊，任意股票代號都可用 |
 | 策略回測 | `backtest` | 送出回測任務（`POST /backtest`）、輪詢狀態、查看結果與逐筆交易 |
 | 籌碼分析 | `chips` | 查詢籌碼摘要、歷史分數、券商分點排行，並可手動同步籌碼資料（`POST /chips/sync`） |
@@ -365,6 +365,41 @@ window），不是另外呼叫 API，因為 `/indicators/:symbol` 只回傳最�
   指紋把每個欄位編成「位元組長度:內容」再算 SHA-256（空值編成 `~`），⛔ 不用分隔字元串接：理由、證據、備註可以含任何字元，
   用分隔字元的話相鄰欄位換一種切法會撞成同一份指紋。指紋⛔ 不含 `operation_created_at` 與操作者。
 * 已開帳、切點之後的成交，「試算」可以先不填預計交割日（後端照保守口徑：不設期限、扣全部預定流出與待付）；正式送出時必填。
+
+### 估值與淨值（T-098 7.3）
+
+正式現金、待交割與持股都在 stock_trading 本地帳（權威）。`GET /valuation` 提供一個 portfolio 在切點 T 的估值，給帳務頁的淨值卡，
+之後也是 T-081 水位的分母。程式在 `backend/internal/store/cash_ledger_valuation.go`（帳務事實）與
+`backend/internal/portfolio/valuation.go`（價格狀態、缺口與淨值的組合）。
+
+* **淨值** ＝ 已入帳現金 ＋ 持股市值 ＋ 應收 − 應付，只有沒有任何缺口時才給；缺價⛔ 不當成 0。不完整時給已知項目的合計與「不含哪些項目」。
+* **四個組成**（T 之後的事件一律排除）：
+  * 已入帳現金：生效時間不晚於 T 的現金事件合計。只在「已開帳」時算：上界內有 `OPENING` 事件、生效時間不晚於 T；
+    帳戶列（`portfolio_cash_accounts`）與它的 `opening_effective_at` ⛔ 不拿來判斷，事後補登的開帳⛔ 不會改掉先前「未開帳」的結果。
+  * 持股：重放 `occurred_at` 不晚於 T 的持股事件，排除被撤銷的成交。撤銷依「原成交時間反映修正」——T 之後才撤銷的成交，T 的估值也排除。
+  * 應收／應付：成交時間不晚於 T、未撤銷，而且仍 `PENDING`、或已確認但交割現金的生效時間晚於 T 的待交割。現金已生效的交割只算在現金，
+    交割前後淨值相同（價格不變時），⛔ 不會重複計入。
+  * 持股市值：股數 × 原始收盤價（`candles` 的 `1d` `close`，⛔ 不用還原價：股數是原始股數），每檔四捨五入到 4 位。
+* **價格**：只用到 T 時已收盤的日 K——日期早於 T 的台北日期，或等於 T 的台北日期且 T 的台北時間 ≥ 13:30:00（13:30:00 整算收盤）。
+  應有的行情日沿用 T-089 的兩個日期：`settled_date`（T 的台北日期之前最近一個交易日）、`expected_date`（T 是交易日的 13:30 起是當天，否則等於
+  `settled_date`）。行情日期等於 `expected_date` 才是 `ok`；收盤後當天的日 K 還沒入庫、用的是前一交易日的是 `awaiting`（畫面寫「等待今日收盤日 K」）；
+  更舊的是 `stale`；沒有任何一根是 `missing`；交易日判斷沒有確認（或日 K 比應有的行情日還新）是 `calendar_unconfirmed`。只有 `ok` 算進淨值。
+  盤中用前一交易日收盤是正常情況；不在自選清單或評估標的池的持股日 K ⛔ 不會自動維護，會一直是過期（納入日 K 維護屬 T-081 的 A5）。
+* **缺口**：`CASH_NOT_OPENED`、`PRICE_MISSING`、`PRICE_STALE`、`PRICE_AWAITING_TODAY`、`CALENDAR_UNCONFIRMED`、`SETTLEMENT_GAP`（期初切點之後、
+  成交時間不晚於 T、未撤銷卻缺待交割列的成交）、`SETTLEMENT_OVERDUE`（預計交割日早於 T 的台北日期、仍未確認；交割日當天還不算）。
+  `FX_UNAVAILABLE` 保留給 T-097（首版只有 TWD）。
+* **重現與一致性**：回應帶三個上界（現金事件、持股事件、待交割的最大 ID，沒有就是 0）。帶上界重算時只看 ID 不超過上界的列，待交割的狀態⛔ 不讀
+  `status` 欄，改從「交割現金事件、撤銷事件是否在上界內」推導。前提：所有帳務寫入都先鎖 portfolio，同一 portfolio 內 ID 的配置順序就是提交順序，
+  上界以內的列在當時都已可見。但三個上界是分三個語句讀的，**一定要來自同一個快照**：整個讀取（上界、帳務與日 K）包在一個唯讀快照
+  （PostgreSQL／MySQL 是 REPEATABLE READ）裡，⛔ 不能改成 READ COMMITTED。反例：讀完持股事件上界、還沒讀待交割上界時，有人撤銷一筆缺待交割列的成交
+  （同一個事務新增 `TRADE_CANCELLED` 與一列 `CANCELLED` 的待交割）。各讀各的話，待交割上界含那一列、持股上界⛔ 不含撤銷事件，那筆成交就被算成
+  `PENDING` 應付，而不是缺口——這個狀態從來沒存在過。2026-12-09 的變異驗證：改成 READ COMMITTED 時，在兩次上界查詢之間插入這筆撤銷的
+  PostgreSQL 測試失敗（缺口消失、多出應付）；只在讀完全部上界之後才提交的並行測試則照樣通過，所以並行測試⛔ 不足以證明快照可以拿掉。
+  * 例外：舊版回退期間的寫入⛔ 不鎖 portfolio，那段時間的估值⛔ 不保證可重現（回退期間本來就暫停正式水位）。
+  * 價格⛔ 不在重現範圍：日 K 修正時會覆寫，當時還沒入庫的日 K 事後也會出現，所以價格狀態與價格類缺口跟著⛔ 不保證重現。回應記下當次用的價格與行情日期，
+    要存估值快照的一方（T-081）自己保存。
+* **已知限制**：股票分割與減資⛔ 不會自動調整持股股數，系統也⛔ 不偵測，由使用者用 ADJUSTMENT 更正；估值快照⛔ 不存 DB；未實現損益與 ROR 屬 T-081。
+* 帳務盤點（缺待交割的成交、已撤銷的成交）的唯讀 SQL 在 `scripts/t098-ledger-inventory.sql`，用法見 `development-workflow.md`「T-098 帳務盤點」。
 
 ### 手動觸發端點（不限監控清單）
 

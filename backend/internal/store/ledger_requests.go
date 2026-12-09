@@ -239,6 +239,10 @@ type ledgerHooks struct {
 	beforeLock func(operation string)
 	// failRejectInsert 讓登記拒絕失敗（驗證 500、⛔ 不帶 not_written）。
 	failRejectInsert bool
+	// afterValuationBounds 在估值讀完上界之後、讀現金之前呼叫（T-098 7.3：驗證快照外的寫入⛔ 不會混進來）。
+	afterValuationBounds func()
+	// afterValuationBoundRead 在估值每讀完一個上界之後呼叫（參數是那張表；T-098 7.3 實作審查 P3：驗證三個上界來自同一個快照）。
+	afterValuationBoundRead func(table string)
 }
 
 // beginLedgerTx 開帳務寫入的交易並設逾時上限（v0.17）：PostgreSQL 用 SET LOCAL（只在這個交易有效）；

@@ -14,6 +14,7 @@ vi.mock('../lib/api/ledger', async (importOriginal) => ({
   listSettlements: vi.fn(),
   listSettlementGaps: vi.fn(),
   listOpeningCandidates: vi.fn(),
+  getValuation: vi.fn(),
 }))
 vi.mock('../lib/ledgerOps', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../lib/ledgerOps')>()),
@@ -26,8 +27,8 @@ vi.mock('../lib/ledgerOps', async (importOriginal) => ({
 import Ledger from './Ledger.svelte'
 import { listPortfolios } from '../lib/api/portfolios'
 import {
-  getCashAccount, listCashEvents, listOpeningCandidates, listSettlementGaps, listSettlements,
-  type CashAccount, type SettlementTrade, type TradeSettlement,
+  getCashAccount, getValuation, listCashEvents, listOpeningCandidates, listSettlementGaps, listSettlements,
+  type CashAccount, type SettlementTrade, type TradeSettlement, type Valuation,
 } from '../lib/api/ledger'
 import { ledgerOps, opsChanged, type FrozenOp, type LedgerOutcome } from '../lib/ledgerOps'
 import { selectedPortfolioID } from '../lib/stores/portfolio'
@@ -56,6 +57,17 @@ const settlement = (id: number, over: Partial<TradeSettlement> = {}): TradeSettl
   created_at: '', updated_at: '', cash_effective_at: null, cash_effective: false, trade: trade(100 + id), ...over,
 })
 
+const valuation = (over: Partial<Valuation> = {}): Valuation => ({
+  portfolio_id: 1, currency: 'TWD', as_of: '2026-12-09T06:00:00Z',
+  bounds: { cash_event_id: 3, position_event_id: 2, settlement_id: 1 },
+  market: { settled_date: '2026-12-08', expected_date: '2026-12-09', after_close: true, calendar: 'confirmed' },
+  opened: true, opening_effective_at: '2026-12-01T01:00:00Z', cash: '10000', holdings_value: '1000',
+  receivable: '0', payable: '1010',
+  holdings: [{ symbol: '2330', shares: '10', avg_cost: '101', price: '100', price_date: '2026-12-09', price_status: 'ok',
+    market_value: '1000', included: true }],
+  settlements: [], complete: true, nav: '9990', known_total: '9990', excluded: [], gaps: [], ...over,
+})
+
 const op = (over: Partial<FrozenOp> = {}): FrozenOp => ({
   key: 'k1', portfolioID: 1, scope: 'cash-event', label: '入金 100', path: '/cash/events', body: '{}',
   createdAt: '2026-12-07T01:00:00Z', ...over,
@@ -82,6 +94,7 @@ beforeEach(() => {
   vi.mocked(listCashEvents).mockResolvedValue([])
   vi.mocked(listSettlements).mockResolvedValue([])
   vi.mocked(listSettlementGaps).mockResolvedValue([])
+  vi.mocked(getValuation).mockResolvedValue(valuation())
   selectedPortfolioID.set(1)
   useAccount(true)
 })
@@ -297,5 +310,61 @@ describe('帳務頁：未確認的操作', () => {
     selectedPortfolioID.set(2)
     await mount()
     expect((screen.getByTestId('save-cash') as HTMLButtonElement).disabled).toBe(true)
+  })
+})
+
+describe('帳務頁：淨值卡（7.3）', () => {
+  it('完整：顯示現金、市值、應收應付與淨值', async () => {
+    await mount()
+    expect(screen.getByTestId('valuation-nav').textContent).toBe('9,990')
+    expect(screen.getByTestId('valuation-cash').textContent).toBe('10,000')
+    expect(screen.getByTestId('valuation-payable').textContent).toBe('1,010')
+    expect(screen.queryByTestId('valuation-gaps')).toBeNull()
+    expect(screen.getByTestId('valuation-holding').getAttribute('data-status')).toBe('ok')
+    expect(getValuation).toHaveBeenCalledWith(1)
+  })
+
+  it('不完整：淨值寫「不完整」、列出已知合計、不含的項目與每個缺口', async () => {
+    vi.mocked(getValuation).mockResolvedValue(valuation({
+      complete: false, nav: null, cash: null, opened: false, known_total: '-1010',
+      holdings: [{ symbol: '2330', shares: '10', avg_cost: '101', price: '100', price_date: '2026-12-08',
+        price_status: 'awaiting', market_value: '1000', included: false }],
+      excluded: ['cash', 'holding:2330', 'settlement_gap:42'],
+      gaps: [
+        { code: 'CASH_NOT_OPENED' },
+        { code: 'PRICE_AWAITING_TODAY', symbol: '2330', price_date: '2026-12-08' },
+        { code: 'SETTLEMENT_GAP', symbol: '2317', trade_event_id: 42, trade_occurred_at: '2026-12-09T02:00:00Z' },
+        { code: 'SETTLEMENT_OVERDUE', symbol: '2330', settlement_id: 7, expected_settle_date: '2026-12-05' },
+      ],
+    }))
+    await mount()
+    expect(screen.getByTestId('valuation-nav').textContent).toBe('不完整')
+    expect(screen.getByTestId('valuation-cash').textContent).toBe('未開帳')
+    expect(screen.getByTestId('valuation-known').textContent).toBe('-1,010')
+    const box = screen.getByTestId('valuation-gaps').textContent ?? ''
+    expect(box).toContain('不含 現金、2330 市值、成交 #42 的應收付')
+    const gaps = screen.getAllByTestId('valuation-gap').map((el) => el.textContent ?? '')
+    expect(gaps[0]).toContain('還沒開帳')
+    expect(gaps[1]).toContain('等待今日（2026-12-09）收盤日 K')
+    expect(gaps[2]).toContain('成交 #42')
+    expect(gaps[3]).toContain('待交割 #7')
+    expect(screen.getByTestId('valuation-holding').getAttribute('data-status')).toBe('awaiting')
+  })
+
+  it('估值失敗只影響淨值卡，其他區塊照常顯示', async () => {
+    vi.mocked(getValuation).mockRejectedValue(new ApiError(500, 'internal server error'))
+    await mount()
+    expect(screen.getByTestId('valuation-error').textContent).toContain('internal server error')
+    expect(screen.getByTestId('cash-balance').textContent).toBe('1,000')
+    expect(screen.queryByTestId('ledger-load-error')).toBeNull()
+  })
+
+  it('寫入成功後淨值跟著重新載入', async () => {
+    await mount()
+    vi.mocked(ledgerOps.submit).mockResolvedValueOnce(ok({ event: { amount: '500', effective_at: '2026-12-07T02:00:00Z' } }))
+    await fireEvent.input(screen.getByTestId('cash-amount'), { target: { value: '500' } })
+    await fireEvent.click(screen.getByTestId('save-cash'))
+    await flush()
+    expect(getValuation).toHaveBeenCalledTimes(2)
   })
 })

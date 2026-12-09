@@ -12,6 +12,7 @@ import (
 	"github.com/shopspring/decimal"
 	"go.uber.org/zap"
 
+	"github.com/trading/backend/internal/portfolio"
 	"github.com/trading/backend/internal/store"
 )
 
@@ -172,6 +173,9 @@ type CashLedgerHandler struct {
 	repo       store.CashLedgerRepo
 	portfolios store.PortfolioRepo
 	log        *zap.Logger
+	// tradingDay／now：估值用（T-098 7.3，見 cash_ledger_valuation.go）。
+	tradingDay func() portfolio.DayJudge
+	now        func() time.Time
 }
 
 func NewCashLedgerHandler(repo store.CashLedgerRepo, portfolios store.PortfolioRepo, log *zap.Logger) *CashLedgerHandler {

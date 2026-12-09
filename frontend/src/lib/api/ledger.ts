@@ -169,6 +169,78 @@ export async function previewTrade(portfolioID: number, input: {
   return apiFetch(`/cash/preview?${params.join('&')}`)
 }
 
+// T-098 7.3：估值（GET /valuation）。淨值＝已入帳現金＋持股市值＋應收−應付；有缺口時 nav 是 null。
+export type PriceStatus = 'ok' | 'awaiting' | 'stale' | 'missing' | 'calendar_unconfirmed'
+export type ValuationGapCode =
+  | 'CASH_NOT_OPENED' | 'PRICE_MISSING' | 'PRICE_STALE' | 'PRICE_AWAITING_TODAY' | 'CALENDAR_UNCONFIRMED'
+  | 'SETTLEMENT_GAP' | 'SETTLEMENT_OVERDUE' | 'FX_UNAVAILABLE'
+
+export interface ValuationBounds {
+  cash_event_id: number
+  position_event_id: number
+  settlement_id: number
+}
+
+export interface ValuationHolding {
+  symbol: string
+  shares: DecimalString
+  avg_cost: DecimalString
+  price: DecimalString | null
+  price_date: string | null
+  price_status: PriceStatus
+  market_value: DecimalString | null
+  included: boolean
+}
+
+export interface ValuationSettlement {
+  settlement_id: number
+  trade_event_id: number
+  symbol: string
+  direction: 'PAY' | 'RECEIVE'
+  amount: DecimalString
+  trade_occurred_at: string
+  expected_settle_date: string
+  confirmed: boolean
+  cash_effective_at: string | null
+  overdue: boolean
+}
+
+export interface ValuationGap {
+  code: ValuationGapCode
+  symbol?: string
+  price_date?: string | null
+  settlement_id?: number
+  trade_event_id?: number
+  expected_settle_date?: string
+  trade_occurred_at?: string
+}
+
+export interface Valuation {
+  portfolio_id: number
+  currency: string
+  as_of: string
+  bounds: ValuationBounds
+  market: { settled_date: string | null; expected_date: string | null; after_close: boolean; calendar: 'confirmed' | 'unconfirmed' }
+  opened: boolean
+  opening_effective_at: string | null
+  cash: DecimalString | null
+  holdings_value: DecimalString
+  receivable: DecimalString
+  payable: DecimalString
+  holdings: ValuationHolding[]
+  settlements: ValuationSettlement[]
+  complete: boolean
+  nav: DecimalString | null
+  known_total: DecimalString
+  excluded: string[]
+  gaps: ValuationGap[]
+}
+
+export async function getValuation(portfolioID: number): Promise<Valuation> {
+  const v = await apiFetch<Valuation>(`/valuation?${pq(portfolioID)}`)
+  return { ...v, holdings: v.holdings ?? [], settlements: v.settlements ?? [], gaps: v.gaps ?? [], excluded: v.excluded ?? [] }
+}
+
 // 寫入端點的路徑（給 ledgerOps 用）
 export const ledgerPaths = {
   openAccount: () => '/cash/account',

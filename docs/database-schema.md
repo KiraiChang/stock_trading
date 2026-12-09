@@ -1502,7 +1502,7 @@ MySQL 官方文件）。
 ## position_transactions / positions
 
 `position_transactions` 是不可變事件帳；支援 `OPENING_BALANCE`、`BUY`、`SELL`、
-`ADJUSTMENT`。BUY/SELL 保存股數、價格、費用與稅；ADJUSTMENT 保存更正後股數、
+`ADJUSTMENT`，以及撤銷未交割成交的 `TRADE_CANCELLED`（T-098，見下方「現金帳、待交割與帳務請求」）。BUY/SELL 保存股數、價格、費用與稅；ADJUSTMENT 保存更正後股數、
 AVG 成本及原因。API 不提供 update/delete。ADJUSTMENT 代表無現金流的帳務校正，
 不改變 `realized_pnl`；有實際成交價與現金流的增減股必須使用 BUY/SELL。
 
@@ -1539,6 +1539,32 @@ NULL 互異，需 MySQL 8.0.13+）。另注意 MySQL 不允許在 `INSERT INTO p
 | realized_pnl | SELL 累積已實現損益 |
 | version | optimistic version；事件 request 必須帶目前版本 |
 | last_event_id / updated_at | projection 對應的最後事件與更新時間；`last_event_id` 以 FK 指向 immutable ledger |
+
+## 現金帳、待交割與帳務請求（T-098，migration 083）
+
+stock_trading 本地帳（T-098）：每個 portfolio／幣別一本現金帳，成交先記待交割，交割確認時才動現金。金額、股數一律 `NUMERIC(18,4)`
+（MySQL `DECIMAL(18,4)`；SQLite 只用在單元測試，持股帳仍是 `REAL`），Go 用 `shopspring/decimal`，加總與比較在 Go 做
+（PostgreSQL／MySQL 的 `NUMERIC` 加總是精確的，讀現在餘額與估值時在 SQL 加總）。首版只收 `TWD`。
+
+| 表 | 用途與重點欄位 |
+|---|---|
+| `portfolio_cash_accounts` | 每個 `(portfolio_id, currency)` 一列（`UNIQUE`）；**沒有這一列＝尚未開帳**。`projected_balance`：所有已記錄事件（含未來生效）全部生效後的餘額，`CHECK (>= 0)`；`version`、`last_event_id`、`opening_effective_at`（期初切點） |
+| `portfolio_cash_events` | 不可變的現金事件帳（⛔ 不提供 update／delete，更正用新事件）。`event_type`：`OPENING`／`DEPOSIT`／`WITHDRAWAL`／`CORRECTION`／`SETTLEMENT`；`amount` 帶正負（CHECK 依類型限定正負號）；`effective_at`（實際現金生效時間，可以是未來、到時才算進餘額）、`effective_seq`（同時事件次序）、`recorded_at`；`idempotency_key`＋`request_hash`；`reason`、`evidence`；`settlement_id`（只有 `SETTLEMENT` 有，`UNIQUE`：一筆待交割最多一筆交割現金事件）、`ref_event_id`。索引 `(account_id, effective_at, effective_seq, id)` |
+| `position_trade_settlements` | 每筆 BUY／SELL 最多一列（`UNIQUE(trade_event_id)`）。`direction`（`PAY`／`RECEIVE`）、`amount`（> 0：買入＝成交額＋手續費，賣出＝成交額−手續費−稅；成交額＝股數×單價四捨五入到 4 位）、`expected_settle_date`（使用者輸入的台北日期）、`status`（`PENDING`／`SETTLED`／`CANCELLED`，CHECK：`SETTLED` ⇔ `cash_event_id` 有值、`CANCELLED` ⇔ `cancel_event_id` 有值）、`version` |
+| `ledger_requests` | 帳務寫入的冪等登記，每個 `(portfolio_id, idempotency_key)` 一列，成功（`SUCCEEDED`，`result_kind`＋`result_id`）與拒絕（`REJECTED`，`code`、`message`、`details`）都記、⛔ 不分端點；`operation_created_at` 是客戶端建立操作的時間。拒絕紀錄首版不清除 |
+| `position_transactions.cancels_event_id` | 只有 `TRADE_CANCELLED` 有值：被撤銷的原成交 ID（FK 自己、`UNIQUE`：一筆成交最多一筆撤銷）。可為 NULL，舊版的 INSERT 不受影響 |
+
+**重放契約**
+
+* 現金：依「生效時間 → 期初排最前 → 同時事件次序 → ID」重放；寫入時檢查插入點之後的每一點（含未來各點）都不小於零。
+  同一時點、同一次序的事件只靠 ID 排序而會改變非負判定時拒絕（`CASH_ORDER_AMBIGUOUS`），要補次序證據。
+* 持股：依 `(occurred_at, id)` 重放，先收集 `TRADE_CANCELLED` 指向的原成交，重放時排除它們；撤銷事件本身⛔ 不計算。
+  舊版（T-098 之前）遇到 `TRADE_CANCELLED` 會回 unsupported、整筆回滾（fail-closed）。
+* 所有帳務寫入都先鎖 `portfolios` 那一列，所以同一 portfolio 內三張帳表的 ID 配置順序就是提交順序。
+* **估值的上界**（T-098 7.3）：`GET /valuation` 回傳快照當下這個 portfolio 在 `portfolio_cash_events`、`position_transactions`、
+  `position_trade_settlements` 的最大 ID（沒有列是 0）。帶上界重算時只看 ID 不超過上界的列；待交割的狀態⛔ 不讀 `status` 欄，
+  改從 `cash_event_id`、`cancel_event_id`（撤銷事件在持股事件帳）是否在上界內推導；開帳只看上界內的 `OPENING` 事件。
+  口徑見 `architecture.md`「估值與淨值（T-098 7.3）」。
 
 ## position_analyses
 

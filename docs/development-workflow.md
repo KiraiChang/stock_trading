@@ -514,6 +514,14 @@ dev_token && curl -s -H "Authorization: Bearer $TOKEN" localhost:18080/api/v1/sc
   `trading_selected_portfolio_id` 再開首頁，畫面元素用 `data-testid` 找；每一步留截圖與畫面文字。
 * 要在同一個分頁裡「先失敗、再恢復」（例如停掉 python-server 再啟動）時，在腳本裡等一段時間，由主機端在那段時間裡停、啟動容器。
 * 較晚回應的時序⛔ 不在瀏覽器裡驗（不穩定），交給前端元件測試控制。
+* **要安全環境的頁面**（帳務寫入要 Web Locks 與 `crypto.randomUUID()`，只在 HTTPS 或 localhost 提供）：`http://backend:8080` ⛔ 不是安全環境，
+  寫入按鈕會停用；Chromium 的 `--unsafely-treat-insecure-origin-as-secure` 在一般的 `launch()` ⛔ 沒有生效。改用
+  `docker run --network container:stock_trading_dev-backend-1`、打 `http://localhost:8080`（共用 backend 容器的網路，localhost 是安全環境）。
+  2026-12-09 T-098 7.2 的驗收這樣做。
+* 帶秒的 `datetime-local`：Playwright 的 `fill` 回 `Malformed value`，改用 `evaluate` 直接設值再送 `input` 事件（跟使用者輸入一樣觸發 `bind:value`）。
+* 用 `page.route` 模擬回應遺失（`route.fetch()` 讓伺服器照常寫入，再 `route.abort()`）或固定延遲時，⛔ 不用 `times=1`：同路徑的 GET（帶查詢字串）
+  也會符合、把次數用掉；在處理函式裡只攔第一個 POST，其他一律 `continue_()`。用 `page.route` 控制的固定延遲是確定的，跟上一條的「較晚回應」不同。
+* 兩個分頁要放在同一個 browser context（共用 localStorage 與 Web Locks）。
 
 **復原與丟棄**（成功或中途失敗都要做；服務復原先做、⛔ 不依賴資料丟棄）：
 

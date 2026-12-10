@@ -522,6 +522,13 @@ dev_token && curl -s -H "Authorization: Bearer $TOKEN" localhost:18080/api/v1/sc
 * 用 `page.route` 模擬回應遺失（`route.fetch()` 讓伺服器照常寫入，再 `route.abort()`）或固定延遲時，⛔ 不用 `times=1`：同路徑的 GET（帶查詢字串）
   也會符合、把次數用掉；在處理函式裡只攔第一個 POST，其他一律 `continue_()`。用 `page.route` 控制的固定延遲是確定的，跟上一條的「較晚回應」不同。
 * 兩個分頁要放在同一個 browser context（共用 localStorage 與 Web Locks）。
+* 要看某個切點的淨值卡（例如除息日上午）：卡片⛔ 沒有切點參數，用 `page.route` 攔估值的 GET、`route.continue_(url=原網址＋as_of)`，卡片就顯示那個切點的估值；
+  其他時點的數字用 API 帶 `as_of` 核對。2026-12-10 T-098 7.4.3 這樣驗除息日 11:00 的缺口。
+* Playwright 的 `has_text` 是不分大小寫的子字串比對：用「選項含 SELL」找下拉選單時，名稱含 `oversell` 的 portfolio 下拉選單也會符合；驗收 portfolio 的名稱避開畫面上的關鍵字，或用 `data-testid` 排除。
+
+**新版 image ⛔ 不經過 compose 也可以**（T-098 7.4.3）：只驗一個版本時，在 worktree 用 `docker build -f backend/Dockerfile -t stock_trading_dev-backend:驗收標籤 .` 建，
+驗收 override 用 `image:` 指定它；`latest` 從頭到尾⛔ 不變，復原時⛔ 不需要 `:pre-<案號>`，只要照下面的步驟重建容器（`--no-build`），最後刪掉驗收標籤。
+worktree 要是乾淨的（`git status --porcelain` 為空），image 才對得上 commit。
 
 **同一個驗收庫換 image、換資料庫（T-098 7.3.3 的回退與備份還原演練）**：
 

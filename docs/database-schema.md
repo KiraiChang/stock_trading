@@ -1540,7 +1540,7 @@ NULL 互異，需 MySQL 8.0.13+）。另注意 MySQL 不允許在 `INSERT INTO p
 | version | optimistic version；事件 request 必須帶目前版本 |
 | last_event_id / updated_at | projection 對應的最後事件與更新時間；`last_event_id` 以 FK 指向 immutable ledger |
 
-## 現金帳、待交割與帳務請求（T-098，migration 083）
+## 現金帳、待交割與帳務請求（T-098，migration 083、084）
 
 stock_trading 本地帳（T-098）：每個 portfolio／幣別一本現金帳，成交先記待交割，交割確認時才動現金。金額、股數一律 `NUMERIC(18,4)`
 （MySQL `DECIMAL(18,4)`；SQLite 只用在單元測試，持股帳仍是 `REAL`），Go 用 `shopspring/decimal`，加總與比較在 Go 做
@@ -1549,8 +1549,9 @@ stock_trading 本地帳（T-098）：每個 portfolio／幣別一本現金帳，
 | 表 | 用途與重點欄位 |
 |---|---|
 | `portfolio_cash_accounts` | 每個 `(portfolio_id, currency)` 一列（`UNIQUE`）；**沒有這一列＝尚未開帳**。`projected_balance`：所有已記錄事件（含未來生效）全部生效後的餘額，`CHECK (>= 0)`；`version`、`last_event_id`、`opening_effective_at`（期初切點） |
-| `portfolio_cash_events` | 不可變的現金事件帳（⛔ 不提供 update／delete，更正用新事件）。`event_type`：`OPENING`／`DEPOSIT`／`WITHDRAWAL`／`CORRECTION`／`SETTLEMENT`；`amount` 帶正負（CHECK 依類型限定正負號）；`effective_at`（實際現金生效時間，可以是未來、到時才算進餘額）、`effective_seq`（同時事件次序）、`recorded_at`；`idempotency_key`＋`request_hash`；`reason`、`evidence`；`settlement_id`（只有 `SETTLEMENT` 有，`UNIQUE`：一筆待交割最多一筆交割現金事件）、`ref_event_id`。索引 `(account_id, effective_at, effective_seq, id)` |
+| `portfolio_cash_events` | 不可變的現金事件帳（⛔ 不提供 update／delete，更正用新事件）。`event_type`：`OPENING`／`DEPOSIT`／`WITHDRAWAL`／`CORRECTION`／`SETTLEMENT`／`DIVIDEND`（084）；`amount` 帶正負（CHECK 依類型限定正負號）；`effective_at`（實際現金生效時間，可以是未來、到時才算進餘額）、`effective_seq`（同時事件次序）、`recorded_at`；`idempotency_key`＋`request_hash`；`reason`、`evidence`；`settlement_id`（只有 `SETTLEMENT` 有，`UNIQUE`：一筆待交割最多一筆交割現金事件）、`ref_event_id`、`dividend_id`（084：只有 `DIVIDEND` 有、`amount` > 0，CHECK `DIVIDEND` ⇔ `dividend_id` 有值；FK 指向 `portfolio_dividends`、`UNIQUE`：一筆股利權利最多入帳一次）。索引 `(account_id, effective_at, effective_seq, id)` |
 | `position_trade_settlements` | 每筆 BUY／SELL 最多一列（`UNIQUE(trade_event_id)`）。`direction`（`PAY`／`RECEIVE`）、`amount`（> 0：買入＝成交額＋手續費，賣出＝成交額−手續費−稅；成交額＝股數×單價四捨五入到 4 位）、`expected_settle_date`（使用者輸入的台北日期）、`status`（`PENDING`／`SETTLED`／`CANCELLED`，CHECK：`SETTLED` ⇔ `cash_event_id` 有值、`CANCELLED` ⇔ `cancel_event_id` 有值）、`version` |
+| `portfolio_dividends` | 人工現金股利（084），只新增、⛔ 不更新。`entry_type`：`ENTITLEMENT`（股利權利：`symbol`、`ex_date`、`expected_pay_date`、`expected_amount`（預估淨額，> 0）、選填 `gross_amount`、`deduction_note`）或 `CANCEL`（`cancels_dividend_id` 指向被撤銷的權利、`UNIQUE`：最多撤銷一次）；CHECK 依種類限定必填欄位。`reason`、`evidence`、`idempotency_key`（`UNIQUE(portfolio_id, idempotency_key)`）＋`request_hash`。索引 `(portfolio_id, symbol, ex_date)`。**狀態⛔ 不存**，讀取時推導：有 `CANCEL` 列是已撤銷，有 `DIVIDEND` 現金事件是已入帳，都沒有是待入帳 |
 | `ledger_requests` | 帳務寫入的冪等登記，每個 `(portfolio_id, idempotency_key)` 一列，成功（`SUCCEEDED`，`result_kind`＋`result_id`）與拒絕（`REJECTED`，`code`、`message`、`details`）都記、⛔ 不分端點；`operation_created_at` 是客戶端建立操作的時間。拒絕紀錄首版不清除 |
 | `position_transactions.cancels_event_id` | 只有 `TRADE_CANCELLED` 有值：被撤銷的原成交 ID（FK 自己、`UNIQUE`：一筆成交最多一筆撤銷）。可為 NULL，舊版的 INSERT 不受影響 |
 
@@ -1564,7 +1565,14 @@ stock_trading 本地帳（T-098）：每個 portfolio／幣別一本現金帳，
 * **估值的上界**（T-098 7.3）：`GET /valuation` 回傳快照當下這個 portfolio 在 `portfolio_cash_events`、`position_transactions`、
   `position_trade_settlements` 的最大 ID（沒有列是 0）。帶上界重算時只看 ID 不超過上界的列；待交割的狀態⛔ 不讀 `status` 欄，
   改從 `cash_event_id`、`cancel_event_id`（撤銷事件在持股事件帳）是否在上界內推導；開帳只看上界內的 `OPENING` 事件。
-  口徑見 `architecture.md`「估值與淨值（T-098 7.3）」。
+  口徑見 `architecture.md`「估值與淨值（T-098 7.3）」。7.4 起多一個上界：`portfolio_dividends` 的最大 ID，股利權利的撤銷也只看上界內的 `CANCEL` 列。
+* **股利調整**（T-098 7.4）：`ref_event_id` 指向 `DIVIDEND` 的 `CORRECTION`。只能直接引用 `DIVIDEND`、要依現金重放的排序嚴格排在原股利之後；
+  其他類型的事件⛔ 不能引用 `DIVIDEND`。一筆股利的收益 ＝ `DIVIDEND` ＋ 引用它的股利調整。
+* **084 的 Down**：只要有任何 `portfolio_dividends` 列或 `DIVIDEND` 現金事件，第一個語句（寫進帶 `CHECK (dividend_rows = 0)` 的暫存表）就失敗、
+  整個 Down 回滾，⛔ 不會跑到任何 DDL。回退 image 時保留 084、⛔ 不跑 Down（舊版接受 DB 多出較新的版本）。
+* **SQLite 的 084 重建現金事件表**（改不了 CHECK）：重建表的自我外鍵 `ref_event_id` 指向重建表本身（`portfolio_cash_events_new`／`_old`），
+  改名時 SQLite 會一起改成正式表名。⛔ 不能直接寫正式表名：DROP 舊表的隱含 DELETE 會把重建表裡引用舊列的更正記成外鍵違規，
+  帳本只要有一筆引用其他事件的 `CORRECTION`，升降版都會在 commit 時失敗。之後重建有自我外鍵的表照同樣做法。
 
 ## position_analyses
 

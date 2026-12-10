@@ -226,6 +226,22 @@ func (r *positionRepo) replayPosition(ctx context.Context, tx *sqlx.Tx, portfoli
 	return current, nil
 }
 
+// PositionOversellError：重放到一筆賣出時股數不足（T-098 7.4 C）。仍算 ErrPositionInvalidEvent（成交補登等其他路徑
+// 照舊回 INVALID）；撤銷的寫入把它轉成 CANCEL_CAUSES_OVERSELL（CancelOversellError）。
+type PositionOversellError struct {
+	SellEventID     uint64
+	OccurredAt      time.Time
+	SellShares      decimal.Decimal
+	AvailableShares decimal.Decimal
+}
+
+func (e *PositionOversellError) Error() string {
+	return fmt.Sprintf("%v: SELL shares exceed current position (event %d sells %s, %s available)",
+		ErrPositionInvalidEvent, e.SellEventID, e.SellShares.String(), e.AvailableShares.String())
+}
+
+func (e *PositionOversellError) Is(target error) bool { return target == ErrPositionInvalidEvent }
+
 // applyPositionEvent 以 decimal 重放一筆事件。BUY 後的 AVG 與 SELL 的已實現損益都四捨五入
 // （遠離零）到 4 位，每一步取整，重放結果可重現。
 func applyPositionEvent(position *Position, event *PositionTransaction) error {
@@ -244,7 +260,8 @@ func applyPositionEvent(position *Position, event *PositionTransaction) error {
 		}
 		qty := event.Shares.Decimal
 		if qty.GreaterThan(position.Shares) {
-			return fmt.Errorf("%w: SELL shares exceed current position", ErrPositionInvalidEvent)
+			return &PositionOversellError{SellEventID: event.ID, OccurredAt: ledgerTime(event.OccurredAt),
+				SellShares: qty, AvailableShares: position.Shares}
 		}
 		pnl := qty.Mul(event.Price.Decimal.Sub(position.AvgCost)).Sub(event.Fee).Sub(event.Tax).Round(LedgerScale)
 		position.RealizedPnL = position.RealizedPnL.Add(pnl)

@@ -17,6 +17,7 @@
   } from '../lib/utils/tradePlanStatus'
   import { formatLedgerDecimal, ledgerSign, parseLedgerDecimal, type LedgerDecimalResult } from '../lib/utils/decimal'
   import { getCashAccount, ledgerCodeLabel, previewTrade, type TradePreview, type TradeWriteResult } from '../lib/api/ledger'
+  import { withLaterAdjustments } from '../lib/utils/dividend'
   import { describeUnconfirmed, ledgerOps, opsChanged, UNSUPPORTED_MESSAGE, SUPERSEDED_MESSAGE, type FrozenOp, type LedgerOutcome } from '../lib/ledgerOps'
   import { formatTaipei, isBefore, isDateInput, taipeiInputToRFC3339, taipeiNowInput } from '../lib/utils/ledgerTime'
 
@@ -296,7 +297,9 @@
         markWritten(k)
         const st = out.data?.settlement
         const settleText = st ? `；${st.direction === 'PAY' ? '待付' : '待收'} ${dec(st.amount)}，預計 ${st.expected_settle_date.slice(5, 10)} 交割` : ''
-        noticeByKey = { ...noticeByKey, [k]: out.replayed ? `${label}：沿用原成交${settleText}` : `${label}已寫入${settleText}` }
+        // T-098 7.4：之後有 ADJUSTMENT 時提醒（回應當下重新計算，重送也一樣；跟帳務頁共用同一個函式）
+        const base = out.replayed ? `${label}：沿用原成交${settleText}` : `${label}已寫入${settleText}`
+        noticeByKey = { ...noticeByKey, [k]: withLaterAdjustments(base, out.data) }
         if (isCurrent(s)) {
           onOk()
           await load(s)
@@ -689,6 +692,11 @@
         <input bind:value={adjustment.avgCost} type="text" inputmode="decimal" placeholder="更正後 AVG" data-testid="adjust-avg" class="w-full bg-surface border border-border rounded px-2 py-2 text-white" />
         <input bind:value={adjustment.reason} placeholder="必填：更正原因" data-testid="adjust-reason" class="w-full bg-surface border border-border rounded px-2 py-2 text-white" />
         <input bind:value={adjustment.occurredAt} type="datetime-local" step="1" data-testid="adjust-occurred" title="更正時間（台北）" class="w-full bg-surface border border-border rounded px-2 py-2 text-white" />
+        <p class="text-xs text-muted" data-testid="adjust-hint">
+          ADJUSTMENT 是設成目標值的人工校正。配股：時間填除權日 13:30:00；更正後股數＝那一刻的股數＋配股股數，
+          更正後 AVG＝那一刻的總成本 ÷ 更正後股數。之後撤銷或補登時間更早的成交，股數會回到這筆的目標值，要重做一次。
+          零股折發的現金到帳務頁登錄成現金股利。
+        </p>
         {#if adjustPending}
           <div class="border border-yellow-700/60 rounded p-2 text-xs space-y-1" data-testid="adjust-pending">
             <p class="text-yellow-300">未確認的更正：{adjustPending.label}（建立 {formatTaipei(adjustPending.createdAt)}）</p>

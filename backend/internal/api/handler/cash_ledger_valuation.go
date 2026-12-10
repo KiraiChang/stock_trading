@@ -34,8 +34,9 @@ func valuationBadRequest(c *gin.Context, msg string) {
 }
 
 // Valuation：GET /valuation?portfolio_id=&currency=&as_of=&cash_event_bound=&position_event_bound=&settlement_bound=
+// &dividend_bound=
 //   - as_of：RFC3339，預設現在；晚於現在回 400（價格未知）。
-//   - 三個上界要一起帶或都不帶（非負整數）；帶了就是重現先前的結果。
+//   - 四個上界要一起帶或都不帶（非負整數；T-098 7.4 加上 dividend_bound）；帶了就是重現先前的結果。
 func (h *CashLedgerHandler) Valuation(c *gin.Context) {
 	portfolioID, ok := h.readPortfolio(c)
 	if !ok {
@@ -80,8 +81,8 @@ func (h *CashLedgerHandler) Valuation(c *gin.Context) {
 }
 
 func parseValuationBounds(c *gin.Context) (*store.ValuationBounds, bool) {
-	names := []string{"cash_event_bound", "position_event_bound", "settlement_bound"}
-	var values [3]uint64
+	names := []string{"cash_event_bound", "position_event_bound", "settlement_bound", "dividend_bound"}
+	var values [4]uint64
 	given := 0
 	for i, name := range names {
 		raw := strings.TrimSpace(c.Query(name))
@@ -100,9 +101,10 @@ func parseValuationBounds(c *gin.Context) (*store.ValuationBounds, bool) {
 	case 0:
 		return nil, true
 	case len(names):
-		return &store.ValuationBounds{CashEventID: values[0], PositionEventID: values[1], SettlementID: values[2]}, true
+		return &store.ValuationBounds{CashEventID: values[0], PositionEventID: values[1], SettlementID: values[2],
+			DividendID: values[3]}, true
 	default:
-		valuationBadRequest(c, "cash_event_bound, position_event_bound and settlement_bound must be given together")
+		valuationBadRequest(c, "cash_event_bound, position_event_bound, settlement_bound and dividend_bound must be given together")
 		return nil, false
 	}
 }

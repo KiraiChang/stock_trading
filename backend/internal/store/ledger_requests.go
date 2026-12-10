@@ -34,6 +34,10 @@ const (
 	LedgerOpConfirmSettle    = "CONFIRM_SETTLEMENT"
 	LedgerOpCreateSettlement = "CREATE_SETTLEMENT"
 	LedgerOpCancelTrade      = "CANCEL_TRADE"
+	// T-098 7.4 人工現金股利。
+	LedgerOpCreateDividend  = "CREATE_DIVIDEND"
+	LedgerOpReceiveDividend = "RECEIVE_DIVIDEND"
+	LedgerOpCancelDividend  = "CANCEL_DIVIDEND"
 
 	ledgerStatusSucceeded = "SUCCEEDED"
 	ledgerStatusRejected  = "REJECTED"
@@ -41,6 +45,8 @@ const (
 	ledgerResultPositionEvent = "position_transaction"
 	ledgerResultCashEvent     = "cash_event"
 	ledgerResultSettlement    = "settlement"
+	// ledgerResultDividend：股利權利列的 ID（登錄與撤銷的結果都回那筆權利現在的狀態）。
+	ledgerResultDividend = "dividend"
 
 	// 錯誤契約的穩定 code（handler 原樣回給前端）。
 	LedgerCodeInvalid             = "INVALID"
@@ -56,6 +62,10 @@ const (
 	LedgerCodeOperationExpired    = "OPERATION_EXPIRED"
 	LedgerCodeBusy                = "LEDGER_BUSY"
 	LedgerCodeNotFound            = "NOT_FOUND"
+	// T-098 7.4。
+	LedgerCodeDividendExists       = "DIVIDEND_EXISTS"
+	LedgerCodeDividendNotPending   = "DIVIDEND_NOT_PENDING"
+	LedgerCodeCancelCausesOversell = "CANCEL_CAUSES_OVERSELL"
 
 	// LedgerOperationMaxAge：操作的建立時間早於伺服器現在這麼久，就以 OPERATION_EXPIRED 拒絕（v0.17）。
 	LedgerOperationMaxAge = 330 * 24 * time.Hour
@@ -99,17 +109,20 @@ func (e *SettlementExistsError) Error() string {
 func (e *SettlementExistsError) Is(target error) bool { return target == ErrSettlementExists }
 
 var codeSentinels = map[string]error{
-	LedgerCodeInvalid:            ErrLedgerInvalidInput,
-	LedgerCodeSettlementRequired: ErrSettlementRequired,
-	LedgerCodeVersionConflict:    ErrPositionVersionConflict,
-	LedgerCodeNotPending:         ErrSettlementNotPending,
-	LedgerCodeSettlementExists:   ErrSettlementExists,
-	LedgerCodeAccountExists:      ErrCashAccountExists,
-	LedgerCodeAccountMissing:     ErrCashAccountNotFound,
-	LedgerCodeCashInsufficient:   ErrCashInsufficient,
-	LedgerCodeOrderAmbiguous:     ErrCashOrderAmbiguous,
-	LedgerCodeOperationExpired:   ErrOperationExpired,
-	LedgerCodeNotFound:           ErrSettlementNotFound,
+	LedgerCodeInvalid:              ErrLedgerInvalidInput,
+	LedgerCodeSettlementRequired:   ErrSettlementRequired,
+	LedgerCodeVersionConflict:      ErrPositionVersionConflict,
+	LedgerCodeNotPending:           ErrSettlementNotPending,
+	LedgerCodeSettlementExists:     ErrSettlementExists,
+	LedgerCodeAccountExists:        ErrCashAccountExists,
+	LedgerCodeAccountMissing:       ErrCashAccountNotFound,
+	LedgerCodeCashInsufficient:     ErrCashInsufficient,
+	LedgerCodeOrderAmbiguous:       ErrCashOrderAmbiguous,
+	LedgerCodeOperationExpired:     ErrOperationExpired,
+	LedgerCodeNotFound:             ErrSettlementNotFound,
+	LedgerCodeDividendExists:       ErrDividendExists,
+	LedgerCodeDividendNotPending:   ErrDividendNotPending,
+	LedgerCodeCancelCausesOversell: ErrCancelCausesOversell,
 }
 
 // LedgerErrorCode 把帳務寫入的錯誤對應到錯誤契約的 code 與細節；ok=false 代表不是已知的帳務錯誤（handler 回 500）。
@@ -121,6 +134,9 @@ func LedgerErrorCode(err error) (code string, details map[string]any, ok bool) {
 	var insufficient *CashInsufficientError
 	var ambiguous *CashOrderAmbiguousError
 	var exists *SettlementExistsError
+	var dividendExists *DividendExistsError
+	var oversell *CancelOversellError
+	var invalidDetails *LedgerInvalidError
 	switch {
 	case errors.Is(err, ErrLedgerBusy), errors.Is(err, context.DeadlineExceeded), isLedgerBusy(err):
 		return LedgerCodeBusy, nil, true
@@ -140,6 +156,14 @@ func LedgerErrorCode(err error) (code string, details map[string]any, ok bool) {
 		return LedgerCodeSettlementExists, map[string]any{"settlement_id": exists.SettlementID}, true
 	case errors.Is(err, ErrSettlementExists):
 		return LedgerCodeSettlementExists, nil, true
+	case errors.As(err, &dividendExists):
+		return LedgerCodeDividendExists, map[string]any{"dividend_id": dividendExists.DividendID}, true
+	case errors.Is(err, ErrDividendNotPending):
+		return LedgerCodeDividendNotPending, nil, true
+	case errors.As(err, &oversell):
+		return LedgerCodeCancelCausesOversell, oversell.details(), true
+	case errors.As(err, &invalidDetails):
+		return LedgerCodeInvalid, invalidDetails.Details, true
 	case errors.Is(err, ErrSettlementRequired):
 		return LedgerCodeSettlementRequired, nil, true
 	case errors.Is(err, ErrPositionVersionConflict), errors.Is(err, ErrCashVersionConflict),
@@ -153,7 +177,7 @@ func LedgerErrorCode(err error) (code string, details map[string]any, ok bool) {
 		return LedgerCodeAccountMissing, nil, true
 	case errors.Is(err, ErrOperationExpired):
 		return LedgerCodeOperationExpired, nil, true
-	case errors.Is(err, ErrSettlementNotFound), errors.Is(err, ErrPortfolioNotFound):
+	case errors.Is(err, ErrSettlementNotFound), errors.Is(err, ErrPortfolioNotFound), errors.Is(err, ErrDividendNotFound):
 		return LedgerCodeNotFound, nil, true
 	case errors.Is(err, ErrLedgerInvalidInput), errors.Is(err, ErrCashInvalidEvent),
 		errors.Is(err, ErrPositionInvalidEvent), errors.Is(err, ErrPortfolioRequired):

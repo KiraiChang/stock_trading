@@ -407,7 +407,8 @@ func TestCancelPendingTrade(t *testing.T) {
 		PortfolioID: f.pid, TradeEventID: firstNow.TradeEventID, Reason: "錯登", ExpectedSettlementVersion: firstNow.Version,
 		IdempotencyKey: "cancel-first", OperationCreatedAt: f.now,
 	})
-	if !errors.Is(err, ErrPositionInvalidEvent) {
+	// T-098 7.4 C：撤銷造成後續超賣回 CANCEL_CAUSES_OVERSELL（細節的完整核對在 cash_ledger_dividend_test.go）。
+	if !errors.Is(err, ErrCancelCausesOversell) {
 		t.Fatalf("撤銷造成後續超賣要整筆退回，得到 %v", err)
 	}
 	if got, _ := f.cash.GetSettlement(f.ctx, f.pid, first.Settlement.ID); got.Status != SettlementPending {

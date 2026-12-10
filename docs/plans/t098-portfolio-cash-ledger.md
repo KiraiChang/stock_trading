@@ -1,6 +1,6 @@
-# T-098 現金與資金異動帳本 v0.36
+# T-098 現金與資金異動帳本 v0.39
 
-> v0.6 計畫審查通過；v0.7（2026-12-07）實作中，在 `t098` 分支（⛔ 不在 `init`），7.1 的裁決與 schema 見 7.1.1；v0.8 是 7.1 實作審查的修正（7.1.3）；v0.9 是 7.1 複審的修正（7.1.4），**7.1 於 2026-12-07 複審通過**（`5082e24`）；v0.10 是 7.2 的細部計畫（7.2.1），v0.11～v0.16 是它的六輪複審修正，v0.17 是使用者補充，v0.18 是第七輪複審的使用者定案，v0.19 是第八輪複審修正，2026-12-07 計畫複審通過；v0.20 是 7.2 的實作紀錄（7.2.2）；v0.21 是 7.2 實作審查第 1 輪（`114d3e1`）的修正（7.2.3），2026-12-09 複審通過；v0.22 是複審提出的非阻擋 P3（7.2.3 末），2026-12-09 複審通過；v0.23 是那次複審的提示問題（7.2.3 末），2026-12-09 複審通過；v0.24 是 7.2 的 dev 瀏覽器驗收（7.2.4，`1f9aa7c`，10 個情境全部通過）；v0.25 是 7.2 的 review 結論（7.2.4 末），**7.2 於 2026-12-09 review 通過**，撤銷被後續賣出擋下時的專用錯誤碼列為非阻擋 P3、後續改善；v0.26 是 7.3 的細部計畫（7.3.1），v0.27 是它的審查修正（7.3.1 末「v0.27 修正」），2026-12-09 複審通過；v0.28 是複審的非阻擋 P3（13:30:00 整的行為，7.3.1 末）；v0.29 是 7.3 的實作紀錄（7.3.2）；v0.30 是實作審查第 1 輪修正（P2 持股事件索引、P3 上界要共用快照），2026-12-09 複審通過（`f358ef5`）；v0.31 是 dev 瀏覽器驗收與 C8 演練（7.3.3），v0.32 修正演練時觀察到的持股表欄位間距；v0.33 是 7.3.3 的 review 結論（通過，兩項待修已處理，`b869948`），**7.3 全部完成**；v0.34 是 7.4（人工現金股利、撤銷超賣的提示）的細部計畫，v0.35、v0.36 是它的計畫審查修正，**待確認**；live 啟用等 T-091 的上版鎖解除後再規劃。已確認首版採 stock_trading 本地帳、成交先記待交割、正式現金維持非負，估值匯率由 T-097 統一提供。對應 [待辦清單](../todo.md) 與 [T-081 第 10.1 節](./t081-layered-asset-allocation-and-rebalancing.md)。
+> v0.6 計畫審查通過；v0.7（2026-12-07）實作中，在 `t098` 分支（⛔ 不在 `init`），7.1 的裁決與 schema 見 7.1.1；v0.8 是 7.1 實作審查的修正（7.1.3）；v0.9 是 7.1 複審的修正（7.1.4），**7.1 於 2026-12-07 複審通過**（`5082e24`）；v0.10 是 7.2 的細部計畫（7.2.1），v0.11～v0.16 是它的六輪複審修正，v0.17 是使用者補充，v0.18 是第七輪複審的使用者定案，v0.19 是第八輪複審修正，2026-12-07 計畫複審通過；v0.20 是 7.2 的實作紀錄（7.2.2）；v0.21 是 7.2 實作審查第 1 輪（`114d3e1`）的修正（7.2.3），2026-12-09 複審通過；v0.22 是複審提出的非阻擋 P3（7.2.3 末），2026-12-09 複審通過；v0.23 是那次複審的提示問題（7.2.3 末），2026-12-09 複審通過；v0.24 是 7.2 的 dev 瀏覽器驗收（7.2.4，`1f9aa7c`，10 個情境全部通過）；v0.25 是 7.2 的 review 結論（7.2.4 末），**7.2 於 2026-12-09 review 通過**，撤銷被後續賣出擋下時的專用錯誤碼列為非阻擋 P3、後續改善；v0.26 是 7.3 的細部計畫（7.3.1），v0.27 是它的審查修正（7.3.1 末「v0.27 修正」），2026-12-09 複審通過；v0.28 是複審的非阻擋 P3（13:30:00 整的行為，7.3.1 末）；v0.29 是 7.3 的實作紀錄（7.3.2）；v0.30 是實作審查第 1 輪修正（P2 持股事件索引、P3 上界要共用快照），2026-12-09 複審通過（`f358ef5`）；v0.31 是 dev 瀏覽器驗收與 C8 演練（7.3.3），v0.32 修正演練時觀察到的持股表欄位間距；v0.33 是 7.3.3 的 review 結論（通過，兩項待修已處理，`b869948`），**7.3 全部完成**；v0.34 是 7.4（人工現金股利、撤銷超賣的提示）的細部計畫，v0.35、v0.36 是它的計畫審查修正，2026-12-09 複審通過；v0.37 是 7.4 的實作紀錄（7.4.2）；v0.38 是 7.4 實作審查第 1 輪的修正（7.4.2 末），v0.39 記它的複審結論，**7.4 於 2026-12-10 實作複審通過**、待 dev 瀏覽器驗收（7.4.3）；live 啟用等 T-091 的上版鎖解除後再規劃。已確認首版採 stock_trading 本地帳、成交先記待交割、正式現金維持非負，估值匯率由 T-097 統一提供。對應 [待辦清單](../todo.md) 與 [T-081 第 10.1 節](./t081-layered-asset-allocation-and-rebalancing.md)。
 
 ## 一、目標與範圍
 
@@ -831,7 +831,7 @@ store 介面：`PositionRepo` ⛔ 不變（handler 測試有 stub）；新增 `C
 1. **人工現金股利**（C5 從「延後」改成納入）：可以手動登錄現金股利，現金與淨值要正確，T-081 算 ROR 時能把股利當成投資收益（⛔ 不當成外部投入的資金）。股票股利（配股）⛔ 不另做，評估用 ADJUSTMENT 能不能處理。
 2. **撤銷超賣的提示**（7.2.4 的非阻擋 P3）：撤銷造成後續賣出超賣時，回專用代碼 `CANCEL_CAUSES_OVERSELL` 與那筆賣出的細節，前端用中文指出是哪一筆。
 
-#### 7.4.1 細部計畫（v0.34，2026-12-09；計畫審查的修正見本節末「v0.35 修正」「v0.36 修正」，待確認）
+#### 7.4.1 細部計畫（v0.34，2026-12-09；計畫審查的修正見本節末「v0.35 修正」「v0.36 修正」；v0.36 複審通過，已實作，見 7.4.2）
 
 **使用者確認的口徑**（2026-12-09）
 
@@ -943,6 +943,69 @@ store 介面：`PositionRepo` ⛔ 不變（handler 測試有 stub）；新增 `C
 | P3：`later_adjustments` 的時點 | 定義為回應當下重新計算，首次與重送都一樣；驗收「首次成功 → 新增 ADJUSTMENT → 原鍵重送」只寫一次且顯示新提示 |
 | P3：084 的 Down 遇到既有股利資料 | 回退 image 時保留 084；schema Down 在有股利資料時於任何 DDL 之前拒絕。驗收空庫可降版、帶資料時拒絕且帳表不變 |
 
+**v0.36 複審結論**（2026-12-09，通過）：沒有阻擋項目。非阻擋的驗收註記：現有的 MySQL 腳本從空庫開始，只驗得到空庫的升降版；「有股利資料時 Down 拒絕」要另外建帶資料的案例，實作紀錄寫明實際驗證的範圍。
+
+#### 7.4.2 實作紀錄（v0.37，2026-12-10，已實作、待 review；dev 瀏覽器驗收在審查通過後做，記在 7.4.3）
+
+照 7.4.1 實作 A（現金股利）、B（配股的表單說明與 `later_adjustments`）、C（撤銷超賣）、測試與驗收的第 1～4 項（含 3a）與歸檔。第 5 項（dev 瀏覽器）等實作審查通過、驗收計畫確認後再做。
+
+**程式**
+
+| 位置 | 內容 |
+|---|---|
+| migration 084（三份） | `portfolio_dividends`（只新增：`ENTITLEMENT`／`CANCEL`，CHECK 依列的種類限定必填欄位；`UNIQUE(portfolio_id, idempotency_key)`、`UNIQUE(cancels_dividend_id)`；索引 `(portfolio_id, symbol, ex_date)`）；`portfolio_cash_events` 加 `dividend_id`（FK、`UNIQUE`）、事件類型與正負號的 CHECK 加 `DIVIDEND`（> 0）、新 CHECK「`DIVIDEND` ⇔ `dividend_id` 有值」。SQLite 用 `defer_foreign_keys` 重建現金事件表（照 083 之前的做法）。Down 的防護見下方差異表 |
+| store `cash_ledger_dividend.go`（新） | `CreateDividend`／`ReceiveDividend`／`CancelDividend`（都走 `runLedgerWrite`：鎖 portfolio、`ledger_requests` 冪等、拒絕持久保存）、`ListDividends`（讀取時推導狀態、逾期、收益）、股利調整的規則（`checkDividendRef`）、撤銷超賣的細節（`cancelOversellTx`）、`later_adjustments`（`laterAdjustmentsTx`）、估值用的股利事實（`valuationDividendsTx`） |
+| store 其他 | `cash_ledger_repo.go`（`DIVIDEND`、`dividend_id` 欄位、介面）；`ledger_requests.go`（三個操作、結果種類 `dividend`、三個代碼與對應）；`position_repo.go`（重放遇到賣出超賣回 `PositionOversellError`，仍符合 `ErrPositionInvalidEvent`）；`cash_ledger_write.go`（差額更正檢查股利引用、撤銷把超賣轉成 `CANCEL_CAUSES_OVERSELL`、成交與撤銷的回應帶 `later_adjustments`）；`cash_ledger_valuation.go`（第四個上界 `dividend_id`、股利事實） |
+| portfolio `valuation.go` | `composeDividends`：含息價判斷、應收股利、兩個新缺口、`dividends[]`；`DividendReceivable` 算進已知合計與淨值 |
+| handler 與路由 | `cash_ledger_dividend.go`（新）：`GET`／`POST /dividends`、`POST /dividends/:id/receive`、`POST /dividends/:id/cancel`；`cash_ledger.go` 的 HTTP 對應（`DIVIDEND_EXISTS`、`DIVIDEND_NOT_PENDING` 409，`CANCEL_CAUSES_OVERSELL` 422）；`cash_ledger_valuation.go` 的 `dividend_bound` |
+| 腳本 | `scripts/t098-ledger-inventory.sql` 加第三份清單 `overdue_dividends`（預計發放日早於台北今天、未撤銷、未入帳）；`scripts/test-cash-ledger-pg.sh` 的測試篩選加入股利、撤銷超賣與配股 |
+| 前端 | `lib/api/ledger.ts`（股利型別、`listDividends`、寫入路徑、估值的第四個上界與 `dividends[]`、新缺口、三個代碼的中文）；`lib/utils/dividend.ts`（新：撤銷超賣、`later_adjustments`、股利更正規則、股利狀態與現金明細標籤的中文）；`lib/utils/valuation.ts`（兩個新缺口、`dividend:<ID>`）；帳務頁的「股利」區塊；淨值卡的「應收股利」與股利清單；持股頁的 ADJUSTMENT 說明與 `later_adjustments` 提醒；`backend/internal/ui/dist` 重新 build |
+
+**跟 7.4.1 的差異與補充（請 review 一起確認）**
+
+| 項目 | 做法 |
+|---|---|
+| 084 Down 的防護 | 第一個語句建一張暫存表（欄位帶 `CHECK (dividend_rows = 0)`），把「股利列數＋`DIVIDEND` 現金事件數」寫進去；有資料就 CHECK 失敗、整個 Down 回滾，任何 DDL 都還沒執行。PostgreSQL 用 `ON COMMIT DROP`；SQLite 與 MySQL 先 `DROP ... IF EXISTS` 再建，用完即刪（同一連線殘留的暫存表⛔ 不會擋到下一次） |
+| 084 Down 的驗證範圍 | `migrate_dividend_guard_test.go` 在三種資料庫各跑一次：升版 → 寫入股利權利與 `DIVIDEND` → CHECK 擋下沒有 `dividend_id` 的 `DIVIDEND` → Down 被拒、帳表內容不變 → 只剩權利列照樣被拒 → 清掉股利後 Down 成功（`OPENING` 保留、`dividend_id` 欄位消失、舊 CHECK 擋 `DIVIDEND`）→ 再升版。MySQL 的案例是另外寫的（v0.36 複審的註記），由 `scripts/test-mysql-migrations.sh` 一起跑；範圍照 I-054，只涵蓋 DDL 與這個案例直接下的 SQL，⛔ 不涵蓋 repo 層 |
+| 股利調整的規則代碼 | `INVALID` 的 `details.rule`：`DIVIDEND_CORRECTION_ORDER`（排在原股利之前或同時同次序；帶 `dividend_cash_event_id`、`dividend_effective_at`、`dividend_effective_seq`）、`DIVIDEND_CORRECTION_CHAIN`（引用股利調整）、`DIVIDEND_REF_REQUIRES_CORRECTION`（7.4.1 沒寫：非 `CORRECTION` 的事件引用 `DIVIDEND` 也擋，歸類才只有一種） |
+| 換鍵、同內容 | 跟交割確認相同：入帳與撤銷接受換鍵、同內容取回既有結果（`replayed:true`，新鍵也登記成功）；換鍵、不同內容回 `DIVIDEND_NOT_PENDING`。「收到才登錄」的入帳部分用跟確認入帳相同的內容指紋，之後用同樣的實收與時間按「確認入帳」會取回原結果 |
+| 已入帳但價格仍含息時扣掉的金額 | 7.4.1 寫「扣掉這筆股利的入帳金額」；實作扣的是到切點為止的股利收益（`DIVIDEND` 加上生效時間不晚於切點的股利調整），現金裡實際含的就是這個數 |
+| 逾期 | 只有待入帳（沒有 `DIVIDEND` 現金事件）才算；已入帳、現金待生效的⛔ 不算（跟待交割相同）。`GET /dividends` 的 `overdue` 用伺服器現在的台北日期 |
+| `dividends[]` 的欄位 | 除了 7.4.1 列的，另加 `included`（算進應收股利）與 `in_price`（那一檔用含息價且算進淨值，股利已在市值裡）；淨值卡用這兩個欄位說明哪一筆沒有另計 |
+| 撤銷超賣的細節 | 沒有待交割的賣出（切點前成交、未開帳）⛔ 不帶 `settlement_id`，前端那一段就不顯示 |
+| 股利更正的前端入口 | 7.4.1 沒寫入口：帳務頁已入帳的股利列有「股利更正」，送 `POST /cash/events`（`CORRECTION`、`ref_event_id` 指向那筆 `DIVIDEND`），寫入範圍是 `dividend-adjust:<權利 ID>`；表單上寫出原股利的時間與次序 |
+| 盤點腳本 | 7.4.1 沒寫：加 `overdue_dividends`，`TestPostgresDividendInventoryMatchesAPI` 確認跟 `GET /dividends` 的逾期一致 |
+
+**測試結果**（2026-12-10）
+
+* SQLite（`backend/scripts/test.sh`）：`./internal/...` 全部通過。股利：分兩步與收到才登錄（結果一致、之後同內容確認入帳取回原結果）、登錄規則（未開帳、除息日早於切點、重複、發放日早於除息日、入帳早於除息日或切點）、撤銷與入帳互斥、股利調整三條規則與正負差額的收益、估值事實與四個上界（帶上界回查時撤銷、入帳、調整都照上界）；估值組合：除息日 10:00 入帳 11:00 查（缺口、`nav` null、已知合計扣掉股利）、13:30 前⛔ 不算應收、13:30 起算、盤後日 K 未入庫、逾期、已入帳待生效、沒持有的標的；配股：ADJUSTMENT 的目標值含除權日上午的買賣、除權日 10:30 回查用舊股數 × 含權價、13:30 起用新股數 × 除權日收盤、`later_adjustments`（首次與原鍵重送都帶、重送時看得到新增的 ADJUSTMENT）；撤銷超賣：代碼、細節（有、沒有待交割）、原鍵重送回同樣細節；handler：端點、狀態碼、估值的四個上界（只帶舊的三個回 400）。7.2 起把撤銷超賣當成 `INVALID` 的兩支測試改成新代碼
+* PostgreSQL（`scripts/test-cash-ledger-pg.sh`）：63 項通過，含入帳與撤銷並行只有一方成功、估值並行讀取時含股利仍一致、盤點查詢跟 API 一致
+* `scripts/test-postgres-migrations.sh`、`scripts/test-mysql-migrations.sh`：通過，含 084 的升降版與上面的 Down 防護案例
+* 前端（`frontend/scripts/test.sh`）：svelte-check 0 錯誤、vitest 35 檔 354 項通過、build 成功。新增：股利訊息工具、兩個新缺口、帳務頁的股利登錄（兩種）、確認入帳、撤銷、`DIVIDEND_NOT_PENDING` 後重新載入、股利更正與順序錯誤的訊息、現金明細標籤、撤銷超賣訊息與 `later_adjustments` 提醒、淨值卡的應收股利；持股頁的 ADJUSTMENT 說明與成交後的提醒
+
+**7.4.2 實作審查第 1 輪修正**（v0.38，2026-12-10，2026-12-10 複審通過；2 項 P2、1 項提交前檢查）
+
+| 審查項目 | 修正 |
+|---|---|
+| P2：SQLite 的 084 遇到既有現金更正時，升版與降版都失敗。重建表的 `ref_event_id` 外鍵指向正式表名；DROP 舊表的隱含 DELETE 把重建表裡引用舊列的更正記成外鍵違規，commit 時報 `FOREIGN KEY constraint failed`，沒有股利資料也會 | 重建表的自我外鍵改成指向重建表本身（Up 的 `portfolio_cash_events_new`、Down 的 `portfolio_cash_events_old`），改名時 SQLite 一起改成正式表名。SQLite 裡指向現金事件表的外鍵只有這一個（待交割的 `cash_event_id` 沒有外鍵）；更早的重建 migration（051、053、060、076）都沒有自我外鍵，⛔ 沒有同樣的問題。PostgreSQL、MySQL 用 ALTER、⛔ 不重建表 |
+| P2：帳務頁「用原內容重送」成功時只顯示「已寫入」，回應遺失後重送的撤銷（以及持股頁留下、在帳務頁重送的成交）看不到 `later_adjustments` 的提醒 | 新增共用函式 `withLaterAdjustments`（成功訊息接上提醒，任何寫入的回應都能用），帳務頁的首次撤銷、共用重送與持股頁的成交結果都改用它。持股頁的重送原本就經過同一段結果處理，有提醒 |
+| 提交前：新的 JS、CSS bundle 還沒進版控，`check-dist-assets.sh` 失敗 | 程式⛔ 不用改，是 commit 前要 `git add` 的步驟。第 2 項改了前端、dist 重新 build（JS 的檔名又變了），commit 指令用 `git add -A` 一次帶走新 bundle、`index.html` 與舊檔的刪除，加入後跑 `check-dist-assets.sh` 回 0 才 commit |
+
+**新增的測試**
+
+* `migrate_dividend_existing_ledger_test.go`（SQLite、PostgreSQL、MySQL 各一支）：沒有股利資料，帳本有開帳、入金、引用入金的更正、引用更正的更正、已交割的待交割（交割現金事件帶 `settlement_id`、待交割列記 `cash_event_id`）。083 → 084 → 083 → 084 每一步都核對事件、`ref_event_id`、`settlement_id` 與待交割的 `cash_event_id` 完整保留、引用不存在事件的更正被擋下；SQLite 另外核對 `PRAGMA foreign_key_check` 為空、`ref_event_id` 的外鍵指向 `portfolio_cash_events`。最後照常寫入一筆引用既有事件的更正
+* 變異驗證：只把 Up 的自我外鍵改回正式表名時，083 → 084 報 `FOREIGN KEY constraint failed`；只改 Down 時，084 → 083 報同樣的錯——兩處修正都必要
+* 前端：撤銷首次回「未確認」（網路錯誤）→ 用原內容重送成功、回應帶 `later_adjustments` → 顯示提醒；持股頁留下的未確認成交在帳務頁重送（帶提醒、⛔ 沒有提醒時照原訊息）；`withLaterAdjustments` 的單元測試。變異驗證：重送改回只顯示「已寫入」時兩支頁面測試失敗
+
+**測試結果**（2026-12-10）
+
+* SQLite（`backend/scripts/test.sh`）：17 個套件全部通過
+* 前端（`frontend/scripts/test.sh`）：svelte-check 0 錯誤、vitest 35 檔 357 項通過、build 成功；最後一步的 dist 檢查要等 `git add` 之後才會過（上表第 3 項）
+* PostgreSQL 帳務（`scripts/test-cash-ledger-pg.sh`）：63 項通過
+* `scripts/test-postgres-migrations.sh`：32 項通過、`scripts/test-mysql-migrations.sh`：26 項通過，兩者都含新的帶既有帳本案例與 Down 防護案例（MySQL 的範圍照 I-054）
+
+**複審結論**（v0.39，2026-12-10）：兩項 P2 都確認已修正。複審用兩筆互相串接的現金更正跑 083 → 084 → 083 → 084，每一步都成功、原事件引用完整保留、`foreign_key_check` 沒有問題；帳務頁的首次撤銷與共用重送都會顯示 `later_adjustments`，新測試涵蓋撤銷回應遺失後重送與持股頁留下的未確認成交。剩下的只有第 3 項：commit 時要一併納入新的 JS、CSS、`index.html` 與舊檔的刪除。複審重跑 `git diff --check`、索引差異檢查與 `check-doc-refs`，都通過；⛔ 沒有重跑完整的後端與前端測試（以上表的結果為準）。下一步是 dev 瀏覽器驗收（7.4.3），先提計畫、確認後再做
+
 **⛔ 不在 7.4**：股票股利的專用事件；從公司行動資料自動帶入股利；美股股利與匯率（T-097）；ROR 的計算（T-081）；成交補登造成超賣的專用代碼。
 
 ## 八、主要風險與回滾
@@ -954,6 +1017,9 @@ store 介面：`PositionRepo` ⛔ 不變（handler 測試有 stub）；新增 `C
 
 ## 修訂紀錄
 
+* v0.39（2026-12-10）：7.4 實作審查第 1 輪的複審結論（7.4.2 末）——兩項 P2 確認已修正，**7.4 實作複審通過**；dist 隨 commit 一起 `git add`；下一步 dev 瀏覽器驗收（7.4.3）。
+* v0.38（2026-12-10）：7.4 實作審查第 1 輪修正（7.4.2 末）——SQLite 084 重建表的自我外鍵改指向重建表本身（帶既有更正時升降版都失敗），加 083 → 084 → 083 → 084 的三種資料庫回歸案例；帳務頁重送成功也顯示 `later_adjustments` 的提醒（共用 `withLaterAdjustments`）；dist 要隨 commit 一起 `git add`。
+* v0.37（2026-12-10）：7.4 實作紀錄（7.4.2）——migration 084、股利 API 與估值、撤銷超賣、`later_adjustments`、前端與測試；差異：084 Down 用暫存表的 CHECK 防護、股利調整的第三條規則、含息價時扣到切點為止的股利收益、股利更正的前端入口、盤點腳本加逾期股利。
 * v0.36（2026-12-09）：7.4 複審修正——股利調整要嚴格排在原股利之後、`later_adjustments` 在回應當下重算、084 的 Down 遇到股利資料時在 DDL 之前拒絕。
 * v0.35（2026-12-09）：7.4 計畫審查修正——股利估值改看價格是否含息（`DIVIDEND_RECEIVED_BEFORE_EX_PRICE`）、配股 ADJUSTMENT 固定除權日 13:30 與 `later_adjustments` 回應提示、股利調整的歸類、收到才登錄的必填欄位、C5 說法統一。
 * v0.34（2026-12-09）：7.4 細部計畫——人工現金股利（C5 改成納入：兩段式的股利權利與入帳、應收股利進估值、四個上界、`DIVIDEND_OVERDUE`）、配股用 ADJUSTMENT 的評估與限制、撤銷超賣的專用代碼 `CANCEL_CAUSES_OVERSELL`；D1～D3 待裁決。

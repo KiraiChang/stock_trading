@@ -2,7 +2,7 @@ import type { PriceStatus, Valuation, ValuationGap } from '../api/ledger'
 import { formatLedgerDecimal } from './decimal'
 import { formatTaipei } from './ledgerTime'
 
-// T-098 7.3：估值的缺口與價格狀態的中文說明（規格見 docs/plans/t098-portfolio-cash-ledger.md 7.3.1）。
+// T-098 7.3：估值的缺口與價格狀態的中文說明（規格見 docs/plans/t098-portfolio-cash-ledger.md 7.3.1；股利見 7.4.1）。
 
 export const priceStatusLabel: Record<PriceStatus, string> = {
   ok: '最新',
@@ -32,6 +32,12 @@ export function valuationGapText(gap: ValuationGap, v: Pick<Valuation, 'market'>
       return `待交割 #${gap.settlement_id ?? '?'}（${sym}）預計交割日 ${gap.expected_settle_date ?? '—'} 已過、仍未確認交割`
     case 'FX_UNAVAILABLE':
       return '缺匯率'
+    case 'DIVIDEND_OVERDUE':
+      return `股利 #${gap.dividend_id ?? '?'}（${sym}，除息 ${gap.ex_date ?? '—'}）預計發放日 ${gap.expected_pay_date ?? '—'} 已過、` +
+        '仍未確認入帳（預估淨額已算進合計），請到下方「股利」確認入帳或撤銷'
+    case 'DIVIDEND_RECEIVED_BEFORE_EX_PRICE':
+      return `股利 #${gap.dividend_id ?? '?'}（${sym}，除息 ${gap.ex_date ?? '—'}）已入帳，但 ${sym} 仍用 ${gap.price_date ?? '—'} ` +
+        '的含息價，股利會算兩次；已知合計已扣掉這筆股利，除息日收盤日 K 入庫後恢復'
     default:
       return String((gap as { code: string }).code)
   }
@@ -42,6 +48,7 @@ export function excludedText(item: string): string {
   if (item === 'cash') return '現金'
   if (item.startsWith('holding:')) return `${item.slice('holding:'.length)} 市值`
   if (item.startsWith('settlement_gap:')) return `成交 #${item.slice('settlement_gap:'.length)} 的應收付`
+  if (item.startsWith('dividend:')) return `股利 #${item.slice('dividend:'.length)}（已在含息價裡）`
   return item
 }
 

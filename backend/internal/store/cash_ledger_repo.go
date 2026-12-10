@@ -37,6 +37,8 @@ const (
 	CashEventWithdrawal = "WITHDRAWAL"
 	CashEventCorrection = "CORRECTION"
 	CashEventSettlement = "SETTLEMENT"
+	// CashEventDividend：現金股利入帳（實收淨額，> 0），dividend_id 指向股利權利（T-098 7.4）。
+	CashEventDividend = "DIVIDEND"
 
 	SettlementPay     = "PAY"
 	SettlementReceive = "RECEIVE"
@@ -130,6 +132,7 @@ type CashEvent struct {
 	Evidence       string          `db:"evidence"        json:"evidence"`
 	SettlementID   NullInt64       `db:"settlement_id"   json:"settlement_id"`
 	RefEventID     NullInt64       `db:"ref_event_id"    json:"ref_event_id"`
+	DividendID     NullInt64       `db:"dividend_id"     json:"dividend_id"`
 	// Scheduled：生效時間晚於讀取當下（預定，尚未算進餘額）。讀取時算、⛔ 不存 DB。
 	Scheduled bool `db:"-" json:"scheduled"`
 }
@@ -166,7 +169,7 @@ const cashAccountColumns = `id,portfolio_id,currency,projected_balance,version,l
 	created_by_user_id,created_at,updated_at`
 
 const cashEventColumns = `id,account_id,portfolio_id,currency,event_type,amount,effective_at,effective_seq,
-	recorded_at,actor_user_id,idempotency_key,request_hash,reason,evidence,settlement_id,ref_event_id`
+	recorded_at,actor_user_id,idempotency_key,request_hash,reason,evidence,settlement_id,ref_event_id,dividend_id`
 
 const settlementColumns = `id,portfolio_id,trade_event_id,currency,direction,amount,expected_settle_date,status,
 	cash_event_id,cancel_event_id,cancel_request_hash,cancelled_by_user_id,idempotency_key,request_hash,
@@ -197,6 +200,9 @@ type TradeResult struct {
 	Settlement *TradeSettlement     `json:"settlement"`
 	// Replayed：同一冪等鍵、同內容的重送，回傳的是既有結果，這次⛔ 沒有寫入。
 	Replayed bool `json:"replayed"`
+	// LaterAdjustments：同一標的、依重放順序排在這筆之後的 ADJUSTMENT（T-098 7.4 B）。回應當下重新計算、只提醒，
+	// 重放到它時股數會回到它的目標值。沒有時是空陣列。
+	LaterAdjustments []LaterAdjustment `json:"later_adjustments"`
 }
 
 type CreateSettlementResult struct {
@@ -220,6 +226,8 @@ type CancelTradeResult struct {
 	Settlement  *TradeSettlement `json:"settlement"`
 	CancelEvent uint64           `json:"cancel_event_id"`
 	Replayed    bool             `json:"replayed"`
+	// LaterAdjustments：同 TradeResult（以被撤銷的原成交為基準）。
+	LaterAdjustments []LaterAdjustment `json:"later_adjustments"`
 }
 
 type OpenCashAccountRequest struct {
@@ -295,6 +303,11 @@ type CashLedgerRepo interface {
 	RecordCashEvent(ctx context.Context, req CashEventRequest) (*CashLedgerResult, error)
 	// GetLedgerValuation：T-098 7.3 估值的帳務事實（同一個唯讀快照，見 cash_ledger_valuation.go）。
 	GetLedgerValuation(ctx context.Context, req LedgerValuationRequest) (*LedgerValuation, error)
+	// T-098 7.4 人工現金股利（cash_ledger_dividend.go）。
+	CreateDividend(ctx context.Context, req CreateDividendRequest) (*DividendResult, error)
+	ReceiveDividend(ctx context.Context, req ReceiveDividendRequest) (*DividendResult, error)
+	CancelDividend(ctx context.Context, req CancelDividendRequest) (*DividendResult, error)
+	ListDividends(ctx context.Context, portfolioID uint64, status string) ([]Dividend, error)
 }
 
 func NewCashLedgerRepo(db *sqlx.DB) CashLedgerRepo {
@@ -805,11 +818,11 @@ func (r *positionRepo) appendCashEvent(ctx context.Context, tx *sqlx.Tx, account
 	now := r.clock()
 	id, err := insertReturningID(ctx, tx, r.driver, `INSERT INTO portfolio_cash_events
 			(account_id,portfolio_id,currency,event_type,amount,effective_at,effective_seq,recorded_at,
-			 actor_user_id,idempotency_key,request_hash,reason,evidence,settlement_id,ref_event_id)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			 actor_user_id,idempotency_key,request_hash,reason,evidence,settlement_id,ref_event_id,dividend_id)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		account.ID, account.PortfolioID, account.Currency, e.EventType, e.Amount, e.EffectiveAt, e.EffectiveSeq,
 		now, nullInt64Value(e.ActorUserID), e.IdempotencyKey, e.RequestHash, e.Reason, e.Evidence,
-		nullInt64Value(e.SettlementID), nullInt64Value(e.RefEventID))
+		nullInt64Value(e.SettlementID), nullInt64Value(e.RefEventID), nullInt64Value(e.DividendID))
 	if err != nil {
 		return nil, nil, err
 	}

@@ -43,6 +43,10 @@ var ledgerCodeStatus = map[string]int{
 	store.LedgerCodeOperationExpired:    http.StatusConflict,
 	store.LedgerCodeNotFound:            http.StatusNotFound,
 	store.LedgerCodeBusy:                http.StatusServiceUnavailable,
+	// T-098 7.4。
+	store.LedgerCodeDividendExists:       http.StatusConflict,
+	store.LedgerCodeDividendNotPending:   http.StatusConflict,
+	store.LedgerCodeCancelCausesOversell: http.StatusUnprocessableEntity,
 }
 
 // respondLedgerError 依錯誤契約回應帳務錯誤；不是已知的帳務錯誤就回 500（細節只進 log）。

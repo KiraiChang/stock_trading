@@ -15,10 +15,10 @@ import (
 // 應收／應付、缺待交割列的成交，以及每檔持股可用的日 K。價格狀態、缺口與淨值由 portfolio.ComposeValuation 組合。
 // 規格見 docs/plans/t098-portfolio-cash-ledger.md 7.3.1。
 //
-// 上界（ValuationBounds）：快照裡這個 portfolio 可見的現金事件、持股事件、待交割的最大 ID（沒有就是 0）。
+// 上界（ValuationBounds）：快照裡這個 portfolio 可見的現金事件、持股事件、待交割、股利權利（7.4）的最大 ID（沒有就是 0）。
 // 帶上界重算時只看 ID 不超過上界的列；待交割的狀態⛔ 不讀 status 欄，改從「交割現金事件、撤銷事件是否在上界內」推導。
 // 成立的前提：所有帳務寫入都先鎖 portfolio（ledger_requests.go），同一 portfolio 內 ID 的配置順序就是提交順序；
-// 而且三個上界要來自同一個快照——分三個語句讀，在 READ COMMITTED 下中間的提交（例如撤銷缺口成交：同時新增
+// 而且各個上界要來自同一個快照——分三個語句讀，在 READ COMMITTED 下中間的提交（例如撤銷缺口成交：同時新增
 // TRADE_CANCELLED 與一列 CANCELLED 的待交割）會讓上界分屬不同時點、組出從來沒存在過的狀態，所以⛔ 不能拿掉快照。
 
 // 收盤的時刻（台北時間）：T 的台北時間 ≥ 13:30:00 才算當天已收盤（跟 T-089 的「13:30 起」同一個口徑）。
@@ -27,11 +27,12 @@ const (
 	ValuationCloseMinute = 30
 )
 
-// ValuationBounds：三個上界。
+// ValuationBounds：四個上界（T-098 7.4 加上股利權利）。
 type ValuationBounds struct {
 	CashEventID     uint64 `json:"cash_event_id"`
 	PositionEventID uint64 `json:"position_event_id"`
 	SettlementID    uint64 `json:"settlement_id"`
+	DividendID      uint64 `json:"dividend_id"`
 }
 
 type LedgerValuationRequest struct {
@@ -86,6 +87,8 @@ type LedgerValuation struct {
 	Settlements []ValuationSettlement
 	// SettlementGaps：期初切點（含）之後、成交時間不晚於 T、未撤銷卻缺待交割列的 BUY／SELL（只在 Opened 時列）。
 	SettlementGaps []SettlementTrade
+	// Dividends：有效的股利權利（T-098 7.4，見 valuationDividendsTx）。
+	Dividends []ValuationDividend
 }
 
 // ValuationPriceCutoff：選價的時間上限（⛔ 不含）。日 K 的 ts 是台北日期的 00:00（存 UTC）；
@@ -145,6 +148,9 @@ func (r *positionRepo) GetLedgerValuation(ctx context.Context, req LedgerValuati
 	if err := r.valuationCandlesTx(ctx, tx, out); err != nil {
 		return nil, err
 	}
+	if err := r.valuationDividendsTx(ctx, tx, out); err != nil {
+		return nil, err
+	}
 	return out, tx.Commit()
 }
 
@@ -157,6 +163,7 @@ func (r *positionRepo) valuationBoundsTx(ctx context.Context, tx *sqlx.Tx, portf
 		{"portfolio_cash_events", &b.CashEventID},
 		{"position_transactions", &b.PositionEventID},
 		{"position_trade_settlements", &b.SettlementID},
+		{"portfolio_dividends", &b.DividendID},
 	} {
 		var v sql.NullInt64
 		if err := tx.GetContext(ctx, &v, tx.Rebind(`SELECT MAX(id) FROM `+item.table+` WHERE portfolio_id=?`), portfolioID); err != nil {

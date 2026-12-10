@@ -19,12 +19,20 @@ describe('valuationGapText', () => {
       .toContain('成交 #42（2317')
     expect(valuationGapText({ code: 'SETTLEMENT_OVERDUE', symbol: '2330', settlement_id: 7, expected_settle_date: '2026-12-05' }, { market }))
       .toBe('待交割 #7（2330）預計交割日 2026-12-05 已過、仍未確認交割')
+    // T-098 7.4
+    expect(valuationGapText({ code: 'DIVIDEND_OVERDUE', symbol: '2330', dividend_id: 5, ex_date: '2026-12-01',
+      expected_pay_date: '2026-12-05' }, { market })).toContain('股利 #5（2330，除息 2026-12-01）預計發放日 2026-12-05 已過')
+    const twice = valuationGapText({ code: 'DIVIDEND_RECEIVED_BEFORE_EX_PRICE', symbol: '2330', dividend_id: 5,
+      ex_date: '2026-12-09', price_date: '2026-12-08' }, { market })
+    expect(twice).toContain('股利 #5（2330，除息 2026-12-09）已入帳，但 2330 仍用 2026-12-08 的含息價')
+    expect(twice).toContain('已知合計已扣掉這筆股利')
   })
 
   it('不含的項目與狀態', () => {
     expect(excludedText('cash')).toBe('現金')
     expect(excludedText('holding:2330')).toBe('2330 市值')
     expect(excludedText('settlement_gap:42')).toBe('成交 #42 的應收付')
+    expect(excludedText('dividend:5')).toBe('股利 #5（已在含息價裡）')
     expect(priceStatusLabel.awaiting).toBe('等待今日收盤日 K')
   })
 

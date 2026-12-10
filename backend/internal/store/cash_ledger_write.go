@@ -138,6 +138,9 @@ func (r *positionRepo) tradeResultTx(ctx context.Context, tx *sqlx.Tx, portfolio
 		return nil, err
 	}
 	res := &TradeResult{Event: &e, Position: pos, Replayed: replayed}
+	if res.LaterAdjustments, err = r.laterAdjustmentsTx(ctx, tx, portfolioID, e.Symbol, e.OccurredAt, e.ID); err != nil {
+		return nil, err
+	}
 	if s, err := r.getSettlementByTradeTx(ctx, tx, portfolioID, eventID, false); err != nil {
 		return nil, err
 	} else if s != nil {
@@ -357,6 +360,11 @@ func (r *positionRepo) CancelTrade(ctx context.Context, req CancelTradeRequest) 
 			}
 			next, err := r.replayPosition(ctx, tx, req.PortfolioID, trade.Symbol)
 			if err != nil {
+				// 撤銷造成後續賣出超賣：回 CANCEL_CAUSES_OVERSELL 與那筆賣出的細節（7.4 C）。
+				var ov *PositionOversellError
+				if errors.As(err, &ov) {
+					return nil, ledgerRef{}, r.cancelOversellTx(ctx, tx, req.PortfolioID, trade.Symbol, ov)
+				}
 				return nil, ledgerRef{}, err
 			}
 			next.Version = current.Version + 1
@@ -406,9 +414,21 @@ func (r *positionRepo) CancelTrade(ctx context.Context, req CancelTradeRequest) 
 
 // cancelResultTx 依 TRADE_CANCELLED 事件 ID 組出撤銷結果。
 func (r *positionRepo) cancelResultTx(ctx context.Context, tx *sqlx.Tx, portfolioID, cancelEventID uint64, replayed bool) (*CancelTradeResult, error) {
-	var symbol string
-	if err := tx.GetContext(ctx, &symbol, tx.Rebind(`SELECT symbol FROM position_transactions
+	var cancel struct {
+		Symbol  string `db:"symbol"`
+		TradeID int64  `db:"cancels_event_id"`
+	}
+	if err := tx.GetContext(ctx, &cancel, tx.Rebind(`SELECT symbol, cancels_event_id FROM position_transactions
 			WHERE portfolio_id=? AND id=? AND event_type=?`), portfolioID, cancelEventID, PositionEventTradeCancelled); err != nil {
+		return nil, err
+	}
+	symbol := cancel.Symbol
+	trade, err := r.getTradeEventTx(ctx, tx, portfolioID, uint64(cancel.TradeID))
+	if err != nil {
+		return nil, err
+	}
+	later, err := r.laterAdjustmentsTx(ctx, tx, portfolioID, symbol, trade.OccurredAt, trade.ID)
+	if err != nil {
 		return nil, err
 	}
 	var row TradeSettlement
@@ -424,7 +444,8 @@ func (r *positionRepo) cancelResultTx(ctx context.Context, tx *sqlx.Tx, portfoli
 	if err != nil {
 		return nil, err
 	}
-	return &CancelTradeResult{Position: pos, Settlement: &rows[0], CancelEvent: cancelEventID, Replayed: replayed}, nil
+	return &CancelTradeResult{Position: pos, Settlement: &rows[0], CancelEvent: cancelEventID, Replayed: replayed,
+		LaterAdjustments: later}, nil
 }
 
 // OpenCashAccount 初始化 portfolio／幣別的現金帳：每組一次，允許確認為零，保存對帳切點與操作者。
@@ -583,6 +604,10 @@ func (r *positionRepo) RecordCashEvent(ctx context.Context, req CashEventRequest
 					return nil, ledgerRef{}, fmt.Errorf("%w: referenced event %d is not in this account", ErrCashInvalidEvent, req.RefEventID)
 				}
 				if err != nil {
+					return nil, ledgerRef{}, err
+				}
+				// 股利調整（T-098 7.4）：只能由 CORRECTION 直接引用 DIVIDEND，且要排在原股利之後。
+				if err := r.checkDividendRef(ctx, tx, req.EventType, effectiveAt, req.EffectiveSeq, ref); err != nil {
 					return nil, ledgerRef{}, err
 				}
 				event.RefEventID = NewNullInt64(int64(req.RefEventID))

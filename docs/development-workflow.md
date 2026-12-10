@@ -550,15 +550,15 @@ dev_token && curl -s -H "Authorization: Bearer $TOKEN" localhost:18080/api/v1/sc
 
 `scripts/t098-ledger-inventory.sql` 列出 `docs/plans/t098-portfolio-cash-ledger.md` 第三節第 6 點的兩份清單：
 期初切點之後缺待交割列的 BUY／SELL（`settlement_gaps`，跟 `GET /settlements/gaps` 同一個條件），以及已有 `TRADE_CANCELLED` 的原成交與撤銷事件
-（`cancelled_trades`）。整份包在 `REPEATABLE READ READ ONLY` 的交易裡、最後 `ROLLBACK`，⛔ 不寫任何資料；只支援 PostgreSQL。
+（`cancelled_trades`）；7.4 起加第三份：預計發放日早於台北今天、未撤銷也未入帳的股利權利（`overdue_dividends`，跟 `GET /dividends` 的 `overdue` 同一個條件）。整份包在 `REPEATABLE READ READ ONLY` 的交易裡、最後 `ROLLBACK`，⛔ 不寫任何資料；只支援 PostgreSQL。
 
 * **什麼時候跑**：現金帳啟用前（盤點既有成交）、以及回退到舊版之後要重升版之前（舊版會漏建待交割、或在已撤銷的標的寫入失敗）。
   缺口逐筆核對：有效成交用「補建待交割」（已實際交割的再確認現金），錯登成交用撤銷；兩份清單核對完、缺口清零之後才恢復正式水位。
 * **dev**：先設 `ACCEPT_DB=t098_accept`（可丟棄的驗收庫；⛔ 不對 `trading` 做帳務寫入），再跑
   `docker compose -p stock_trading_dev exec -T postgres psql -U trading -d "$ACCEPT_DB" -X -v ON_ERROR_STOP=1 < scripts/t098-ledger-inventory.sql`。
   live 的指令在啟用時另外給（由專人執行）。
-* `scripts/test-cash-ledger-pg.sh` 的 `TestPostgresInventoryScriptMatchesAPI` 會在拋棄式 PostgreSQL 跑這兩個查詢，跟 API 的缺口清單、估值的
-  `SETTLEMENT_GAP` 與持股事件帳的撤銷關係互相核對；改這份 SQL 時保留「`-- @query 名稱` 開頭、分號結尾」的格式。
+* `scripts/test-cash-ledger-pg.sh` 的 `TestPostgresInventoryScriptMatchesAPI` 會在拋棄式 PostgreSQL 跑前兩個查詢，跟 API 的缺口清單、估值的
+  `SETTLEMENT_GAP` 與持股事件帳的撤銷關係互相核對（`TestPostgresDividendInventoryMatchesAPI` 核對逾期股利）；改這份 SQL 時保留「`-- @query 名稱` 開頭、分號結尾」的格式。
 
 ### 在 dev stack 上做「as-of 階梯」驗收
 

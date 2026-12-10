@@ -81,7 +81,7 @@ func TestLedgerRejectionLeavesNoBusinessData(t *testing.T) {
 	pos, _ := f.pos.Get(f.ctx, f.pid, "2330")
 	_, err = f.cash.CancelTrade(f.ctx, CancelTradeRequest{PortfolioID: f.pid, TradeEventID: b1.Event.ID, Reason: "錯登",
 		ExpectedSettlementVersion: b1.Settlement.Version, IdempotencyKey: "c1", OperationCreatedAt: f.now})
-	asRejected(t, err, LedgerCodeInvalid, false)
+	asRejected(t, err, LedgerCodeCancelCausesOversell, false)
 	after, _ := f.pos.Get(f.ctx, f.pid, "2330")
 	if f.count("position_transactions") != events || f.count("position_trade_settlements") != settlements ||
 		after.Version != pos.Version || f.count("ledger_requests") != requests+1 {

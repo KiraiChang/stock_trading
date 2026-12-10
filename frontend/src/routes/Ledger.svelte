@@ -5,18 +5,21 @@
   import { ApiError } from '../lib/api/client'
   import { listPortfolios, type Portfolio } from '../lib/api/portfolios'
   import {
-    getCashAccount, getValuation, ledgerCodeLabel, ledgerPaths, listCashEvents, listOpeningCandidates, listSettlementGaps, listSettlements,
+    getCashAccount, getValuation, ledgerCodeLabel, ledgerPaths, listCashEvents, listDividends, listOpeningCandidates, listSettlementGaps,
+    listSettlements,
     type CashAccount, type Valuation, type CashEvent, type CashWriteResult, type CancelTradeResult, type CreateSettlementResult,
-    type SettlementTrade, type TradeSettlement,
+    type Dividend, type DividendWriteResult, type SettlementTrade, type TradeSettlement,
   } from '../lib/api/ledger'
   import { ledgerOps, opsChanged, describeUnconfirmed, UNSUPPORTED_MESSAGE, SUPERSEDED_MESSAGE, type FrozenOp, type LedgerOutcome } from '../lib/ledgerOps'
   import { selectedPortfolioID } from '../lib/stores/portfolio'
   import { formatLedgerDecimal as dec, parseLedgerDecimal } from '../lib/utils/decimal'
   import { formatTaipei, isDateInput, taipeiInputToRFC3339, taipeiNowInput, taipeiToday } from '../lib/utils/ledgerTime'
+  import { cancelOversellText, dividendCashLabels, dividendStatusLabel, invalidRuleText, withLaterAdjustments } from '../lib/utils/dividend'
 
   // T-098 7.2「帳務」頁：現金帳（開帳、餘額、入出金與更正、明細）、待交割（確認、撤銷）、缺口、期初待交割，
   // 以及這個 portfolio 所有未確認的帳務操作（含各標的的成交），可逐筆用原內容重送。
   // 7.3：最上方的「淨值」卡（GET /valuation），寫入成功後跟其他區塊一起重新載入。
+  // 7.4：「股利」區塊（登錄權利、確認入帳、撤銷、股利更正），現金明細標出股利與股利更正。
   // 寫入一律經過 ledgerOps（凍結請求、冪等鍵、跨分頁寫入鎖）。
 
   let portfolios: Portfolio[] = []
@@ -38,6 +41,9 @@
   // T-098 7.3：淨值卡。估值失敗只影響這張卡（⛔ 不擋其他區塊）。
   let valuation: Valuation | null = null
   let valuationError = ''
+  // T-098 7.4：股利權利（狀態在讀取時推導）
+  let dividends: Dividend[] = []
+  $: cashLabels = dividendCashLabels(dividends)
 
   const supported = ledgerOps.supported()
   let busy = false
@@ -63,6 +69,16 @@
   }
   let dateForm: Record<number, string> = {}
 
+  // T-098 7.4：股利的表單。勾「已入帳」時改填實收淨額與入帳時間（預計發放日與預估淨額由伺服器補成入帳日期與實收淨額）。
+  const emptyDividend = () => ({
+    symbol: '', exDate: '', payDate: '', amount: '', gross: '', deduction: '', reason: '', evidence: '',
+    received: false, receivedAmount: '', receivedAt: taipeiNowInput(), seq: '0',
+  })
+  let dividendForm = emptyDividend()
+  let receiveForm: Record<number, { amount: string; effectiveAt: string; seq: string; reason: string; evidence: string }> = {}
+  let dividendCancelForm: Record<number, { reason: string }> = {}
+  let dividendAdjustForm: Record<number, { amount: string; effectiveAt: string; seq: string; reason: string; evidence: string }> = {}
+
   onMount(async () => {
     try {
       portfolios = await listPortfolios()
@@ -83,9 +99,9 @@
       (err) => ({ v: null, err: err instanceof ApiError ? err.message : '載入淨值失敗' }),
     )
     try {
-      const [acc, evs, sts, gs, cands] = await Promise.all([
+      const [acc, evs, sts, gs, cands, divs] = await Promise.all([
         getCashAccount(p), listCashEvents(p, 50), listSettlements(p), listSettlementGaps(p),
-        listOpeningCandidates(p, candidateFilter),
+        listOpeningCandidates(p, candidateFilter), listDividends(p),
       ])
       if (mySeq !== loadSeq || p !== $selectedPortfolioID) return
       initialized = acc.initialized
@@ -95,6 +111,7 @@
       gaps = gs
       candidates = cands.trades
       cutoff = cands.cutoff
+      dividends = divs
       loadError = ''
     } catch (err) {
       if (mySeq !== loadSeq) return
@@ -115,7 +132,7 @@
     selectedPortfolioID.set(next)
     account = null
     initialized = false
-    events = []; settlements = []; gaps = []; candidates = []
+    events = []; settlements = []; gaps = []; candidates = []; dividends = []
     valuation = null; valuationError = ''
     notice = ''
     await loadAll()
@@ -131,6 +148,12 @@
       return `${label}：${formatTaipei(String(d.effective_at ?? ''))} 次序 ${d.effective_seq ?? ''}`
     }
     if (err.code === 'SETTLEMENT_EXISTS') return `${label}（待交割 #${d.settlement_id ?? '?'}），已重新載入清單`
+    if (err.code === 'DIVIDEND_EXISTS') return `${label}（股利 #${d.dividend_id ?? '?'}），已重新載入清單`
+    if (err.code === 'CANCEL_CAUSES_OVERSELL') return cancelOversellText(d)
+    if (err.code === 'INVALID') {
+      const rule = invalidRuleText(d)
+      if (rule) return `${label}：${rule}`
+    }
     return `${label}：${err.message}`
   }
 
@@ -145,7 +168,8 @@
       case 'rejected':
         pageError = rejectionText(outcome.error)
         notice = ''
-        if (['SETTLEMENT_EXISTS', 'VERSION_CONFLICT', 'SETTLEMENT_NOT_PENDING', 'CASH_ACCOUNT_EXISTS', 'NOT_FOUND'].includes(outcome.error.code ?? '')) {
+        if (['SETTLEMENT_EXISTS', 'VERSION_CONFLICT', 'SETTLEMENT_NOT_PENDING', 'CASH_ACCOUNT_EXISTS', 'NOT_FOUND',
+          'DIVIDEND_EXISTS', 'DIVIDEND_NOT_PENDING'].includes(outcome.error.code ?? '')) {
           await loadAll()
         }
         return false
@@ -195,7 +219,8 @@
         const { [op.key]: _, ...rest } = opNotes
         opNotes = rest
       }
-      await handle(out, () => `「${op.label}」已寫入`)
+      // 重送的可能是撤銷，也可能是持股頁留下的成交：回應帶 later_adjustments 時照樣提醒
+      await handle(out, (d) => withLaterAdjustments(`「${op.label}」已寫入`, d))
     } finally {
       busy = false
     }
@@ -280,7 +305,7 @@
     const ok = await run<CancelTradeResult>({
       scope: `cancel:${tradeID}`, label: `撤銷 ${label}`, path: ledgerPaths.cancel(tradeID),
       body: { reason: f.reason.trim(), expected_settlement_version: settlementVersion },
-    }, () => `已撤銷 ${label}`)
+    }, (d) => withLaterAdjustments(`已撤銷 ${label}`, d))
     if (ok) cancelForm = without(cancelForm, tradeID)
   }
 
@@ -297,6 +322,126 @@
     if (ok) dateForm = { ...dateForm, [t.id]: '' }
   }
 
+  // T-098 7.4：股利
+  async function createDividend() {
+    const f = dividendForm
+    const symbol = f.symbol.trim().toUpperCase()
+    if (!symbol) {
+      pageError = '股利要填標的'
+      return
+    }
+    if (!isDateInput(f.exDate.trim())) {
+      pageError = '除息日要是 YYYY-MM-DD'
+      return
+    }
+    const body: Record<string, unknown> = {
+      symbol, ex_date: f.exDate.trim(), reason: f.reason.trim(), evidence: f.evidence.trim(), deduction_note: f.deduction.trim(),
+    }
+    if (f.gross.trim()) {
+      const gross = needAmount(f.gross, '股利總額')
+      if (!gross) return
+      body.gross_amount = gross
+    }
+    let label: string
+    if (f.received) {
+      const amount = needAmount(f.receivedAmount, '實收淨額')
+      const at = needTime(f.receivedAt, '入帳時間')
+      if (!amount || !at) return
+      const seq = Number(f.seq || '0')
+      if (!Number.isInteger(seq) || seq < 0) {
+        pageError = '同時次序要是 0 以上的整數'
+        return
+      }
+      body.received = { amount, effective_at: at, effective_seq: seq }
+      label = `股利 ${symbol} 除息 ${f.exDate.trim()} 已入帳 ${dec(amount)}`
+    } else {
+      if (!isDateInput(f.payDate.trim())) {
+        pageError = '預計發放日要是 YYYY-MM-DD'
+        return
+      }
+      const amount = needAmount(f.amount, '預估淨額')
+      if (!amount) return
+      body.expected_pay_date = f.payDate.trim()
+      body.expected_amount = amount
+      label = `股利 ${symbol} 除息 ${f.exDate.trim()} 預估 ${dec(amount)}`
+    }
+    if (!body.reason || !body.evidence) {
+      pageError = '股利要填來源與憑證'
+      return
+    }
+    const ok = await run<DividendWriteResult>({ scope: 'dividend', label, path: ledgerPaths.dividend(), body },
+      (d) => `已登錄股利 #${d.dividend.id}（${d.dividend.symbol}，${dividendStatusLabel(d.dividend)}）`)
+    if (ok) dividendForm = emptyDividend()
+  }
+
+  function openReceive(d: Dividend) {
+    receiveForm = { ...receiveForm, [d.id]: { amount: d.expected_amount, effectiveAt: taipeiNowInput(), seq: '0', reason: '', evidence: '' } }
+  }
+  async function receiveDividend(d: Dividend) {
+    const f = receiveForm[d.id]
+    if (!f) return
+    const amount = needAmount(f.amount, '實收淨額')
+    const at = needTime(f.effectiveAt, '入帳時間')
+    if (!amount || !at) return
+    const seq = Number(f.seq || '0')
+    if (!Number.isInteger(seq) || seq < 0) {
+      pageError = '同時次序要是 0 以上的整數'
+      return
+    }
+    if (!f.reason.trim() || !f.evidence.trim()) {
+      pageError = '確認入帳要填來源與憑證'
+      return
+    }
+    const ok = await run<DividendWriteResult>({
+      scope: `dividend-receive:${d.id}`, label: `股利入帳 #${d.id} ${d.symbol} ${dec(amount)}`, path: ledgerPaths.dividendReceive(d.id),
+      body: { amount, effective_at: at, effective_seq: seq, reason: f.reason.trim(), evidence: f.evidence.trim() },
+    }, (r) => `股利 #${d.id} 已入帳（${dec(r.dividend.received_amount)}，生效 ${formatTaipei(r.dividend.cash_event?.effective_at)}）`)
+    if (ok) receiveForm = without(receiveForm, d.id)
+  }
+
+  function openDividendCancel(d: Dividend) {
+    dividendCancelForm = { ...dividendCancelForm, [d.id]: { reason: '' } }
+  }
+  async function cancelDividend(d: Dividend) {
+    const f = dividendCancelForm[d.id]
+    if (!f || !f.reason.trim()) {
+      pageError = '撤銷股利要填理由'
+      return
+    }
+    const ok = await run<DividendWriteResult>({
+      scope: `dividend-cancel:${d.id}`, label: `撤銷股利 #${d.id} ${d.symbol}`, path: ledgerPaths.dividendCancel(d.id),
+      body: { reason: f.reason.trim() },
+    }, () => `已撤銷股利 #${d.id}`)
+    if (ok) dividendCancelForm = without(dividendCancelForm, d.id)
+  }
+
+  // 股利更正：差額更正、ref_event_id 指向那筆 DIVIDEND（要排在原股利之後）
+  function openDividendAdjust(d: Dividend) {
+    dividendAdjustForm = { ...dividendAdjustForm, [d.id]: { amount: '', effectiveAt: taipeiNowInput(), seq: '0', reason: '', evidence: '' } }
+  }
+  async function adjustDividend(d: Dividend) {
+    const f = dividendAdjustForm[d.id]
+    if (!f || !d.cash_event) return
+    const amount = needAmount(f.amount, '更正金額', true)
+    const at = needTime(f.effectiveAt, '生效時間')
+    if (!amount || !at) return
+    const seq = Number(f.seq || '0')
+    if (!Number.isInteger(seq) || seq < 0) {
+      pageError = '同時次序要是 0 以上的整數'
+      return
+    }
+    if (!f.reason.trim()) {
+      pageError = '股利更正要填理由'
+      return
+    }
+    const ok = await run<CashWriteResult>({
+      scope: `dividend-adjust:${d.id}`, label: `股利更正 #${d.id} ${d.symbol} ${dec(amount)}`, path: ledgerPaths.cashEvent(),
+      body: { event_type: 'CORRECTION', amount, effective_at: at, effective_seq: seq, reason: f.reason.trim(), evidence: f.evidence.trim(),
+        ref_event_id: d.cash_event.id },
+    }, (r) => `股利 #${d.id} 已更正 ${dec(r.event.amount)}（生效 ${formatTaipei(r.event.effective_at)}）`)
+    if (ok) dividendAdjustForm = without(dividendAdjustForm, d.id)
+  }
+
   function tradeLabel(t?: SettlementTrade | null): string {
     if (!t) return ''
     return `${t.symbol} ${t.event_type === 'BUY' ? '買' : '賣'} ${dec(t.shares)} @ ${dec(t.price)}`
@@ -307,7 +452,7 @@
     return '已撤銷'
   }
   const cashTypeLabel: Record<string, string> = {
-    OPENING: '期初', DEPOSIT: '入金', WITHDRAWAL: '出金', CORRECTION: '更正', SETTLEMENT: '交割',
+    OPENING: '期初', DEPOSIT: '入金', WITHDRAWAL: '出金', CORRECTION: '更正', SETTLEMENT: '交割', DIVIDEND: '股利',
   }
 </script>
 
@@ -434,6 +579,83 @@
       {/each}
     </div>
 
+    <div class="bg-panel border border-border rounded-xl p-4 space-y-2" data-testid="dividends">
+      <h2 class="text-white text-sm font-semibold">股利（現金股利，人工登錄）</h2>
+      <p class="text-xs text-muted">先登錄股利權利（除息日、預計發放日、預估淨額），收到時再確認入帳；收到才登錄就勾「已入帳」。
+        金額記實收淨額，總額與扣除項（二代健保、匯費）只做紀錄。配股請在持股頁用 ADJUSTMENT（除權日 13:30:00）。</p>
+      <div class="grid grid-cols-2 md:grid-cols-4 gap-2">
+        <input bind:value={dividendForm.symbol} placeholder="標的" data-testid="dividend-symbol" class="bg-surface border border-border rounded px-2 py-2 text-white" />
+        <input bind:value={dividendForm.exDate} placeholder="除息日 YYYY-MM-DD" data-testid="dividend-ex" class="bg-surface border border-border rounded px-2 py-2 text-white" />
+        {#if dividendForm.received}
+          <input bind:value={dividendForm.receivedAmount} type="text" inputmode="decimal" placeholder="實收淨額" data-testid="dividend-received-amount" class="bg-surface border border-border rounded px-2 py-2 text-white" />
+          <input bind:value={dividendForm.receivedAt} type="datetime-local" step="1" title="入帳時間（台北）" data-testid="dividend-received-at" class="bg-surface border border-border rounded px-2 py-2 text-white" />
+          <input bind:value={dividendForm.seq} type="text" inputmode="numeric" placeholder="同時次序" class="bg-surface border border-border rounded px-2 py-2 text-white" />
+        {:else}
+          <input bind:value={dividendForm.payDate} placeholder="預計發放日 YYYY-MM-DD" data-testid="dividend-pay" class="bg-surface border border-border rounded px-2 py-2 text-white" />
+          <input bind:value={dividendForm.amount} type="text" inputmode="decimal" placeholder="預估淨額" data-testid="dividend-amount" class="bg-surface border border-border rounded px-2 py-2 text-white" />
+        {/if}
+        <input bind:value={dividendForm.gross} type="text" inputmode="decimal" placeholder="選填：股利總額" class="bg-surface border border-border rounded px-2 py-2 text-white" />
+        <input bind:value={dividendForm.deduction} placeholder="選填：扣除說明" class="bg-surface border border-border rounded px-2 py-2 text-white" />
+        <input bind:value={dividendForm.reason} placeholder="來源（例如股利通知）" data-testid="dividend-reason" class="bg-surface border border-border rounded px-2 py-2 text-white" />
+        <input bind:value={dividendForm.evidence} placeholder="憑證" data-testid="dividend-evidence" class="bg-surface border border-border rounded px-2 py-2 text-white" />
+      </div>
+      <label class="text-xs text-muted flex items-center gap-2">
+        <input type="checkbox" bind:checked={dividendForm.received} data-testid="dividend-received" /> 已入帳（收到才登錄）
+      </label>
+      <button class="w-full bg-indigo-600 text-white rounded py-2 disabled:opacity-50" data-testid="save-dividend"
+        disabled={busy || !canWrite || !initialized || pendingScopes.has('dividend')} on:click={createDividend}>登錄股利</button>
+      {#if dividends.length === 0}<p class="text-muted text-xs">沒有股利紀錄。</p>{/if}
+      {#each dividends as d (d.id)}
+        <div class="border border-border rounded p-2 text-xs space-y-2" data-testid="dividend-row">
+          <div class="flex flex-wrap gap-3 justify-between">
+            <span class="text-white">#{d.id} {d.symbol} · 除息 {d.ex_date} · 預計發放 {d.expected_pay_date} · 預估 {dec(d.expected_amount)}
+              {#if d.status === 'RECEIVED'} · 實收 {dec(d.received_amount)}{#if d.adjustments.length > 0} · 更正 {dec(d.adjustment_total)} · 收益 {dec(d.net_income)}{/if}{/if}</span>
+            <span class={d.overdue ? 'text-rise' : 'text-muted'} data-testid="dividend-status">{dividendStatusLabel(d)}</span>
+          </div>
+          {#if d.status === 'PENDING'}
+            <div class="flex gap-2">
+              <button class="px-2 py-1 border border-border rounded text-white disabled:opacity-50" disabled={!canWrite} data-testid="open-dividend-receive" on:click={() => openReceive(d)}>確認入帳</button>
+              <button class="px-2 py-1 border border-border rounded text-rise disabled:opacity-50" disabled={!canWrite} data-testid="open-dividend-cancel" on:click={() => openDividendCancel(d)}>撤銷</button>
+            </div>
+            {#if receiveForm[d.id]}
+              <div class="grid grid-cols-2 md:grid-cols-6 gap-2">
+                <input bind:value={receiveForm[d.id].amount} type="text" inputmode="decimal" placeholder="實收淨額" data-testid="dividend-receive-amount" class="bg-surface border border-border rounded px-2 py-1 text-white" />
+                <input bind:value={receiveForm[d.id].effectiveAt} type="datetime-local" step="1" data-testid="dividend-receive-at" class="bg-surface border border-border rounded px-2 py-1 text-white" />
+                <input bind:value={receiveForm[d.id].seq} type="text" inputmode="numeric" placeholder="同時次序" class="bg-surface border border-border rounded px-2 py-1 text-white" />
+                <input bind:value={receiveForm[d.id].reason} placeholder="來源備註" data-testid="dividend-receive-reason" class="bg-surface border border-border rounded px-2 py-1 text-white" />
+                <input bind:value={receiveForm[d.id].evidence} placeholder="憑證" data-testid="dividend-receive-evidence" class="bg-surface border border-border rounded px-2 py-1 text-white" />
+                <button class="bg-indigo-600 text-white rounded px-2 py-1 disabled:opacity-50" data-testid="dividend-receive"
+                  disabled={busy || pendingScopes.has(`dividend-receive:${d.id}`)} on:click={() => receiveDividend(d)}>確認</button>
+              </div>
+            {/if}
+            {#if dividendCancelForm[d.id]}
+              <div class="flex gap-2">
+                <input bind:value={dividendCancelForm[d.id].reason} placeholder="必填：撤銷理由" data-testid="dividend-cancel-reason" class="flex-1 bg-surface border border-border rounded px-2 py-1 text-white" />
+                <button class="border border-rise text-rise rounded px-2 py-1 disabled:opacity-50" data-testid="dividend-cancel"
+                  disabled={busy || pendingScopes.has(`dividend-cancel:${d.id}`)} on:click={() => cancelDividend(d)}>確定撤銷</button>
+              </div>
+            {/if}
+          {:else if d.status === 'RECEIVED'}
+            <button class="px-2 py-1 border border-border rounded text-white disabled:opacity-50" disabled={!canWrite} data-testid="open-dividend-adjust" on:click={() => openDividendAdjust(d)}>股利更正</button>
+            {#if dividendAdjustForm[d.id]}
+              <p class="text-muted">實收記錯時用差額更正（可負數），要排在原股利（{formatTaipei(d.cash_event?.effective_at)}、次序 {d.cash_event?.effective_seq}）之後。</p>
+              <div class="grid grid-cols-2 md:grid-cols-6 gap-2">
+                <input bind:value={dividendAdjustForm[d.id].amount} type="text" inputmode="decimal" placeholder="差額（可負數）" data-testid="dividend-adjust-amount" class="bg-surface border border-border rounded px-2 py-1 text-white" />
+                <input bind:value={dividendAdjustForm[d.id].effectiveAt} type="datetime-local" step="1" data-testid="dividend-adjust-at" class="bg-surface border border-border rounded px-2 py-1 text-white" />
+                <input bind:value={dividendAdjustForm[d.id].seq} type="text" inputmode="numeric" placeholder="同時次序" data-testid="dividend-adjust-seq" class="bg-surface border border-border rounded px-2 py-1 text-white" />
+                <input bind:value={dividendAdjustForm[d.id].reason} placeholder="必填：更正理由" data-testid="dividend-adjust-reason" class="bg-surface border border-border rounded px-2 py-1 text-white" />
+                <input bind:value={dividendAdjustForm[d.id].evidence} placeholder="憑證" class="bg-surface border border-border rounded px-2 py-1 text-white" />
+                <button class="bg-indigo-600 text-white rounded px-2 py-1 disabled:opacity-50" data-testid="dividend-adjust"
+                  disabled={busy || pendingScopes.has(`dividend-adjust:${d.id}`)} on:click={() => adjustDividend(d)}>送出更正</button>
+              </div>
+            {/if}
+          {:else if d.cancel}
+            <p class="text-muted">撤銷理由：{d.cancel.reason}</p>
+          {/if}
+        </div>
+      {/each}
+    </div>
+
     <div class="grid lg:grid-cols-2 gap-4">
       <div class="bg-panel border border-border rounded-xl p-4 space-y-2" data-testid="gaps">
         <h2 class="text-white text-sm font-semibold">缺口（切點之後、缺待交割的成交）</h2>
@@ -485,7 +707,7 @@
       <h2 class="text-white text-sm font-semibold mb-2">現金明細（最近 50 筆）</h2>
       {#each events as e (e.id)}
         <div class="border-b border-border py-1 text-xs flex flex-wrap gap-3 justify-between" data-testid="cash-event-row">
-          <span class="text-white">{cashTypeLabel[e.event_type] ?? e.event_type} {dec(e.amount)}{#if e.settlement_id} · 待交割 #{e.settlement_id}{/if}</span>
+          <span class="text-white" data-testid="cash-event-label">{cashLabels[e.id] ?? cashTypeLabel[e.event_type] ?? e.event_type} {dec(e.amount)}{#if e.settlement_id} · 待交割 #{e.settlement_id}{/if}</span>
           <span class="text-muted">{e.reason}</span>
           <span class={e.scheduled ? 'text-yellow-300' : 'text-muted'}>{formatTaipei(e.effective_at)}{e.scheduled ? '（預定）' : ''}</span>
         </div>

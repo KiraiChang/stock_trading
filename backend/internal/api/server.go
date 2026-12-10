@@ -265,6 +265,11 @@ func NewServer(
 		protected.POST("/settlements/:id/confirm", lh.Confirm)
 		protected.POST("/trades/:event_id/settlement", lh.CreateSettlement)
 		protected.POST("/trades/:event_id/cancel", lh.Cancel)
+		// T-098 7.4：人工現金股利。
+		protected.GET("/dividends", lh.ListDividends)
+		protected.POST("/dividends", lh.CreateDividend)
+		protected.POST("/dividends/:id/receive", lh.ReceiveDividend)
+		protected.POST("/dividends/:id/cancel", lh.CancelDividend)
 
 		// T-089 D2：資料狀態要最新日 K、SR 快照的來源回查與共用的交易日判斷（請求時才從 scheduler 取，跟 intraday 相同）
 		tah := handler.NewTradeAnalysisHandler(

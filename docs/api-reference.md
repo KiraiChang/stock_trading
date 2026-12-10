@@ -2434,9 +2434,9 @@ transaction/projection 時視為 `FLAT`，有股數時為 `LONG`。交易決策�
 `backend/config.yaml::position_analysis` 覆寫。分析 evidence 的
 `take_profit_source` 為 `RESISTANCE_ZONE` 或 `BREAKOUT_R_MULTIPLE`，可區分停利價來源。
 
-## Cash Ledger API（T-098 7.2、7.3）
+## Cash Ledger API（T-098 7.2～7.4）
 
-portfolio 的現金帳、待交割與撤銷。權限同 position：讀取要 read access，寫入要 write access。金額與股數一律是十進位字串
+portfolio 的現金帳、待交割、撤銷與人工現金股利。權限同 position：讀取要 read access，寫入要 write access。金額與股數一律是十進位字串
 （NUMERIC(18,4)，輸入也接受 JSON 數字、照字面解析）。時間一律 RFC3339；日期（預計交割日）是 `YYYY-MM-DD`，以台北日期解讀。
 
 ### 端點
@@ -2453,34 +2453,56 @@ portfolio 的現金帳、待交割與撤銷。權限同 position：讀取要 rea
 | `GET /settlements/opening-candidates?portfolio_id=&symbol=&from=` | 期初待交割候選：切點之前、沒有待交割列、未撤銷的 BUY／SELL；`from` 預設切點前 14 天 |
 | `POST /settlements/:id/confirm` | 交割確認：`expected_version`、`effective_at`、`effective_seq`、`reason`、`evidence`。回 `{account, event, settlement, replayed}`（200） |
 | `POST /trades/:event_id/settlement` | 補建待交割（缺口成交與期初待交割共用）：`expected_settle_date`、選填 `currency`。新寫入 201、重送 200；他鍵補建同一成交回 `SETTLEMENT_EXISTS` |
-| `POST /trades/:event_id/cancel` | 撤銷未交割成交：`reason`、`expected_settlement_version`（缺口成交忽略）。回 `{position, settlement, cancel_event_id, replayed}`（200） |
-| `GET /valuation?portfolio_id=&currency=&as_of=&cash_event_bound=&position_event_bound=&settlement_bound=` | 估值（唯讀，7.3）：見下方「估值」 |
+| `POST /trades/:event_id/cancel` | 撤銷未交割成交：`reason`、`expected_settlement_version`（缺口成交忽略）。回 `{position, settlement, cancel_event_id, replayed, later_adjustments}`（200）；會讓後面的賣出超賣時回 `CANCEL_CAUSES_OVERSELL` |
+| `GET /dividends?portfolio_id=&status=` | 股利權利清單（7.4），除息日新到舊；`status` 只收 `PENDING`／`RECEIVED`／`CANCELLED`（其他回 400）。見下方「股利」 |
+| `POST /dividends` | 登錄股利權利（7.4）。新寫入 201、重送 200 |
+| `POST /dividends/:id/receive` | 確認入帳（7.4）：`amount`（實收淨額，> 0）、`effective_at`、`effective_seq`、`reason`、`evidence`。回 `{dividend, account, replayed}`（200） |
+| `POST /dividends/:id/cancel` | 撤銷待入帳的權利（7.4）：`reason`。回 `{dividend, account, replayed}`（200）；已入帳回 `DIVIDEND_NOT_PENDING` |
+| `GET /valuation?portfolio_id=&currency=&as_of=&cash_event_bound=&position_event_bound=&settlement_bound=&dividend_bound=` | 估值（唯讀，7.3）：見下方「估值」 |
 
 ### 估值（`GET /valuation`，T-098 7.3）
 
-淨值 ＝ 已入帳現金 ＋ 持股市值 ＋ 應收 − 應付，切點是 `as_of`（RFC3339，預設現在；晚於現在回 400 `INVALID`）。`currency` 只收 `TWD`。
+淨值 ＝ 已入帳現金 ＋ 持股市值 ＋ 應收 ＋ 應收股利 − 應付，切點是 `as_of`（RFC3339，預設現在；晚於現在回 400 `INVALID`）。`currency` 只收 `TWD`。
 讀取要 read access；只讀、錯誤⛔ 不帶 `write_outcome`。計算口徑、缺口與重現的前提見 `architecture.md`「估值與淨值（T-098 7.3）」。
 
-* **重現**：三個上界 `cash_event_bound`、`position_event_bound`、`settlement_bound` 要一起帶或都不帶（非負整數；只帶一部分回 400）。
-  不帶時用讀取當下的上界，並在回應的 `bounds` 回傳；帶上先前回應的 `bounds` 重算，帳務部分（現金、持股、應收應付、開帳與缺待交割）逐字相同。
+* **重現**：四個上界 `cash_event_bound`、`position_event_bound`、`settlement_bound`、`dividend_bound`（7.4）要一起帶或都不帶
+  （非負整數；只帶一部分回 400，只帶 7.3 的三個也是）。
+  不帶時用讀取當下的上界，並在回應的 `bounds` 回傳；帶上先前回應的 `bounds` 重算，帳務部分（現金、持股、應收應付、股利、開帳與缺待交割）逐字相同。
   價格⛔ 不在重現範圍（日 K 會被修正或事後入庫）。
 * **回應**：
 
   | 欄位 | 說明 |
   |---|---|
-  | `as_of`、`currency`、`bounds` | 切點、幣別、這次用的上界（`cash_event_id`、`position_event_id`、`settlement_id`；沒有列是 0） |
+  | `as_of`、`currency`、`bounds` | 切點、幣別、這次用的上界（`cash_event_id`、`position_event_id`、`settlement_id`、`dividend_id`；沒有列是 0） |
   | `market` | `settled_date`（切點的台北日期之前最近一個交易日）、`expected_date`（切點的台北時間 ≥ 13:30:00 且當天是交易日時是當天，否則等於 `settled_date`）、`after_close`、`calendar`（`confirmed`／`unconfirmed`） |
   | `opened`、`opening_effective_at`、`cash` | 開帳：上界內、生效時間不晚於切點的 `OPENING` 事件；未開帳時 `cash` 是 null |
   | `holdings[]` | 股數大於 0 的標的：`shares`、`avg_cost`、`price`、`price_date`、`price_status`（`ok`／`awaiting`／`stale`／`missing`／`calendar_unconfirmed`）、`market_value`（沒有價格時 null）、`included`（只有 `ok` 算進合計） |
   | `holdings_value`、`receivable`、`payable` | `included` 的市值合計；切點時仍未入現金的應收、應付合計 |
+  | `dividend_receivable`、`dividends[]` | 應收股利合計（7.4）；切點時有效、現金還沒進來的股利權利：`dividend_id`、`symbol`、`ex_date`、`expected_pay_date`、`amount`（已入帳待生效是實收淨額，否則預估淨額）、`received`、`cash_effective_at`、`overdue`、`included`（算進應收股利）、`in_price`（那一檔用含息價且算進淨值，股利已在市值裡、⛔ 不另計）。口徑見 `architecture.md`「現金股利與配股」 |
   | `settlements[]` | 那些應收應付：`settlement_id`、`trade_event_id`、`symbol`、`direction`、`amount`、`expected_settle_date`、`confirmed`（已確認、現金待生效）、`cash_effective_at`、`overdue` |
   | `complete`、`nav` | 沒有任何缺口時 `complete=true`、`nav` 有值；否則 `nav` 是 null |
-  | `known_total`、`excluded[]` | 已知項目的合計，以及⛔ 沒有算進去的項目（`cash`、`holding:<代號>`、`settlement_gap:<成交 ID>`） |
-  | `gaps[]` | `code` 與相關欄位：`CASH_NOT_OPENED`；`PRICE_MISSING`／`PRICE_STALE`／`PRICE_AWAITING_TODAY`／`CALENDAR_UNCONFIRMED`（`symbol`、`price_date`）；`SETTLEMENT_GAP`（`trade_event_id`、`symbol`、`trade_occurred_at`）；`SETTLEMENT_OVERDUE`（`settlement_id`、`trade_event_id`、`symbol`、`expected_settle_date`）；`FX_UNAVAILABLE` 保留給 T-097、首版⛔ 不會出現 |
+  | `known_total`、`excluded[]` | 已知項目的合計，以及⛔ 沒有算進去的項目（`cash`、`holding:<代號>`、`settlement_gap:<成交 ID>`、`dividend:<權利 ID>`） |
+  | `gaps[]` | `code` 與相關欄位：`CASH_NOT_OPENED`；`PRICE_MISSING`／`PRICE_STALE`／`PRICE_AWAITING_TODAY`／`CALENDAR_UNCONFIRMED`（`symbol`、`price_date`）；`SETTLEMENT_GAP`（`trade_event_id`、`symbol`、`trade_occurred_at`）；`SETTLEMENT_OVERDUE`（`settlement_id`、`trade_event_id`、`symbol`、`expected_settle_date`）；`DIVIDEND_OVERDUE`、`DIVIDEND_RECEIVED_BEFORE_EX_PRICE`（7.4；`dividend_id`、`symbol`、`ex_date`、`expected_pay_date`，後者另帶 `price_date`）；`FX_UNAVAILABLE` 保留給 T-097、首版⛔ 不會出現 |
+
+### 股利（T-098 7.4）
+
+人工現金股利分兩步：登錄權利、收到時確認入帳。口徑（狀態推導、估值、配股用 ADJUSTMENT）見 `architecture.md`「現金股利與配股」。
+
+* **`POST /dividends`**：`symbol`、`ex_date`（`YYYY-MM-DD`）、`expected_pay_date`、`expected_amount`（預估淨額，> 0）、選填 `gross_amount`、
+  `deduction_note`、`currency`（只收 `TWD`），以及 `reason`、`evidence`。**收到才登錄**時另帶 `received: {amount, effective_at, effective_seq}`，
+  這時 `expected_pay_date`、`expected_amount` 選填，沒帶時補成入帳時間的台北日期與實收淨額；之後用同樣的實收與時間確認入帳會取回原結果。
+  回 `{dividend, account, replayed}`（`account` 只有同時入帳時有）。要已開帳（否則 `CASH_ACCOUNT_NOT_INITIALIZED`）。
+* **清單的每一列**：權利欄位，加上推導的 `status`、`overdue`（待入帳且預計發放日早於伺服器現在的台北日期）、`cash_event`（`DIVIDEND`）、
+  `cancel`、`received_amount`、`adjustment_total`、`net_income`（＝實收＋調整）、`adjustments[]`（股利調整的現金事件）。
+* **股利調整**：用 `POST /cash/events` 的 `CORRECTION`、`ref_event_id` 指向那筆 `DIVIDEND`。違反規則時回 `INVALID`，`details.rule`：
+  `DIVIDEND_CORRECTION_ORDER`（要依生效時間 → 同時次序嚴格排在原股利之後；帶 `dividend_cash_event_id`、`dividend_effective_at`、`dividend_effective_seq`）、
+  `DIVIDEND_CORRECTION_CHAIN`（引用的是股利調整，要直接引用 `DIVIDEND`）、`DIVIDEND_REF_REQUIRES_CORRECTION`（只有 `CORRECTION` 能引用 `DIVIDEND`）。
+* **`later_adjustments`**（7.4）：成交（含補登）與撤銷的回應帶同一標的、依重放順序（發生時間、ID）排在那筆成交之後的 ADJUSTMENT（`event_id`、
+  `occurred_at`），回應當下重新計算、原鍵重送也一樣；沒有時是空陣列。只是提醒（ADJUSTMENT 是目標值，重放後股數仍是它的目標值）。
 
 ### 冪等鍵與操作的建立時間
 
-* 所有帳務寫入（成交、ADJUSTMENT、開帳、入出金與更正、交割確認、補建、撤銷）都**必填** `idempotency_key`（`[A-Za-z0-9_-]`，1～64 字元）
+* 所有帳務寫入（成交、ADJUSTMENT、開帳、入出金與更正、交割確認、補建、撤銷、股利的登錄、入帳與撤銷）都**必填** `idempotency_key`（`[A-Za-z0-9_-]`，1～64 字元）
   與 `operation_created_at`（客戶端建立這筆操作的時間，重送時原樣送出；⛔ 不算進內容指紋）。
 * 每個 portfolio 的鍵登記在 `ledger_requests`（一把鍵一列，成功與拒絕都記、⛔ 不分端點）。同鍵同內容重送回原結果（成功回 200 與
   `replayed:true`；拒絕回原本的 `code`、細節與 `write_outcome`）；同鍵換端點或換內容回 `IDEMPOTENCY_CONFLICT`、⛔ 不寫入任何紀錄。
@@ -2488,7 +2510,7 @@ portfolio 的現金帳、待交割與撤銷。權限同 position：讀取要 rea
 * 寫入一律先鎖 portfolio，再查登記表，之後才判時間與業務規則。找不到既有結果時：`operation_created_at` 早於伺服器現在 330 天以上回
   `OPERATION_EXPIRED`，晚於伺服器現在 1 天以上回 `INVALID`，兩者都先記下拒絕再回。
 * 交割確認與撤銷另外接受「換鍵、同內容」取回已完成的結果（同一筆待交割已用相同內容交割或撤銷），新鍵也登記成成功；
-  換鍵、不同內容則回 `SETTLEMENT_NOT_PENDING`。
+  換鍵、不同內容則回 `SETTLEMENT_NOT_PENDING`。股利的確認入帳與撤銷相同，換鍵、不同內容回 `DIVIDEND_NOT_PENDING`。
 
 ### 錯誤契約
 
@@ -2496,7 +2518,7 @@ portfolio 的現金帳、待交割與撤銷。權限同 position：讀取要 rea
 
 | `code` | HTTP | 細節 |
 |---|---|---|
-| `INVALID` | 400 | 格式、精度、時間等輸入錯誤 |
+| `INVALID` | 400 | 格式、精度、時間等輸入錯誤；股利調整的規則帶 `details.rule`（見上方「股利」） |
 | `SETTLEMENT_REQUIRED` | 422 | 已開帳、成交在切點之後，卻沒給預計交割日 |
 | `CASH_INSUFFICIENT` | 422 | `currency`、`shortfall`、`earliest_at`（最早不足時點） |
 | `CASH_ORDER_AMBIGUOUS` | 422 | `effective_at`、`effective_seq`（同一時點有多筆、要補同時次序） |
@@ -2504,9 +2526,12 @@ portfolio 的現金帳、待交割與撤銷。權限同 position：讀取要 rea
 | `IDEMPOTENCY_CONFLICT` | 409 | 同鍵換端點或換內容 |
 | `SETTLEMENT_NOT_PENDING` | 409 | 已交割或已撤銷 |
 | `SETTLEMENT_EXISTS` | 409 | `settlement_id`：這筆成交已有的待交割列 |
+| `DIVIDEND_EXISTS` | 409 | `dividend_id`：同一標的、同一除息日已有的有效權利 |
+| `DIVIDEND_NOT_PENDING` | 409 | 股利已入帳或已撤銷 |
+| `CANCEL_CAUSES_OVERSELL` | 422 | 撤銷會讓後面的賣出超賣：`symbol`、`sell_event_id`、`sell_occurred_at`、`sell_shares`、`available_shares`（當時可賣的股數）、`settlement_id`（那筆賣出有待交割列時才有） |
 | `CASH_ACCOUNT_EXISTS`／`CASH_ACCOUNT_NOT_INITIALIZED` | 409 | — |
 | `OPERATION_EXPIRED` | 409 | 見上 |
-| `NOT_FOUND` | 404 | 待交割或成交不存在（或不屬於這個 portfolio） |
+| `NOT_FOUND` | 404 | 待交割、成交或股利不存在（或不屬於這個 portfolio） |
 | `LEDGER_BUSY` | 503 | 等鎖（PostgreSQL `lock_timeout` 5 秒、MySQL `innodb_lock_wait_timeout` 5 秒）、語句（15 秒）或 handler 整體（20 秒）逾時；用原鍵重送 |
 
 `write_outcome: "not_written"` 表示後端保證這次與同鍵的原請求**都沒有寫入**，只在兩種情況帶：store 已持久保存的拒絕（上表除了

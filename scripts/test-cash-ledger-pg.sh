@@ -9,6 +9,8 @@
 #     等鎖逾時回 LEDGER_BUSY（TestLedger 開頭的通用案例也在 PostgreSQL 跑一次）
 #   - 7.3：估值讀上界之後才提交的寫入⛔ 不混進來、交割與估值並行時淨值不變且帶上界重算逐字相同、
 #     盤點腳本 scripts/t098-ledger-inventory.sql 跟 API 的缺口與撤銷關係一致（TestValuation 的通用案例也跑一次）
+#   - 7.4：股利的入帳與撤銷並行只有一方成功、入帳與估值並行時含股利仍一致、盤點腳本的逾期股利跟 API 一致
+#     （TestDividend、TestCancelCausesOversell、TestStockDividend 的通用案例也跑一次）
 #
 # ⛔ 不連 dev 或 live 的資料庫。每次執行都用自己的 project、網路、volume（名稱帶執行序號），⛔ 不發布 port；
 # 收尾只清理這一次建立的資源。做法與記憶體的取捨同 test-bouncereplay-pg.sh。
@@ -170,5 +172,5 @@ docker run --rm \
   -v "$REPO_ROOT/scripts/t098-ledger-inventory.sql":/inventory/t098-ledger-inventory.sql:ro \
   "$RUN_IMAGE" \
   /out/store-pg.test -test.v -test.count=1 \
-  -test.run '^(TestPosition|TestApplyPosition|TestCash|TestTrade|TestCancelPendingTrade|TestSettlement|TestFuture|TestOpenAccount|TestLedger|TestValuation|TestPostgres)'
+  -test.run '^(TestPosition|TestApplyPosition|TestCash|TestTrade|TestCancelPendingTrade|TestSettlement|TestFuture|TestOpenAccount|TestLedger|TestValuation|TestDividend|TestCancelCausesOversell|TestStockDividend|TestPostgres)'
 echo "==> [4/4] 持股帳與現金帳的 PostgreSQL 測試通過"

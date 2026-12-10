@@ -18,7 +18,7 @@ export interface CashAccount {
   updated_at: string
 }
 
-export type CashEventType = 'OPENING' | 'DEPOSIT' | 'WITHDRAWAL' | 'CORRECTION' | 'SETTLEMENT'
+export type CashEventType = 'OPENING' | 'DEPOSIT' | 'WITHDRAWAL' | 'CORRECTION' | 'SETTLEMENT' | 'DIVIDEND'
 
 export interface CashEvent {
   id: number
@@ -34,6 +34,8 @@ export interface CashEvent {
   evidence: string
   settlement_id: number | null
   ref_event_id: number | null
+  // T-098 7.4：DIVIDEND 指向的股利權利
+  dividend_id?: number | null
   scheduled: boolean
 }
 
@@ -100,12 +102,19 @@ export interface TradePreview {
   conservative: DecimalString
 }
 
+// T-098 7.4：同一標的、依重放順序排在這筆之後的 ADJUSTMENT（回應當下重新計算，只提醒）
+export interface LaterAdjustment {
+  event_id: number
+  occurred_at: string
+}
+
 // 寫入的回應（2xx）
 export interface TradeWriteResult {
   event: PositionTransaction
   position: Position
   settlement: TradeSettlement | null
   replayed: boolean
+  later_adjustments?: LaterAdjustment[]
 }
 export interface CashWriteResult {
   account: CashAccount
@@ -123,6 +132,44 @@ export interface CancelTradeResult {
   settlement: TradeSettlement
   cancel_event_id: number
   replayed: boolean
+  later_adjustments?: LaterAdjustment[]
+}
+
+// T-098 7.4：人工現金股利（兩段式：權利 → 入帳）。狀態在讀取時推導。
+export type DividendStatus = 'PENDING' | 'RECEIVED' | 'CANCELLED'
+
+export interface Dividend {
+  id: number
+  portfolio_id: number
+  currency: string
+  symbol: string
+  ex_date: string
+  expected_pay_date: string
+  expected_amount: DecimalString
+  gross_amount: DecimalString | null
+  deduction_note: string
+  reason: string
+  evidence: string
+  created_at: string
+  status: DividendStatus
+  overdue: boolean
+  cash_event: CashEvent | null
+  cancel: { id: number; reason: string; created_at: string } | null
+  received_amount: DecimalString | null
+  adjustment_total: DecimalString
+  net_income: DecimalString | null
+  adjustments: CashEvent[]
+}
+
+export interface DividendWriteResult {
+  dividend: Dividend
+  account: CashAccount | null
+  replayed: boolean
+}
+
+export async function listDividends(portfolioID: number, status?: DividendStatus): Promise<Dividend[]> {
+  const res = await apiFetch<{ dividends: Dividend[] }>(`/dividends?${pq(portfolioID)}${status ? `&status=${status}` : ''}`)
+  return (res.dividends ?? []).map((d) => ({ ...d, adjustments: d.adjustments ?? [] }))
 }
 
 function pq(portfolioID: number): string {
@@ -169,16 +216,19 @@ export async function previewTrade(portfolioID: number, input: {
   return apiFetch(`/cash/preview?${params.join('&')}`)
 }
 
-// T-098 7.3：估值（GET /valuation）。淨值＝已入帳現金＋持股市值＋應收−應付；有缺口時 nav 是 null。
+// T-098 7.3：估值（GET /valuation）。淨值＝已入帳現金＋持股市值＋待交割應收＋應收股利（7.4）−待交割應付；
+// 有缺口時 nav 是 null。
 export type PriceStatus = 'ok' | 'awaiting' | 'stale' | 'missing' | 'calendar_unconfirmed'
 export type ValuationGapCode =
   | 'CASH_NOT_OPENED' | 'PRICE_MISSING' | 'PRICE_STALE' | 'PRICE_AWAITING_TODAY' | 'CALENDAR_UNCONFIRMED'
   | 'SETTLEMENT_GAP' | 'SETTLEMENT_OVERDUE' | 'FX_UNAVAILABLE'
+  | 'DIVIDEND_OVERDUE' | 'DIVIDEND_RECEIVED_BEFORE_EX_PRICE'
 
 export interface ValuationBounds {
   cash_event_id: number
   position_event_id: number
   settlement_id: number
+  dividend_id: number
 }
 
 export interface ValuationHolding {
@@ -213,6 +263,23 @@ export interface ValuationGap {
   trade_event_id?: number
   expected_settle_date?: string
   trade_occurred_at?: string
+  dividend_id?: number
+  ex_date?: string
+  expected_pay_date?: string
+}
+
+// 有效、切點時還沒進現金的股利權利。included＝算進應收股利；in_price＝那一檔用含息價且算進淨值（股利已在股價裡）。
+export interface ValuationDividend {
+  dividend_id: number
+  symbol: string
+  ex_date: string
+  expected_pay_date: string
+  amount: DecimalString
+  received: boolean
+  cash_effective_at: string | null
+  overdue: boolean
+  included: boolean
+  in_price: boolean
 }
 
 export interface Valuation {
@@ -226,9 +293,11 @@ export interface Valuation {
   cash: DecimalString | null
   holdings_value: DecimalString
   receivable: DecimalString
+  dividend_receivable: DecimalString
   payable: DecimalString
   holdings: ValuationHolding[]
   settlements: ValuationSettlement[]
+  dividends: ValuationDividend[]
   complete: boolean
   nav: DecimalString | null
   known_total: DecimalString
@@ -238,7 +307,10 @@ export interface Valuation {
 
 export async function getValuation(portfolioID: number): Promise<Valuation> {
   const v = await apiFetch<Valuation>(`/valuation?${pq(portfolioID)}`)
-  return { ...v, holdings: v.holdings ?? [], settlements: v.settlements ?? [], gaps: v.gaps ?? [], excluded: v.excluded ?? [] }
+  return {
+    ...v, holdings: v.holdings ?? [], settlements: v.settlements ?? [], dividends: v.dividends ?? [], gaps: v.gaps ?? [],
+    excluded: v.excluded ?? [], dividend_receivable: v.dividend_receivable ?? '0',
+  }
 }
 
 // 寫入端點的路徑（給 ledgerOps 用）
@@ -250,6 +322,9 @@ export const ledgerPaths = {
   cancel: (tradeID: number) => `/trades/${tradeID}/cancel`,
   trade: (symbol: string) => `/positions/${encodeURIComponent(symbol)}/transactions`,
   adjust: (symbol: string) => `/positions/${encodeURIComponent(symbol)}/adjustments`,
+  dividend: () => '/dividends',
+  dividendReceive: (id: number) => `/dividends/${id}/receive`,
+  dividendCancel: (id: number) => `/dividends/${id}/cancel`,
 }
 
 // 錯誤 code 的中文提示（前端依 code 分支；訊息原文另外顯示）
@@ -267,4 +342,7 @@ export const ledgerCodeLabel: Record<string, string> = {
   OPERATION_EXPIRED: '這筆操作建立太久，請重新建立',
   LEDGER_BUSY: '帳務忙碌中，請用原內容重送',
   NOT_FOUND: '找不到這筆紀錄',
+  DIVIDEND_EXISTS: '這個標的在同一除息日已有股利紀錄',
+  DIVIDEND_NOT_PENDING: '這筆股利已入帳或已撤銷',
+  CANCEL_CAUSES_OVERSELL: '撤銷會讓後面的賣出超賣',
 }

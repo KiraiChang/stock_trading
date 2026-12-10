@@ -658,6 +658,18 @@ describe('Positions 成交與現金帳（T-098 7.2）', () => {
     expect(screen.getByTestId('trade-notice').textContent).toContain('待付 1,010，預計 12-09 交割')
   })
 
+  it('T-098 7.4：之後有 ADJUSTMENT 時提醒要重做；ADJUSTMENT 表單附配股說明', async () => {
+    await open('2330')
+    expect(screen.getByTestId('adjust-hint').textContent).toContain('配股：時間填除權日 13:30:00')
+    vi.mocked(addPositionTransaction).mockResolvedValueOnce(ok(position('2330', 1, 1), {
+      later_adjustments: [{ event_id: 30, occurred_at: '2026-12-10T05:30:00Z' }],
+    }))
+    await fillTrade({ occurred: '2026-12-07T10:00:00' })
+    await fireEvent.click(screen.getByTestId('save-trade'))
+    await flush()
+    expect(screen.getByTestId('trade-notice').textContent).toContain('2026-12-10 13:30:00（#30） 有 ADJUSTMENT，重放後股數仍是它的目標值')
+  })
+
   it('結果未確認 → 顯示未確認；有未確認的成交時 ⛔ 不能建立新成交、只能原內容重送（沿用原成交）', async () => {
     await open('2330')
     vi.mocked(addPositionTransaction).mockResolvedValueOnce({ kind: 'unconfirmed', reason: 'network', error: new TypeError('x'), op: frozen() })

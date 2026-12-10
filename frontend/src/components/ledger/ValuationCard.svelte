@@ -5,6 +5,7 @@
   import { excludedText, navText, priceStatusLabel, valuationGapText } from '../../lib/utils/valuation'
 
   // T-098 7.3「淨值」卡：切點、已入帳現金、持股市值、應收、應付、淨值（不完整時列缺口），下方是每檔持股的價格與狀態。
+  // 7.4：應收股利（除息之後、入帳之前；那一檔用含息價且算進淨值時⛔ 不另計）。
   // 只顯示現在的估值；過去切點與上界只由 API 提供。
 
   export let valuation: Valuation | null = null
@@ -22,10 +23,11 @@
   {:else if !valuation}
     {#if loading}<p class="text-muted text-xs">載入中…</p>{/if}
   {:else}
-    <div class="grid grid-cols-2 md:grid-cols-5 gap-2 text-sm">
+    <div class="grid grid-cols-2 md:grid-cols-6 gap-2 text-sm">
       <div><p class="text-muted text-xs">已入帳現金</p><p class="text-white font-mono" data-testid="valuation-cash">{valuation.cash === null ? '未開帳' : dec(valuation.cash)}</p></div>
       <div><p class="text-muted text-xs">持股市值</p><p class="text-white font-mono" data-testid="valuation-holdings">{dec(valuation.holdings_value)}</p></div>
       <div><p class="text-muted text-xs">應收（待交割）</p><p class="text-white font-mono" data-testid="valuation-receivable">{dec(valuation.receivable)}</p></div>
+      <div><p class="text-muted text-xs">應收股利</p><p class="text-white font-mono" data-testid="valuation-dividend-receivable">{dec(valuation.dividend_receivable)}</p></div>
       <div><p class="text-muted text-xs">應付（待交割）</p><p class="text-white font-mono" data-testid="valuation-payable">{dec(valuation.payable)}</p></div>
       <div>
         <p class="text-muted text-xs">淨值</p>
@@ -42,6 +44,18 @@
           {/each}
         </ul>
       </div>
+    {/if}
+    {#if valuation.dividends.length > 0}
+      <ul class="text-xs space-y-0.5" data-testid="valuation-dividends">
+        {#each valuation.dividends as d}
+          <li class={d.included ? 'text-white' : 'text-muted'} data-testid="valuation-dividend" data-included={d.included}>
+            股利 #{d.dividend_id} {d.symbol} · 除息 {d.ex_date} · 預計發放 {d.expected_pay_date} · {d.received ? '實收' : '預估'} <span class="font-mono">{dec(d.amount)}</span>
+            {#if d.received}· 已入帳、{formatTaipei(d.cash_effective_at)} 生效{/if}
+            {#if d.overdue}<span class="text-yellow-300">· 逾期</span>{/if}
+            {#if d.in_price}· 仍用含息價，股利已在市值裡、未另計應收{/if}
+          </li>
+        {/each}
+      </ul>
     {/if}
     {#if valuation.holdings.length > 0}
       <table class="w-full text-xs" data-testid="valuation-holdings-table">

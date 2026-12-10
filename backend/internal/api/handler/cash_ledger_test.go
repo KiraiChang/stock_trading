@@ -90,6 +90,10 @@ func registerLedgerRoutes(r *gin.Engine, lh *CashLedgerHandler) {
 	r.POST("/trades/:event_id/settlement", lh.CreateSettlement)
 	r.POST("/trades/:event_id/cancel", lh.Cancel)
 	r.GET("/valuation", lh.Valuation)
+	r.GET("/dividends", lh.ListDividends)
+	r.POST("/dividends", lh.CreateDividend)
+	r.POST("/dividends/:id/receive", lh.ReceiveDividend)
+	r.POST("/dividends/:id/cancel", lh.CancelDividend)
 }
 
 func (a *ledgerAPI) ts(d time.Duration) string { return a.cutoff.Add(d).Format(time.RFC3339) }

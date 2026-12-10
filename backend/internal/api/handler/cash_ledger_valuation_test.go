@@ -145,8 +145,8 @@ func TestValuationAPIGapsBoundsAndErrors(t *testing.T) {
 	a.mustWrite("開帳", "/cash/account", a.body("open", map[string]any{
 		"amount": "10000", "effective_at": tpeTime(11, 3, 8, 0, 0).Format(time.RFC3339), "reason": "對帳單"}))
 	b := first["bounds"].(map[string]any)
-	q := fmt.Sprintf("&cash_event_bound=%v&position_event_bound=%v&settlement_bound=%v",
-		b["cash_event_id"], b["position_event_id"], b["settlement_id"])
+	q := fmt.Sprintf("&cash_event_bound=%v&position_event_bound=%v&settlement_bound=%v&dividend_bound=%v",
+		b["cash_event_id"], b["position_event_id"], b["settlement_id"], b["dividend_id"])
 	st, again := a.valuation(1, at, q)
 	if st != 200 || fmt.Sprint(again) != fmt.Sprint(first) {
 		t.Fatalf("原上界重算要相同：\n%v\n%v", again, first)
@@ -180,7 +180,11 @@ func TestValuationAPIGapsBoundsAndErrors(t *testing.T) {
 	if st, out := a.valuation(1, at, "&cash_event_bound=1"); st != 400 {
 		t.Fatalf("上界要一起帶：%d %v", st, out)
 	}
-	if st, out := a.valuation(1, at, "&cash_event_bound=x&position_event_bound=1&settlement_bound=1"); st != 400 {
+	// T-098 7.4：四個上界，只帶舊的三個也要拒絕。
+	if st, out := a.valuation(1, at, "&cash_event_bound=1&position_event_bound=1&settlement_bound=1"); st != 400 {
+		t.Fatalf("少了 dividend_bound 要拒絕：%d %v", st, out)
+	}
+	if st, out := a.valuation(1, at, "&cash_event_bound=x&position_event_bound=1&settlement_bound=1&dividend_bound=0"); st != 400 {
 		t.Fatalf("上界不是整數：%d %v", st, out)
 	}
 	if st, out := a.do("GET", "/valuation?portfolio_id=1&as_of=yesterday", nil); st != 400 {

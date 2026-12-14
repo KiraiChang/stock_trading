@@ -3343,7 +3343,7 @@ I-133 的內容是：rootless Docker 下帶 `--user` 會寫不進 cache，改成
 
 ### container 上限的**總和**也要顧——本機同時只留一組 stack
 
-> **現況（2026-12-14）**：2026-11 搬到新主機（約 8GB）之後，live 跑在 root 的 docker、dev 跑在 dev 帳號的 **rootless docker**，是兩個不同的 daemon：
+> **現況（2026-12-14）**：2026-11 搬到新主機（約 8GB）之後，live 跑在部署帳號（`app`）自己的 docker、dev 跑在 dev 帳號的 **rootless docker**，是兩個不同的 daemon（2026-12-14 查證：root 的 `/var/lib/docker` 只有 216K，live 的 image、build 快取與 volume 都在 `/home` 底下）：
 > dev 帳號的 `docker ps`／`docker compose` 看不到也碰不到 live（2026-12-14 確認：live 在跑時 dev 的 `docker ps` 沒有任何 live 的 container）。
 > 所以 live 與 dev 可以同時常駐；重的作業仍排在避開 live 批次的時段（見「誰跑、什麼時候跑」），開工前先看 `MemAvailable`。
 > 下面是 2GiB 舊主機、dev 與 live 共用同一個 docker 時的事故與規則，留作歷史；停 live、復原 live 的注意事項（`deploy.sh` 是權威來源、⛔ 不 dump 整份 env、排程會整段不執行）仍然適用，由專人操作。

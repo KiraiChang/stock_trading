@@ -343,6 +343,13 @@
     * live 容器的 `docker logs`：caddy 到 14:03:49 仍在處理外部請求（網路掃描），python-worker 每 10 秒一次的輪詢（只走容器之間的網路連 DB）到 **14:09:07** 為止；13:49～14:28 其他容器⛔ 沒有輸出（平常這段本來就安靜）。
     * 系統紀錄（`sudo journalctl -b -1`）平常就稀疏，最後一則是 13:49:22 主機商 `qemu-ga` 的定時讀 `/proc/meminfo`（約每 30 分鐘一次），下一次約 14:19 的⛔ 沒有出現；按「重新啟動」前⛔ 沒有任何關機紀錄；整個上一次開機⛔ 沒有 OOM、hung task、soft lockup、I/O 錯誤。
     * 判讀：14:09:07～14:09:17 之間 VM 內部停住（只在容器之間通訊的 python-worker 也停了，所以⛔ 不是只有對外網路斷線；重新啟動時⛔ 沒有走正常關機也符合）。kernel 紀錄沒有留下原因，但如果是磁碟 I/O 停住，這類訊息本來就寫不進磁碟，所以⛔ 不能排除；要分辨得看主機商面板的資源圖或問主機商。下次再遇到，重開前先試面板的網頁主控台（沒反應＝VM 停住；能登入但指令卡住＝磁碟 I/O；正常＝網路）。
+* **第 5 個交易日**（12-14；當天 14:03 跑 `t091d1.sh`，唯讀）：通過，**觀察窗口 12-08～12-14 五個交易日全數通過**。
+  * 四個數：實際評估 525、有存證 525、可核對前段 525、重建成功 525；前段被修訂、暖身不足、前段相符而整份不符、沒有存證都是 0。
+  * check A `mismatch 0 OK`；check B `0/525 = 0.0% OK`。
+  * 3.5 完整性：`scheduled|executed|55`；c1 第一行 `0|`，c1 其餘、c2～c6 都是空的。
+  * 持鎖 log（`backend-2026-12-14.log`）：started、finished、symbols 各 55 則；補抓、`run not created`、存證寫入失敗、等鎖逾時、`scheduler instance started` 都是 0；只有新實例 `385e48571f001295`（165 則），當天盤中⛔ 沒有再重啟；`runs 55, no finished 0, no started 0, instance diff 0`，DB 與 log 雙向對得上。
+  * 逐檔評估次數：`3630` 37 次、`6243` 27 次，`2399` 49 次，其餘 51～52 次；`3630`、`6243` 偏少跟前四天的範圍一致，照舊⛔ 不判定，留給重播對帳。
+  * 下一步：12-15 跑交接匯出（`t091h.sh`），在 dev 的隔離 postgres 做 precheck 與重播，結果記在本節與 I-140。
 * **交接 log 的匯出清單**（窗口結束後跟 I-140 的交接資料一起匯出；以 3.5「交接匯出」為準，下列是程式裡的實際 `msg` 字串）：
   * 檔案：backend 容器裡 `/app/logs/backend/backend-日期.log`，窗口內每一個預定交易日各一份（含休市順延的日子），另加窗口開始前一天（取開窗時的 `scheduler instance started`）。
   * 要的 `msg`：`intraday round symbols`、`intraday round started`、`intraday round finished`（三者都帶 `scheduler_instance`）、`intraday evidence unavailable: run not created`、`intraday evidence write failed`、`intraday round skipped: lock wait timeout`、`scheduler instance started`。

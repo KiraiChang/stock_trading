@@ -335,11 +335,14 @@
   * 逐檔評估次數照舊是 `3630`（32～42 次）與 `6243`（28～31 次）偏少，其餘 50～54 次；跟首日一樣⛔ 不判定，留給重播對帳。
 * **窗口內換了實例：12-11 主機重開**（使用者說明 VPS 卡住後重開；12-14 唯讀確認）：
   * 主機 12-11 14:28:41 開機（`uptime -s`）；backend 容器 `Created` 仍是 12-07 部署時、`StartedAt` 14:28:56、`RestartCount` 1、`OOMKilled` false、image 仍是 `c58d11dd2267`；所有容器 `Up 2 days`。
-  * 舊實例 `f6cb2588c64fd5b1` 最後一則 log 是 13:30:00.908 的 `intraday round finished`（run 7074），下一則就是 14:28:55 的重開；13:30～15:00 ⛔ 沒有排程，卡住的起點看不出來，只知道在兩者之間。
+  * 舊實例 `f6cb2588c64fd5b1` 最後一則 log 是 13:30:00.908 的 `intraday round finished`（run 7074），下一則就是 14:28:55 的重開；13:30～15:00 ⛔ 沒有排程，backend 的 log 看不出卡住的起點（由下面的容器 log 判定是 14:09 左右）。
   * 新實例 `385e48571f001295` 14:28:57 啟動；啟動時一則 `database connect failed`（`the database system is starting up`，postgres 還在啟動），隔一秒重試連上，`schema check passed (read only)` 82。
   * 重開落在盤中結束之後、收盤批次之前：12-08～12-11 都⛔ 沒有缺口，3.4 的上界⛔ 不需要跨實例；12-14 的盤中由新實例執行。交接匯出要帶 12-11 與 12-14 兩份 log（舊、新實例各自的紀錄）。
   * 12-11 13:30～12-12 09:00 的 `job_runs`：`daily_close`、`sr_zone_verify`、`evaluation_universe_sync`、`sr_analysis`、`chip_daily_sync`、`sr_analysis_chip`、`stock_symbol_sync`、`delisting_reconcile` 都是 `success`，`candle_gap_detection` 照舊 `partial`（I-113）；⛔ 沒有停在 `running` 的紀錄、⛔ 沒有漏跑。
-  * VPS 卡住的原因⛔ 不在本案範圍，還沒查。
+  * VPS 卡住的經過（⛔ 不在本案範圍；2026-12-14 唯讀查證）：使用者當時從電腦、手機都登不進去，主機商面板顯示運作中，從面板按「重新啟動」（⛔ 沒有試網頁主控台）。
+    * live 容器的 `docker logs`：caddy 到 14:03:49 仍在處理外部請求（網路掃描），python-worker 每 10 秒一次的輪詢（只走容器之間的網路連 DB）到 **14:09:07** 為止；13:49～14:28 其他容器⛔ 沒有輸出（平常這段本來就安靜）。
+    * 系統紀錄（`sudo journalctl -b -1`）平常就稀疏，最後一則是 13:49:22 主機商 `qemu-ga` 的定時讀 `/proc/meminfo`（約每 30 分鐘一次），下一次約 14:19 的⛔ 沒有出現；按「重新啟動」前⛔ 沒有任何關機紀錄；整個上一次開機⛔ 沒有 OOM、hung task、soft lockup、I/O 錯誤。
+    * 判讀：14:09:07～14:09:17 之間 VM 內部停住（只在容器之間通訊的 python-worker 也停了，所以⛔ 不是只有對外網路斷線；重新啟動時⛔ 沒有走正常關機也符合）。kernel 紀錄沒有留下原因，但如果是磁碟 I/O 停住，這類訊息本來就寫不進磁碟，所以⛔ 不能排除；要分辨得看主機商面板的資源圖或問主機商。下次再遇到，重開前先試面板的網頁主控台（沒反應＝VM 停住；能登入但指令卡住＝磁碟 I/O；正常＝網路）。
 * **交接 log 的匯出清單**（窗口結束後跟 I-140 的交接資料一起匯出；以 3.5「交接匯出」為準，下列是程式裡的實際 `msg` 字串）：
   * 檔案：backend 容器裡 `/app/logs/backend/backend-日期.log`，窗口內每一個預定交易日各一份（含休市順延的日子），另加窗口開始前一天（取開窗時的 `scheduler instance started`）。
   * 要的 `msg`：`intraday round symbols`、`intraday round started`、`intraday round finished`（三者都帶 `scheduler_instance`）、`intraday evidence unavailable: run not created`、`intraday evidence write failed`、`intraday round skipped: lock wait timeout`、`scheduler instance started`。

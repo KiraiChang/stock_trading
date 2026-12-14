@@ -212,12 +212,20 @@ postgres 短暫進入 recovery mode——都是網路波動或第三方維修造
 
 * **為什麼**：上游晚發布的標的（2026-12-01～12-03 每天 4～7 檔，`2330`、`3630`、`5490` 三天都在），15:00 抓完最新一根仍是前一天的，
   `FetchAndStoreDaily` 照樣回成功（⛔ 沒有 `daily fetch failed`）。拿前一天的 K 棒評估，會重送早上 `pre_market` 已經送過的同一根 K 棒的訊號
-  （`issue.md` I-142：11-01～12-03 有 9 次）。另一個方向（15:00 送過、隔天 `pre_market` 再送同一根）由訊號判重處理（`signal-spec.md`「訊號去重」）。
+  （I-142 立案時的查證：11-01～12-03 有 9 次）。另一個方向（15:00 送過、隔天 `pre_market` 再送同一根）由訊號判重處理（`signal-spec.md`「訊號去重」）。
 * **看得見**：每一檔都記一則 `daily close candle check`（`run_id`＝這一輪 `job_runs` 的 id、`symbol`、`latest`（讀到的 K 棒日期，讀不到就空）、`evaluate`、
   `reason`：`today`／`not_today`／`no_candle`／`lookup_failed`）；結尾的 `daily close job completed` 帶 `stale` 檔數。
   `job_runs.error` 的明細最多 10 檔（依代號排序）；完整的逐檔結果與 `lookup_failed` 的筆數看 log。
 * 手動端點（`POST /scheduler/daily-close/run`）走同一個函式；`pre_market` ⛔ 不加這個檢查（它本來就評估前一天收盤的 K 棒）。
 * 抓取失敗的那一檔：抓取記 `fetch_failed`（失敗）；之後讀到的若是前一天的 K 棒，另記 `stale_candle`（`symbols_failed` 是聯集，⛔ 不會重複計數）。
+* **live 驗收**（2026-12-04 15:16 上版 `199cd5e`；2026-12-07 與 12-09 上午唯讀查證，全部通過；最後一次查詢在 **12-09 09:38～09:39**，⛔ 不含 12-09 15:00 之後的收盤批次）：
+  * 12-07 15:00 的收盤批次：逐檔紀錄 11 檔＝`symbols_total`；判定只有 `today` 4、`not_today` 7（⛔ 沒有 `no_candle`、`lookup_failed`）；`error` 的 `stale_candle:7` 跟逐檔判定一致；`success` 11／0。
+  * `pre_market` 12-07～12-09、`daily_close` 12-07～12-08 都是 `success` 11／0。上版後的日 K 訊號只有 `5490` `VOLUME_SPIKE` 三筆（12-04、12-07、12-08 三根不同的日 K），都在隔天 08:52 的 `pre_market` 第一次送出（15:00 時當天日 K 還沒入庫）；同一根 K 棒的重送 0 筆（上版前兩週的基準 20 筆）。
+  * 兩個重送方向的驗收依據分開：
+    * **早上 `pre_market` 已送、15:00 再送**（I-142 原本的情境，由本節的跳過處理）：live 實際驗到——12-07 `5490` 早上 08:52 送過 12-04 日 K 的 `VOLUME_SPIKE`，15:00 判 `not_today` 跳過評估，⛔ 沒有重送。
+    * **15:00 已送、隔天 `pre_market` 再送**（由訊號判重處理）：驗收期間⛔ 沒有發生（上面三筆都是 `pre_market` 第一次送出），依據是引擎測試 `TestPriceKeyDedupSameDailyCandleAnyAge`（`backend/internal/signal/intraday_bounce_dedup_test.go`：同一根日 K 隔多久都擋下、後面再多 30 筆盤中訊號也擠不掉，不同的日 K 不擋）。
+  * 盤中的判重（`signal-spec.md`「訊號去重」A 的兩位小數與時間窗）：12-07、12-08 兩個完整交易日，已落盤的盤中訊號樣本裡，新規則（DB 路徑或保留鎖任一條）應擋下卻仍送出的列是 0（`either` 0、`would-block rows` 空的；上版前每天 2～5），手動入口未落盤的送出也是 0。新版已抑制的候選⛔ 不會寫進 `signals`，所以這份查詢只證明**沒有漏擋**，⛔ 不能算出所有候選的新舊判定差異。⛔ 沒有降級、落盤、佇列或判重異常的輪次；送出數在上版前的範圍內（12-08 起混進 T-091，只供參考）。
+* **程式註解裡的 I-142**：I-142 在 2026-12-14 收斂。`signal`、`store`、`bouncereplay`、`database` 的程式與測試、`handler/signal.go` 裡的「（I-142）」「I-142 複審 P2」「I-142 實作審查」是**由來標記**，規格以本節與 `signal-spec.md`「訊號去重」為準；`bouncereplay` 註解指向的 `docs/plans/i142-daily-close-stale-candle-and-dedup.md`（第三節「重播」、6.1 的測試清單、6.2 的估算）見 `git show 28bc416:docs/plans/i142-daily-close-stale-candle-and-dedup.md`，議題原文（現象與原因的查詢）見 `git show 28bc416:docs/issue.md` 的 I-142。測試檔名的 `i142_` 只是由來。
 
 ### 休市日的閘門（I-139）
 

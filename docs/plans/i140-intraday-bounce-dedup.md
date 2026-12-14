@@ -47,7 +47,7 @@
 * **判重兩層**，共用身分鍵 `signalIdentityKey`（`symbol|signal_type|direction|價位`，價位由 `canonicalPrice` 量化到 1e-6；`SUPPORT_BOUNCE` 帶 `Support`）：
   1. **DB 路徑**：`GetBySymbol` 取同一檔最近 20 筆（不分類型、不分時間框架），身分相同且 **K 棒時間** `ts` 相差未滿 15 分鐘就抑制。
      ⚠️ **I-142（2026-12）改掉了**：改成查時間窗（同一檔、同類型、同方向、`ts` 在 15 分鐘內，⛔ 沒有筆數上限）、價位用兩位小數；
-     本計畫書裡「最近 20 筆」的邊界案例與 `explainRecent20` 已隨 I-142 移除（現況見 `signal-spec.md`「訊號去重」、`docs/plans/i142-daily-close-stale-candle-and-dedup.md`）。
+     本計畫書裡「最近 20 筆」的邊界案例與 `explainRecent20` 已隨 I-142 移除（現況見 `signal-spec.md`「訊號去重」；I-142 計畫書原文見 `git show 28bc416:docs/plans/i142-daily-close-stale-candle-and-dedup.md`）。
      `signals.support` 在 PostgreSQL 是 `DECIMAL(10,2)`，讀回只剩兩位小數，跟六位小數的候選比——**支撐沒漂移也比不到**。DB 讀取失敗時 fail-open（標 `dedup_degraded`）。
      ⚠️ SQLite 的 `DECIMAL` 以浮點存、⛔ 不會四捨五入到兩位，同一段程式在 SQLite 上判重結果會不同（重播要注意，見 7.3）。
   2. **保留鎖**：先本機（`localReservations`，原子 reserve、重啟即失憶，到期＝本機取樣的時刻＋15 分鐘），
@@ -250,6 +250,8 @@
 * migration：postgres、mysql 的驗證腳本（up → 驗 schema → 分段 down）。
 
 ### 7.3 A／B 重播（實作之後、選方案之前；dev）
+
+> ⚠️ **適用範圍**（2026-12-14 補）：本節是 2026-11 舊窗口（11-23～11-27，T-091 存證與 I-142 上線之前）的重播設計。T-091 之後的窗口⛔ 不照本節：輸入改用存證重建（`snap_last_ts` 與前段指紋，⛔ 不再用 `last_bar_ts` 截取）、A 的 DB 路徑只比候選時間窗內身分鍵相同的列（⛔ 沒有「最近 20 筆」，也⛔ 沒有第 20 筆同 `ts` 的未確認），另加 B 狀態不確定與分母完整性。現行規格見 `development-workflow.md`「I-140 的 A／B 重播工具」，訊號判重見 `signal-spec.md`「訊號去重」。本節保留作為舊窗口結果的判讀依據。
 
 **基準一：DB 精度跟 live 相同**（review D3）
 

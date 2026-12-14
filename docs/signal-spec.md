@@ -111,7 +111,8 @@ VolRatio >= 3.0
   身分⛔ 不含籌碼：隔天早上帶了新籌碼（`chip_signal`、`strength` 不同）的版本也會被擋，籌碼的更新看 SR 分析與籌碼頁（明示接受的取捨）。
 - 時間：DB 判重比的是兩筆的 K 棒時間 `ts`；保留鎖（本機、Redis）從保留當下的**牆上時間**起算 15 分鐘。兩者不同：兩根 K 棒的 `ts` 相隔 15 分鐘以上、但送出只隔不到 15 分鐘時（例如前一根延後處理），
   兩位小數相同就會被保留鎖擋下。上線前估算（live 2026-11-24～12-04 已落盤的盤中訊號）：兩條路徑合計多擋 SUPPORT_BOUNCE 的 3.1%（934 筆中 29 筆）、其他類型 0
-  （`docs/plans/i142-daily-close-stale-candle-and-dedup.md` 6.2；⛔ 不是上限：寫入失敗後的降級送出看不到）。
+  （估算方法見 `git show 28bc416:docs/plans/i142-daily-close-stale-candle-and-dedup.md` 6.2；⛔ 不是上限：寫入失敗後的降級送出看不到）。
+  上線後 live 12-07、12-08：已落盤的盤中訊號樣本裡，新規則（DB 路徑或保留鎖任一條）應擋下卻仍送出的列是 0（`either` 0、`would-block rows` 空的；上版前每天 2～5），手動入口未落盤的送出也是 0。新版已抑制的候選⛔ 不會寫進 `signals`，所以這份查詢只證明**沒有漏擋**，⛔ 不能算出所有候選的新舊判定差異（`architecture/data-pipeline.md`「收盤批次只評估當天的日 K（I-142）」的 live 驗收）。
 
 **B（盤中 1 分 K 的 SUPPORT_BOUNCE，I-140）**：同一檔上一筆**已寫進 `signals`**、`timeframe = '1m'` 的 SUPPORT_BOUNCE
 **送出時間**起算 15 分鐘內，⛔ 不再送出新的 SUPPORT_BOUNCE，**⛔ 不比對支撐價位**——15 分鐘內碰到不同支撐也只提醒一次（明示接受的取捨）。

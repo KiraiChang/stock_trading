@@ -349,7 +349,8 @@
   * 3.5 完整性：`scheduled|executed|55`；c1 第一行 `0|`，c1 其餘、c2～c6 都是空的。
   * 持鎖 log（`backend-2026-12-14.log`）：started、finished、symbols 各 55 則；補抓、`run not created`、存證寫入失敗、等鎖逾時、`scheduler instance started` 都是 0；只有新實例 `385e48571f001295`（165 則），當天盤中⛔ 沒有再重啟；`runs 55, no finished 0, no started 0, instance diff 0`，DB 與 log 雙向對得上。
   * 逐檔評估次數：`3630` 37 次、`6243` 27 次，`2399` 49 次，其餘 51～52 次；`3630`、`6243` 偏少跟前四天的範圍一致，照舊⛔ 不判定，留給重播對帳。
-  * 下一步：12-15 跑交接匯出（`t091h.sh`），在 dev 的隔離 postgres 做 precheck 與重播，結果記在本節與 I-140。
+  * 五天合計 275 輪、2,728 筆評估（562＋543＋549＋549＋525），輸入都重建成功。這只是逐日檢查；窗口能不能用於裁決要看正式重播：A 與 live 逐筆一致、A 對帳與 B 可裁決的覆蓋率合計 ≥ 90%、每日 ≥ 80%（第六節）。
+  * 下一步：12-15 跑交接匯出（`t091h.sh`），在 dev 的隔離 postgres 做 precheck 與重播，結果記在本節與 I-140；I-140 採不採用 B 另行裁決。
 * **交接 log 的匯出清單**（窗口結束後跟 I-140 的交接資料一起匯出；以 3.5「交接匯出」為準，下列是程式裡的實際 `msg` 字串）：
   * 檔案：backend 容器裡 `/app/logs/backend/backend-日期.log`，窗口內每一個預定交易日各一份（含休市順延的日子），另加窗口開始前一天（取開窗時的 `scheduler instance started`）。
   * 要的 `msg`：`intraday round symbols`、`intraday round started`、`intraday round finished`（三者都帶 `scheduler_instance`）、`intraday evidence unavailable: run not created`、`intraday evidence write failed`、`intraday round skipped: lock wait timeout`、`scheduler instance started`。

@@ -344,7 +344,8 @@
   * 檔案：backend 容器裡 `/app/logs/backend/backend-日期.log`，窗口內每一個預定交易日各一份（含休市順延的日子），另加窗口開始前一天（取開窗時的 `scheduler instance started`）。
   * 要的 `msg`：`intraday round symbols`、`intraday round started`、`intraday round finished`（三者都帶 `scheduler_instance`）、`intraday evidence unavailable: run not created`、`intraday evidence write failed`、`intraday round skipped: lock wait timeout`、`scheduler instance started`。
   * 用 `grep -E '"msg":"(intraday round|intraday evidence|scheduler instance)'` 篩出整行（JSON），⛔ 不改寫內容；每份附 `sha256sum`。窗口內 backend 若重啟過，重啟前後的檔案都要（實例會換）。
-* **未解釋的小差異**：這次的 commit 範圍⛔ 沒有改 `python/`，兩個 python image 的 ID 仍然換了；兩個服務健康檢查正常、部署後驗證通過，⛔ 不影響上版。原因待查（部署輸出中間被截掉的那一段看不到 python-server 是否走快取）。
+* **未解釋的小差異**：這次的 commit 範圍⛔ 沒有改 `python/`，兩個 python image 的 ID 仍然換了；兩個服務健康檢查正常、部署後驗證通過，⛔ 不影響上版。
+  * **已查明**（2026-12-14，live 唯讀）：舊 `0882051268be` 與新 `05bcd16f7b2f` 的 `Created` 都是 2026-12-04 14:14:42.364216118、`RootFS.Layers` 逐層相同（`diff` 沒有輸出）、`docker history` 每一步相同；build 目錄的 `python/` 底下⛔ 沒有 git 以外的檔案。內容完全相同、只有 image 的 metadata 不同，就是 `development-workflow.md`「回滾」的「歷史與限制」記過的「全部用快取的 build，image ID 也會變」。
 
 ## 八、完成後要歸檔的位置
 

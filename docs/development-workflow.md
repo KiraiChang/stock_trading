@@ -100,7 +100,7 @@ RACE=1 TEST_FLAGS="-run TestFoo -count=1 -v" backend/scripts/test.sh ./internal/
 `GO_MEMLIMIT`，並且**只跑 `go test`**（略過 vet／build——cgo 編譯很慢又吃記憶體，
 全跑沒有額外資訊）。
 
-**只對單一套件跑，永遠不要對 `./...` 開。** 這台 2GiB host 跑 race 是踩在極限上：
+**只對單一套件跑，永遠不要對 `./...` 開。** 這台 host 跑 race 原本是踩在極限上（下面的數字是 2026-11 搬機前、只有 2GiB 時量的；現在約 8GB，dev 與 live 同機）：
 瓶頸是 `modernc.org/sqlite/lib`（`internal/store/sqlite.go` 的 blank import 把它拖進
 幾乎每個套件的相依樹），race 版的它單一 compile 峰值約 **510MB**，`MEM` 被下修到 582m
 就會 `compile: signal: killed`，**要 700m 才跑得完**。所以開跑前 `MemAvailable`
@@ -114,6 +114,7 @@ RACE=1 TEST_FLAGS="-run TestFoo -count=1 -v" backend/scripts/test.sh ./internal/
 **誰跑、什麼時候跑**（2026-11-02 起的做法）：Claude 在跑、live 也在跑時，白天的 MemAvailable
 約 530～680 MB（2026-11-02 盤點），到不了 850MB。所以 `RACE=1` 由**使用者在結束 Claude 之後**自己的終端機執行——Claude 的
 280～400 MB 空出來、dev stack 停著，MemAvailable 約 900 MB（2026-11-02 實測 940 MB，三個步驟都沒被砍）。
+（以上 MemAvailable 都是舊主機 2GiB 時的實測；新主機 2026-12-14 白天、live 在跑、dev stack 停著時約 6 GB。這條做法沿用，⛔ 沒有依新主機重新評估。）
 時段避開 live 的批次（T-093 起；時刻表見 `architecture.md`「平日收盤後批次的時間」）：平日 15:05～18:55（開始前確認當天的 `daily_close`、`sr_zone_verify` 已結束、`job_runs` ⛔ 沒有 `running`，預計 18:55 前結束）；平日 **20:35 是最早的檢查時間、⛔ 不是安全起點**——日 K 維護最長約 26.5 分鐘，尾端的缺漏偵測另有 5 分鐘的預算，20:30 的 `sr_analysis` 會用 python-server（約 1.5 分鐘），要確認當天的 `evaluation_universe_sync`、`candle_gap_detection` 與 `sr_analysis` 三筆都已結束、`job_runs` ⛔ 沒有 `running` 才開始，預計 21:55 前結束；或週末（避開每天 06:30、07:00）。Claude 先把指令寫成 repo 外的暫存腳本
 （輸出與 exit code 寫進 `~/.cache/stock_trading/race-logs/<日期>/`），使用者執行完再開新的 session
 讀 log 判讀。腳本的寫法見下方「重的步驟與 Claude session」。一次只跑一個套件，例如
@@ -596,7 +597,7 @@ live 重新訓練模型之後，這份副本就跟 live 不同了；要跟 live 
 上面打分析用的 `$TOKEN` 照上方「dev 取得 JWT：每次用新的驗收帳號」取得，⛔ 不要沿用 dev DB 裡既有的帳號。
 
 **不要為了這件事重建 image。** `scripts/smoke-dev.sh` 預設會先 `down` 再 build，
-Go compile 峰值 RSS 約 420 MiB，而這台 host 只有 2 GiB。先確認跑著的 image 已經是
+Go compile 峰值 RSS 約 420 MiB（搬機前 host 只有 2 GiB；現在約 8GB，但 dev 與 live 同機，build 仍會跟 live 搶 2 顆 CPU）。先確認跑著的 image 已經是
 現行程式碼再決定（是的話，只改環境變數時用 `NO_BUILD=1`，見下方「2. 啟動 dev stack 做 smoke test」）——
 backend 比對 image 建置時間與 commit 時間，python-server 直接比 md5：
 
@@ -810,7 +811,8 @@ TWSE 年度日曆 ＋ 交易所逐檔核對」，三者都不經過它）。代�
 
 ⚠️ **下次要在 dev 驗任何吃 FinMind 的東西之前，先確認金鑰。**
 
-⚠️ **這台 host 只有 2GiB**：起 dev stack 前應先停掉 live stack，見下方
+⚠️ **這台 host 約 8GB，dev 與 live 同機**（2026-11 搬機前只有 2GiB，當時起 dev stack 前要先停掉 live stack）：現在起 dev stack ⛔ 不用停 live，
+但 build 與整套 dev stack 這類重的作業要排在避開 live 批次的時段（見上方「誰跑、什麼時候跑」列的時段）；記憶體的護欄見下方
 「`MEM` 是上限，不是預留」與「container 上限的**總和**也要顧」。
 
 ### 字串欄位的寬度：不要訂「剛好夠用」

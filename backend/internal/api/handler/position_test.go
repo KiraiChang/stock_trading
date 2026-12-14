@@ -15,9 +15,7 @@ import (
 	"github.com/trading/backend/internal/store"
 )
 
-type positionRepoStub struct {
-	applyErr error
-}
+type positionRepoStub struct{}
 
 func (s *positionRepoStub) List(context.Context, uint64) ([]store.Position, error) {
 	return nil, nil
@@ -27,9 +25,6 @@ func (s *positionRepoStub) Get(context.Context, uint64, string) (*store.Position
 }
 func (s *positionRepoStub) ListTransactions(context.Context, uint64, string, int) ([]store.PositionTransaction, error) {
 	return nil, nil
-}
-func (s *positionRepoStub) ApplyEvent(context.Context, uint64, *store.PositionTransaction, int64) (*store.Position, error) {
-	return nil, s.applyErr
 }
 func (s *positionRepoStub) CreateAnalysis(context.Context, *store.PositionAnalysis) (uint64, error) {
 	return 0, nil
@@ -41,8 +36,19 @@ func (s *positionRepoStub) ListAnalyses(context.Context, uint64, string, int) ([
 	return nil, nil
 }
 
+// ledgerRepoStub：只實作 ApplyTrade（其他方法沒用到，呼叫會 panic）。
+type ledgerRepoStub struct {
+	store.CashLedgerRepo
+	applyErr error
+}
+
+func (s *ledgerRepoStub) ApplyTrade(context.Context, uint64, *store.PositionTransaction, int64, store.TradeRequest) (*store.TradeResult, error) {
+	return nil, s.applyErr
+}
+
 func TestPositionApplyEventErrorMapping(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+	const meta = `"idempotency_key":"k1","operation_created_at":"2026-12-07T01:00:00Z","occurred_at":"2026-12-07T01:00:00Z"`
 	tests := []struct {
 		name       string
 		path       string
@@ -54,7 +60,7 @@ func TestPositionApplyEventErrorMapping(t *testing.T) {
 		{
 			name:       "transaction validation error",
 			path:       "/positions/2330/transactions",
-			body:       `{"portfolio_id":2,"event_type":"SELL","shares":10,"price":100}`,
+			body:       `{"portfolio_id":2,"event_type":"SELL","shares":10,"price":100,` + meta + `}`,
 			err:        errors.Join(store.ErrPositionInvalidEvent, errors.New("SELL shares exceed current position")),
 			wantStatus: http.StatusBadRequest,
 			wantBody:   "SELL shares exceed current position",
@@ -62,7 +68,7 @@ func TestPositionApplyEventErrorMapping(t *testing.T) {
 		{
 			name:       "adjustment infrastructure error",
 			path:       "/positions/2330/adjustments",
-			body:       `{"portfolio_id":2,"target_shares":10,"target_avg_cost":100,"reason":"reconcile"}`,
+			body:       `{"portfolio_id":2,"target_shares":10,"target_avg_cost":100,"reason":"reconcile",` + meta + `}`,
 			err:        errors.New("driver: bad connection secret"),
 			wantStatus: http.StatusInternalServerError,
 			wantBody:   "internal server error",
@@ -70,8 +76,7 @@ func TestPositionApplyEventErrorMapping(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			repo := &positionRepoStub{applyErr: tt.err}
-			h := NewPositionHandler(repo, nil, zap.NewNop())
+			h := NewPositionHandler(&positionRepoStub{}, &ledgerRepoStub{applyErr: tt.err}, nil, zap.NewNop())
 			router := gin.New()
 			router.POST("/positions/:symbol/transactions", h.AddTransaction)
 			router.POST("/positions/:symbol/adjustments", h.Adjust)
@@ -93,7 +98,7 @@ func TestPositionApplyEventErrorMapping(t *testing.T) {
 
 func TestPositionRequiresPortfolioID(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	h := NewPositionHandler(&positionRepoStub{}, nil, zap.NewNop())
+	h := NewPositionHandler(&positionRepoStub{}, &ledgerRepoStub{}, nil, zap.NewNop())
 	router := gin.New()
 	router.GET("/positions", h.List)
 	router.POST("/positions/:symbol/transactions", h.AddTransaction)

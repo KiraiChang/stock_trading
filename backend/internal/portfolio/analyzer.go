@@ -154,16 +154,20 @@ func (a *Analyzer) buildSnapshot(position *store.Position, sr *store.SRZoneAnaly
 	if position.PortfolioID == 0 {
 		return nil, store.ErrPortfolioRequired
 	}
+	// 持股帳是 decimal（T-098）；分析是估算，照舊用 float64（使用者 2026-12-07 裁決⛔ 不改分析）。
+	pos := struct{ Shares, AvgCost, RealizedPnL float64 }{
+		position.Shares.InexactFloat64(), position.AvgCost.InexactFloat64(), position.RealizedPnL.InexactFloat64(),
+	}
 	current := sr.CurrentPrice
 	state := StateFlat
-	if position.Shares > 0 {
+	if pos.Shares > 0 {
 		state = StateLong
 	}
 	unrealized, unrealizedPct := 0.0, 0.0
 	if state == StateLong {
-		unrealized = (current - position.AvgCost) * position.Shares
-		if position.AvgCost > 0 {
-			unrealizedPct = (current - position.AvgCost) / position.AvgCost
+		unrealized = (current - pos.AvgCost) * pos.Shares
+		if pos.AvgCost > 0 {
+			unrealizedPct = (current - pos.AvgCost) / pos.AvgCost
 		}
 	}
 
@@ -225,34 +229,34 @@ func (a *Analyzer) buildSnapshot(position *store.Position, sr *store.SRZoneAnaly
 			action, label, target = ActionExitStop, "出場", 0
 		case srDecision.PositionAction == "REDUCE_ON_BREAKDOWN":
 			action, label = ActionReduce, "跌破減碼"
-			target = math.Floor(position.Shares * 0.5)
+			target = math.Floor(pos.Shares * 0.5)
 		case srDecision.PositionAction == "REDUCE":
 			action, label = ActionReduce, "減碼"
-			target = math.Floor(position.Shares * 0.5)
+			target = math.Floor(pos.Shares * 0.5)
 		case resistance != nil && near(current, resistance.PriceLow, 0.02) && resistance.TradingScore >= 60:
 			action, label = ActionTakeProfit, "停利減碼"
-			target = math.Floor(position.Shares * (1 - a.config.TakeProfitReductionRatio))
+			target = math.Floor(pos.Shares * (1 - a.config.TakeProfitReductionRatio))
 		case !stop.Valid:
 			action, label = ActionReduce, "降低風險"
-			target = math.Floor(position.Shares * 0.5)
+			target = math.Floor(pos.Shares * 0.5)
 			reasons = append(reasons, "沒有有效支撐，無法量化停損風險。")
 		case srDecision.Legacy && srAction == "Avoid":
 			action, label = ActionReduce, "減碼"
-			target = math.Floor(position.Shares * 0.5)
+			target = math.Floor(pos.Shares * 0.5)
 		case srDecision.Legacy && srAction == "Buy" && canIncrease:
 			target = fullTarget
-			if target > position.Shares {
-				target = math.Min(target, position.Shares+math.Floor(fullTarget*a.config.AddOnRatio))
+			if target > pos.Shares {
+				target = math.Min(target, pos.Shares+math.Floor(fullTarget*a.config.AddOnRatio))
 			}
-			action, label = actionForDelta(target-position.Shares, ActionHold, "繼續持有")
+			action, label = actionForDelta(target-pos.Shares, ActionHold, "繼續持有")
 		case srDecision.Legacy && srAction == "BuySmall" && canIncrease:
 			target = math.Floor(fullTarget * 0.5)
-			if target > position.Shares {
-				target = math.Min(target, position.Shares+math.Floor(fullTarget*a.config.AddOnRatio))
+			if target > pos.Shares {
+				target = math.Min(target, pos.Shares+math.Floor(fullTarget*a.config.AddOnRatio))
 			}
-			action, label = actionForDelta(target-position.Shares, ActionHold, "繼續持有")
+			action, label = actionForDelta(target-pos.Shares, ActionHold, "繼續持有")
 		default:
-			target = position.Shares
+			target = pos.Shares
 			if fullTarget > 0 && target > fullTarget {
 				target = fullTarget
 				action, label = ActionReduce, "降至風險上限"
@@ -262,7 +266,7 @@ func (a *Analyzer) buildSnapshot(position *store.Position, sr *store.SRZoneAnaly
 		}
 	}
 	target = math.Max(0, math.Floor(target))
-	delta := target - position.Shares
+	delta := target - pos.Shares
 	side := "NONE"
 	if delta > 0 {
 		side = "BUY"
@@ -277,8 +281,8 @@ func (a *Analyzer) buildSnapshot(position *store.Position, sr *store.SRZoneAnaly
 	}
 	marketRR := nullableFloat(rr)
 	positionRR := nullableFloat(store.NullFloat64{})
-	if state == StateLong && takeProfit.Valid && stop.Valid && position.AvgCost > stop.Float64 {
-		positionRR = (takeProfit.Float64 - position.AvgCost) / (position.AvgCost - stop.Float64)
+	if state == StateLong && takeProfit.Valid && stop.Valid && pos.AvgCost > stop.Float64 {
+		positionRR = (takeProfit.Float64 - pos.AvgCost) / (pos.AvgCost - stop.Float64)
 	}
 	conditionInvalidation := nullableFloat(store.NullFloat64{})
 	if srDecision.Condition.InvalidationPrice != nil {
@@ -295,16 +299,16 @@ func (a *Analyzer) buildSnapshot(position *store.Position, sr *store.SRZoneAnaly
 	structuralStop := nullableFloat(stop)
 	excessShares := 0.0
 	if fullTarget > 0 {
-		excessShares = math.Max(0, position.Shares-fullTarget)
+		excessShares = math.Max(0, pos.Shares-fullTarget)
 	}
 	realizedDelta := 0.0
 	if delta < 0 {
-		realizedDelta = (current - position.AvgCost) * math.Abs(delta)
+		realizedDelta = (current - pos.AvgCost) * math.Abs(delta)
 	}
 	unrealizedAfter := 0.0
 	if state == StateLong {
-		heldShares := math.Min(target, position.Shares)
-		unrealizedAfter = (current - position.AvgCost) * heldShares
+		heldShares := math.Min(target, pos.Shares)
+		unrealizedAfter = (current - pos.AvgCost) * heldShares
 	}
 	if stop.Valid {
 		invalidations = append(invalidations, fmt.Sprintf("收盤跌破 %.2f", stop.Float64))
@@ -315,7 +319,7 @@ func (a *Analyzer) buildSnapshot(position *store.Position, sr *store.SRZoneAnaly
 	if takeProfit.Valid {
 		triggers = append(triggers, fmt.Sprintf("價格接近或突破 %.2f", takeProfit.Float64))
 	}
-	reasons = append(reasons, fmt.Sprintf("SR 決策為 %s；目前 %.0f 股，目標 %.0f 股。", srAction, position.Shares, target))
+	reasons = append(reasons, fmt.Sprintf("SR 決策為 %s；目前 %.0f 股，目標 %.0f 股。", srAction, pos.Shares, target))
 
 	mode := "FLAT_ENTRY"
 	if state == StateLong {
@@ -351,8 +355,8 @@ func (a *Analyzer) buildSnapshot(position *store.Position, sr *store.SRZoneAnaly
 			"mode":                mode,
 			"has_position":        state == StateLong,
 			"position_state":      state,
-			"shares":              position.Shares,
-			"avg_cost":            position.AvgCost,
+			"shares":              pos.Shares,
+			"avg_cost":            pos.AvgCost,
 			"current_price":       current,
 			"sr_zone_analysis_id": sr.ID,
 			// T-089 D2：計畫的來源（只加鍵、⛔ 不改既有鍵）。timeframe 是 SR 快照的 timeframe，
@@ -411,7 +415,7 @@ func (a *Analyzer) buildSnapshot(position *store.Position, sr *store.SRZoneAnaly
 	})
 	return &store.PositionAnalysis{
 		PortfolioID: position.PortfolioID, Symbol: position.Symbol, PositionState: state, PositionVersion: position.Version,
-		Shares: position.Shares, AvgCost: position.AvgCost, RealizedPnL: position.RealizedPnL,
+		Shares: pos.Shares, AvgCost: pos.AvgCost, RealizedPnL: pos.RealizedPnL,
 		AnalyzedAt: sr.AnalyzedAt, CurrentPrice: current,
 		SRZoneAnalysisID: store.NewNullInt64(int64(sr.ID)), Action: action, ActionLabel: label,
 		TargetShares: target, AdjustmentShares: delta, AdjustmentSide: side,

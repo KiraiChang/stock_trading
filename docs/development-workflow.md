@@ -515,6 +515,33 @@ dev_token && curl -s -H "Authorization: Bearer $TOKEN" localhost:18080/api/v1/sc
   `trading_selected_portfolio_id` 再開首頁，畫面元素用 `data-testid` 找；每一步留截圖與畫面文字。
 * 要在同一個分頁裡「先失敗、再恢復」（例如停掉 python-server 再啟動）時，在腳本裡等一段時間，由主機端在那段時間裡停、啟動容器。
 * 較晚回應的時序⛔ 不在瀏覽器裡驗（不穩定），交給前端元件測試控制。
+* **要安全環境的頁面**（帳務寫入要 Web Locks 與 `crypto.randomUUID()`，只在 HTTPS 或 localhost 提供）：`http://backend:8080` ⛔ 不是安全環境，
+  寫入按鈕會停用；Chromium 的 `--unsafely-treat-insecure-origin-as-secure` 在一般的 `launch()` ⛔ 沒有生效。改用
+  `docker run --network container:stock_trading_dev-backend-1`、打 `http://localhost:8080`（共用 backend 容器的網路，localhost 是安全環境）。
+  2026-12-09 T-098 7.2 的驗收這樣做。
+* 帶秒的 `datetime-local`：Playwright 的 `fill` 回 `Malformed value`，改用 `evaluate` 直接設值再送 `input` 事件（跟使用者輸入一樣觸發 `bind:value`）。
+* 用 `page.route` 模擬回應遺失（`route.fetch()` 讓伺服器照常寫入，再 `route.abort()`）或固定延遲時，⛔ 不用 `times=1`：同路徑的 GET（帶查詢字串）
+  也會符合、把次數用掉；在處理函式裡只攔第一個 POST，其他一律 `continue_()`。用 `page.route` 控制的固定延遲是確定的，跟上一條的「較晚回應」不同。
+* 兩個分頁要放在同一個 browser context（共用 localStorage 與 Web Locks）。
+* 要看某個切點的淨值卡（例如除息日上午）：卡片⛔ 沒有切點參數，用 `page.route` 攔估值的 GET、`route.continue_(url=原網址＋as_of)`，卡片就顯示那個切點的估值；
+  其他時點的數字用 API 帶 `as_of` 核對。2026-12-10 T-098 7.4.3 這樣驗除息日 11:00 的缺口。
+* Playwright 的 `has_text` 是不分大小寫的子字串比對：用「選項含 SELL」找下拉選單時，名稱含 `oversell` 的 portfolio 下拉選單也會符合；驗收 portfolio 的名稱避開畫面上的關鍵字，或用 `data-testid` 排除。
+
+**新版 image ⛔ 不經過 compose 也可以**（T-098 7.4.3）：只驗一個版本時，在 worktree 用 `docker build -f backend/Dockerfile -t stock_trading_dev-backend:驗收標籤 .` 建，
+驗收 override 用 `image:` 指定它；`latest` 從頭到尾⛔ 不變，復原時⛔ 不需要 `:pre-<案號>`，只要照下面的步驟重建容器（`--no-build`），最後刪掉驗收標籤。
+worktree 要是乾淨的（`git status --porcelain` 為空），image 才對得上 commit。
+
+**同一個驗收庫換 image、換資料庫（T-098 7.3.3 的回退與備份還原演練）**：
+
+* 驗收 override 用變數指定 image、資料庫與自動 migration（例如 `image: ${T098_IMAGE:?}`、DSN 的庫名 `${T098_DB:?}`、
+  `DATABASE_AUTO_MIGRATE: "${T098_AUTOMIGRATE:-true}"`），每次換階段 `up -d --no-build --no-deps --force-recreate backend`，再核對 `pg_stat_activity` 的連線在哪個庫。
+* **舊版 image** 用 `git archive 分支 | tar -x -C 作業目錄` 再 `docker build -f 作業目錄/backend/Dockerfile -t 標籤 作業目錄`：只用已 commit 的內容，
+  而且⛔ 不經過 compose，⛔ 不會蓋掉 `latest`。
+* **舊版接新 schema**：dev 預設 `DATABASE_AUTO_MIGRATE=true`，舊版走套用的路（goose 沒事可做、只記目前版本），⛔ 不會跑「DB 多出較新版本」的檢查。
+  要驗 live 回退時的行為，把它設成 `false`（live 的設定），log 要有「database has migrations newer than this image (accepted)」。
+* `--force-recreate` 會換掉容器、先前的 log 跟著消失；每次重建前先 `docker logs 容器 > 作業目錄/階段.log 2>&1`，最後一起查 error 與 5xx。
+  一定要帶 `2>&1`：`docker logs` 把容器的 stderr 輸出到 stderr，只導 stdout 會漏掉寫在 stderr 的啟動與設定錯誤。
+* 在 zsh 裡用迴圈記 image ID 時寫 `"stock_trading_dev-${s}:latest"`（大括號）：`$s:latest` 的 `:l` 會被 zsh 當成變數修飾字，查到的是別的名字。
 
 **復原與丟棄**（成功或中途失敗都要做；服務復原先做、⛔ 不依賴資料丟棄）：
 
@@ -526,6 +553,20 @@ dev_token && curl -s -H "Authorization: Bearer $TOKEN" localhost:18080/api/v1/sc
    查詢輸出（驗收庫已不存在、`DBSIZE` 是 0）留在紀錄裡。
 4. **核對**：再跑一次 `ps -a`，逐一服務的類別（在跑／停著／沒有容器；`exited` 與 `created` 都算停著）、容器實際用的 image ID、`latest` 的 ID 都跟切換前相同；
    在跑的服務連的是 `trading`；`trading` 的基準逐字相同、回測雙零。⛔ 不相同就停下回報，⛔ 不自己補啟動或停止。通過之後才刪 `:pre-<案號>`。
+
+### T-098 帳務盤點（唯讀 SQL）
+
+`scripts/t098-ledger-inventory.sql` 列出 `docs/plans/t098-portfolio-cash-ledger.md` 第三節第 6 點的兩份清單：
+期初切點之後缺待交割列的 BUY／SELL（`settlement_gaps`，跟 `GET /settlements/gaps` 同一個條件），以及已有 `TRADE_CANCELLED` 的原成交與撤銷事件
+（`cancelled_trades`）；7.4 起加第三份：預計發放日早於台北今天、未撤銷也未入帳的股利權利（`overdue_dividends`，跟 `GET /dividends` 的 `overdue` 同一個條件）。整份包在 `REPEATABLE READ READ ONLY` 的交易裡、最後 `ROLLBACK`，⛔ 不寫任何資料；只支援 PostgreSQL。
+
+* **什麼時候跑**：現金帳啟用前（盤點既有成交）、以及回退到舊版之後要重升版之前（舊版會漏建待交割、或在已撤銷的標的寫入失敗）。
+  缺口逐筆核對：有效成交用「補建待交割」（已實際交割的再確認現金），錯登成交用撤銷；兩份清單核對完、缺口清零之後才恢復正式水位。
+* **dev**：先設 `ACCEPT_DB=t098_accept`（可丟棄的驗收庫；⛔ 不對 `trading` 做帳務寫入），再跑
+  `docker compose -p stock_trading_dev exec -T postgres psql -U trading -d "$ACCEPT_DB" -X -v ON_ERROR_STOP=1 < scripts/t098-ledger-inventory.sql`。
+  live 的指令在啟用時另外給（由專人執行）。
+* `scripts/test-cash-ledger-pg.sh` 的 `TestPostgresInventoryScriptMatchesAPI` 會在拋棄式 PostgreSQL 跑前兩個查詢，跟 API 的缺口清單、估值的
+  `SETTLEMENT_GAP` 與持股事件帳的撤銷關係互相核對（`TestPostgresDividendInventoryMatchesAPI` 核對逾期股利）；改這份 SQL 時保留「`-- @query 名稱` 開頭、分號結尾」的格式。
 
 ### 在 dev stack 上做「as-of 階梯」驗收
 

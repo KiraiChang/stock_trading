@@ -323,6 +323,23 @@
   * 3.5 完整性：`scheduled|executed|55`；c1 第一行 `0|`，c1 其餘、c2～c6 都是空的。
   * 持鎖 log（`backend-2026-12-08.log`）：started、finished、symbols 各 55 則；補抓、`run not created`、存證寫入失敗、等鎖逾時、`scheduler instance started` 都是 0；只有一個實例（`f6cb2588c64fd5b1`，165 則）；`runs 55, no finished 0, no started 0, instance diff 0`，DB 與 log 雙向對得上。
   * 逐檔評估次數：53～54 次的 9 檔、`3630` 44 次、`6243` 35 次（合計 562）；比較可能是那些輪次沒有新的 1 分 K，⛔ 不判定，留給窗口結束後的重播對帳確認。
+* **第 2～4 個交易日**（12-09～12-11；12-14 09:38～09:39 以 `D=2026-12-09`／`10`／`11` 補跑 `t091d1.sh`，唯讀）：三天都通過。
+
+  | 日期 | 實際評估＝有存證＝可核對前段＝重建成功 | check A | check B | 3.5 完整性 | 持鎖 log |
+  |---|---|---|---|---|---|
+  | 12-09 | 543 | mismatch 0 OK | 0/543 OK | 55 輪 executed；c1 第一行 `0|`，其餘空的 | 各 55 則；實例只有 `f6cb…` |
+  | 12-10 | 549 | mismatch 0 OK | 0/549 OK | 同上 | 同上 |
+  | 12-11 | 549 | mismatch 0 OK | 0/549 OK | 同上 | 各 55 則；`f6cb…` 165 則，另有新實例 `385e…` 的啟動 1 則（下一點） |
+
+  * 三天的前段被修訂、暖身不足、前段相符而整份不符、沒有存證都是 0；三天都是 `runs 55, no finished 0, no started 0, instance diff 0`，DB 與 log 雙向對得上；補抓、`run not created`、存證寫入失敗、等鎖逾時都是 0。
+  * 逐檔評估次數照舊是 `3630`（32～42 次）與 `6243`（28～31 次）偏少，其餘 50～54 次；跟首日一樣⛔ 不判定，留給重播對帳。
+* **窗口內換了實例：12-11 主機重開**（使用者說明 VPS 卡住後重開；12-14 唯讀確認）：
+  * 主機 12-11 14:28:41 開機（`uptime -s`）；backend 容器 `Created` 仍是 12-07 部署時、`StartedAt` 14:28:56、`RestartCount` 1、`OOMKilled` false、image 仍是 `c58d11dd2267`；所有容器 `Up 2 days`。
+  * 舊實例 `f6cb2588c64fd5b1` 最後一則 log 是 13:30:00.908 的 `intraday round finished`（run 7074），下一則就是 14:28:55 的重開；13:30～15:00 ⛔ 沒有排程，卡住的起點看不出來，只知道在兩者之間。
+  * 新實例 `385e48571f001295` 14:28:57 啟動；啟動時一則 `database connect failed`（`the database system is starting up`，postgres 還在啟動），隔一秒重試連上，`schema check passed (read only)` 82。
+  * 重開落在盤中結束之後、收盤批次之前：12-08～12-11 都⛔ 沒有缺口，3.4 的上界⛔ 不需要跨實例；12-14 的盤中由新實例執行。交接匯出要帶 12-11 與 12-14 兩份 log（舊、新實例各自的紀錄）。
+  * 12-11 13:30～12-12 09:00 的 `job_runs`：`daily_close`、`sr_zone_verify`、`evaluation_universe_sync`、`sr_analysis`、`chip_daily_sync`、`sr_analysis_chip`、`stock_symbol_sync`、`delisting_reconcile` 都是 `success`，`candle_gap_detection` 照舊 `partial`（I-113）；⛔ 沒有停在 `running` 的紀錄、⛔ 沒有漏跑。
+  * VPS 卡住的原因⛔ 不在本案範圍，還沒查。
 * **交接 log 的匯出清單**（窗口結束後跟 I-140 的交接資料一起匯出；以 3.5「交接匯出」為準，下列是程式裡的實際 `msg` 字串）：
   * 檔案：backend 容器裡 `/app/logs/backend/backend-日期.log`，窗口內每一個預定交易日各一份（含休市順延的日子），另加窗口開始前一天（取開窗時的 `scheduler instance started`）。
   * 要的 `msg`：`intraday round symbols`、`intraday round started`、`intraday round finished`（三者都帶 `scheduler_instance`）、`intraday evidence unavailable: run not created`、`intraday evidence write failed`、`intraday round skipped: lock wait timeout`、`scheduler instance started`。

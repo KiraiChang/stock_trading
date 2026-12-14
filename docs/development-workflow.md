@@ -3343,6 +3343,11 @@ I-133 的內容是：rootless Docker 下帶 `--user` 會寫不進 cache，改成
 
 ### container 上限的**總和**也要顧——本機同時只留一組 stack
 
+> **現況（2026-12-14）**：2026-11 搬到新主機（約 8GB）之後，live 跑在 root 的 docker、dev 跑在 dev 帳號的 **rootless docker**，是兩個不同的 daemon：
+> dev 帳號的 `docker ps`／`docker compose` 看不到也碰不到 live（2026-12-14 確認：live 在跑時 dev 的 `docker ps` 沒有任何 live 的 container）。
+> 所以 live 與 dev 可以同時常駐；重的作業仍排在避開 live 批次的時段（見「誰跑、什麼時候跑」），開工前先看 `MemAvailable`。
+> 下面是 2GiB 舊主機、dev 與 live 共用同一個 docker 時的事故與規則，留作歷史；停 live、復原 live 的注意事項（`deploy.sh` 是權威來源、⛔ 不 dump 整份 env、排程會整段不執行）仍然適用，由專人操作。
+
 同一個失效模式不只來自測試腳本的 `--memory`，也來自**常駐 compose stack 的 `mem_limit`
 總和**。每個 stack 都設 `0.5` CPU / `512m` / `768m`，看似安全，但那是**每個 container 各自的
 上限**，不是總量保證：10 個 container 加起來就是 ~5 GB 的授權額度，而 host 只有 2 GiB。
@@ -3354,7 +3359,7 @@ I-133 的內容是：rootless Docker 下帶 `--user` 會寫不進 cache，改成
 
 規則：
 
-- **本機同時只允許一組 stack 常駐**。開工前先 `docker ps --format '{{.Names}}'` 看一眼，
+- **本機同時只允許一組 stack 常駐**（2GiB 舊主機時的規則；新主機見本節開頭的現況）。開工前先 `docker ps --format '{{.Names}}'` 看一眼，
   多餘的先 `compose down`（不帶 `-v`）。
 - ⛔ **停 live 之前先確認它是怎麼起來的，並確認你有能力把它原樣拉回來。**
   live 的 `stock_trading` project **不是**由 repo 的 `docker-compose.yml` 部署的，而是
@@ -3362,7 +3367,7 @@ I-133 的內容是：rootless Docker 下帶 `--user` 會寫不進 cache，改成
   指向 `/opt/stacks/deploy/...` 的另一份 clone）。開關與金鑰都在那裡的 `deploy.sh`／`compose.yml`。
 
   **危險的地方是 project 名稱相同**：在 repo 目錄下跑
-  `docker compose -f docker-compose.yml down` **會成功停掉 live**（compose 以 project 名稱比對），
+  `docker compose -f docker-compose.yml down` **會成功停掉 live**（compose 以 project 名稱比對；舊主機、同一個 docker 時。新主機上 dev 帳號的 compose 連到 rootless daemon，碰不到 live），
   於是很容易誤以為 repo 的 compose 就是 live 的來源。**但用 repo 的 compose 拉回來時**，
   `CANDLE_GAP_DETECTION_ENABLED` / `SR_ANALYSIS_ENABLED` / `EVALUATION_UNIVERSE_ENABLED`
   會全部落回 `${VAR:-false}` 的預設、`FINMIND_API_KEY` 會是空字串——

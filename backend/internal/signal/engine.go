@@ -25,7 +25,7 @@ const (
 type DedupPolicy int
 
 const (
-	// DedupPriceKey（A，現行）：同一 symbol＋類型＋方向＋價位 15 分鐘內不重發。
+	// DedupPriceKey（A，預設；日 K 與其他類型一律用它，I-140 v1.4 起 production 的盤中 SUPPORT_BOUNCE 改用 B）：同一 symbol＋類型＋方向＋價位 15 分鐘內不重發。
 	DedupPriceKey DedupPolicy = iota
 	// DedupIntradayBounceBySymbol（B）：盤中 1 分 K 的 SUPPORT_BOUNCE，同一檔上一筆送出起算 15 分鐘內不再送出，⛔ 不比對支撐價位。
 	DedupIntradayBounceBySymbol

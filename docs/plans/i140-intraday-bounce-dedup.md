@@ -7,7 +7,7 @@
 > 先寫計畫書，live 匯出是第一個驗證步驟；實作排在 I-139 上版之後。
 > ⚠️ **目前狀態（2026-11-30）**：7.3 的預檢不通過（可對帳覆蓋率上限 57.3%），使用者裁決 **(b)**：**維持 A 上版**，7.4 的 dev 驗收（維持 A）2026-11-30 已通過（帶 migration 081，排在 T-087 合併之前），**切到 B ⛔ 不行**，要等 `todo.md` T-091 上 live、下一個完整窗口通過（解除條件見第九節）。
 > ⚠️ **更新（2026-12-15）**：T-091 窗口（12-08～12-14）的預檢與正式重播都通過（第十節末：A 與 live 可對帳 2,719 筆全部一致、B 可裁決 99.7%、B 送出 −27.2%、15 分鐘內重複 206→0）；解除條件只剩**會改變的提醒的複核**（遠距支撐，以及只有 B 送出的 36 筆）與**使用者裁決是否採用 B**，在那之前仍維持 A。
-> ⚠️ **v1.4（2026-12-15）**：複核完成（第十一節 11.1），**使用者裁決採用 B**；切換計畫在第十一節，待確認。live 在上版之前仍是 A。
+> ⚠️ **v1.4（2026-12-15）**：複核完成（第十一節 11.1），**使用者裁決採用 B**；切換計畫在第十一節，**2026-12-15 使用者確認**（觀察 3 個交易日、上版時間計畫通過後再定），實作在 `i140b` 分支。live 在上版之前仍是 A。
 > ⚠️ **實作時程的偏差**（使用者 2026-11-24 裁決）：程式提前在獨立的 `i140` 分支（另一個 git worktree）實作；**I-139 上 live 之前⛔ 不合併進 `init`**，免得 I-139 上版時一起帶上；dev stack 等 I-139 的 dev 驗收（11-24 下午 M8～M10、11-25 早上 M2）做完才重建。7.3 重播仍等新版窗口交接（11-28 之後）的資料。live 切版條件（第九節）⛔ 不變。
 
 ## 一、目標與不做的範圍
@@ -649,7 +649,7 @@
     **待辦**：複核會改變的提醒——B 擋下的遠距支撐（這個窗口超過 1% 的上面 4 筆，加上 11-17～11-20 補充重播的 14 筆）與**只有 B 送出的 36 筆**一起呈現，再由使用者裁決是否採用 B。在那之前 production 照舊維持 A。
   * 收尾：隔離的 postgres 已停（volume 保留、⛔ 不用 `down -v`），dev 的 postgres 已換回一般 volume `stock_trading_dev_postgres_data`、資料庫清單跟開始前相同。
 
-## 十一、切換到 B（v1.4，2026-12-15，待確認）
+## 十一、切換到 B（v1.4，2026-12-15 使用者確認；實作在 `i140b` 分支）
 
 ### 11.1 裁決與依據
 
@@ -680,7 +680,7 @@
 
 ### 11.3 程式變更
 
-* `backend/cmd/server`：建立訊號引擎之後呼叫 `SetDedupPolicy(signal.DedupIntradayBounceBySymbol)`，在開始任何評估（排程、手動端點）之前；同時記一則 `signal dedup policy` 的 log（盤中 `SUPPORT_BOUNCE` 用 B、其他 A），上版後用它確認規則真的生效。
+* `backend/cmd/server`：服務唯一的訊號引擎（排程與手動端點共用）改由 `newSignalEngine` 建立，它在回傳前 `SetDedupPolicy(productionDedupPolicy)`（＝B）並記一則 `signal dedup policy` 的 log（盤中 `SUPPORT_BOUNCE` 用 B、其他 A），所以任何評估之前規則就已生效；上版後用這則 log 確認。
 * 其他⛔ 不改：B 的判重、錨點、保留鎖、Redis 的 `ReserveEmissionUntil` 都在 `i140` 實作時完成並經兩輪實作複審（第十節）；重播工具用的就是同一份引擎程式。
 * 在新分支 `i140b`（從 `init`）改；Claude ⛔ 不 commit，使用者 commit、review 後合併回 `init`。
 
@@ -688,6 +688,17 @@
 上版在收盤後，下一個交易日 09:00 的錨點都早於 15 分鐘，⛔ 不會誤擋。Redis 鍵格式不同（B 帶 `tf=1m`、⛔ 不帶價位），A 遺留的鍵最多 15 分鐘自然到期、⛔ 不會擋 B。
 
 ### 11.4 測試
+
+**實作紀錄（2026-12-15，`i140b`）**：`cmd/server` 加 `productionDedupPolicy`（＝B）、`dedupPolicyName` 與 `newSignalEngine`（建立引擎、套用規則、記 `signal dedup policy` 的 log：`intraday_support_bounce=B`、`others=A`），`main` 改用它建立引擎；
+新測試 `main_dedup_test.go`（第 1 輪複審 P3 後改寫）：
+  * 常數是 B、名稱對得上；
+  * 讀 `main.go` 的 AST：`signal.NewEngine` 與 `SetDedupPolicy(productionDedupPolicy)` 都只在 `newSignalEngine` 裡各一次、`main` 剛好呼叫 `newSignalEngine` 一次（直接 `signal.NewEngine` 或在別處設規則都會紅）；
+  * **行為**：用 `newSignalEngine` 在 SQLite（Redis 停用）實跑——先送出支撐 100 的 1m 反彈，再補一段支撐 102（相距 2%）的 K 棒、立刻評估：第二筆被擋下、`SUPPORT_BOUNCE` 只有 1 列、啟動 log 有一則 B；
+    對照組用預設（A）的引擎跑同一段資料，第二筆送出、2 列（證明 fixture 會觸發、擋下來的是 B）。
+`internal/signal` 只改一行註解（`DedupPriceKey` 原本寫「A，現行」，改成「A，預設」並註明 production 的盤中 `SUPPORT_BOUNCE` 改用 B）。
+`backend/scripts/test.sh` rc 0（17 個套件 `ok`）；`cmd/server`、`internal/signal` 再用 `-count=1` 重跑 140 個測試全部 PASS；
+反證（改寫前）：常數改回 `DedupPriceKey` 時 `TestProductionDedupPolicyIsB` 失敗；（改寫後）拿掉 `newSignalEngine` 裡的 `SetDedupPolicy` 時 AST 測試與行為測試都失敗（行為測試看到第二筆送出）、
+`main` 改成直接 `signal.NewEngine` 時 AST 測試失敗（都已還原）；改寫後 `backend/scripts/test.sh` 再跑一次 rc 0（17 個套件 `ok`）。
 
 * `backend/scripts/test.sh`（全部套件；B 的單元與整合測試已在 `internal/signal` 的 B 去重測試裡）。
 * 加一個測試鎖住 production 的設定：把「production 用哪條規則」放在一個具名的值（例如 `cmd/server` 用的常數或小函式），測試斷言它是 B，免得之後被誤改回 A 卻沒人發現。
@@ -716,6 +727,8 @@ B6 造不出日 K 的 `SUPPORT_BOUNCE` 時改用單元測試涵蓋（`usesIntrad
 * **時段**：計畫通過後由使用者指定；平日 15:12～15:50（`daily_close` 成功後）或週末。⛔ 不跟其他 live 變更同一個窗口。
 * **前提**：`i140b` 的 review 通過並合併進 `init`、`backend/scripts/test.sh` 通過、11.5 通過；部署 SHA 推送、`git ls-remote` 相同；回測 `pending`／`running` 0（`deploy.sh` 自己會判斷）。
 * **部署**：一般部署 `./deploy.sh`（預期⛔ 沒有 migration，版本維持 84）；輸出存檔、rc 0 才往下；非 0 時⛔ 不自己處理，貼回來由 Claude 依 `deploy.sh` 的分流判斷。
+* **要記下的回滾依據**（第 1 輪複審 P2）：本次的 `run_id`、部署 SHA、**切換前（A）的三個 image ID**（`deploy.sh` 替它們打的 `rb-<run_id>`），以及部署後 `.deploy-rollback` 第一行的 `run_id`；寫進本節的上版紀錄。
+* **觀察期間凍結部署**：上版到 11.7 的三天觀察完成之前，live ⛔ 不做其他部署（任何部署都會覆寫 `.deploy-rollback`，之後的 `--rollback` 就⛔ 不會退回 A）。真的必須部署時先由使用者裁決，並記下「之後退回 A 只能走 11.8 的第二條路」。
 * **部署後（唯讀）**：三個容器 running、RestartCount 0；build 目錄 HEAD＝部署 SHA；migration 84、指紋 `38b61c6848cd…` 不變；新容器的 log 有 `signal dedup policy`（B）、`scheduler started` 1、panic／`cron register failed` 0。
 * 給專人的指令（含部署前後的唯讀檢查腳本）另外寫在 dev 的作業目錄，照既有規則（base64＋sha256 核對、每行 ≤ 80 字、⛔ 不用佔位符），裝在 live 的家目錄。
 
@@ -723,7 +736,10 @@ B6 造不出日 K 的 `SUPPORT_BOUNCE` 時改用單元測試涵蓋（`usesIntrad
 
 每個交易日盤後跑唯讀檢查（腳本照 11.6 的規則交給專人），結果記在本節：
 
-1. 盤中 55 輪 `success`；
+1. **排程完整性**（第 1 輪複審 P3：跟行情抓取分開判讀）：
+   * 1a. 當天 55 個盤中槽位**都有紀錄**（`intraday_rounds` 與 `job_runs` 各 55，跟 T-091 的 3.5 完整性同一個查法）——缺槽位才是排程問題，⛔ 不是就停下查明；
+   * 1b. 列出每一輪的失敗與降級原因並分類：**外部行情**（例如 Yahoo 批次抓取重試用盡；切換前的 12-14 就有兩輪）與**內部**（評估錯誤、`signals` 寫入失敗、`dedup_degraded`）。
+     外部行情異常⛔ 不算 B 的問題，但受影響的輪次評估的標的變少，當天第 3 項的量只供參考（報告列出受影響的輪次與標的）；內部原因照第 5 項判讀；
 2. **盤中 `SUPPORT_BOUNCE` 同一檔相鄰兩筆 `created_at` 未滿 15 分鐘的對數＝0**（硬性條件，不是 0 就停下查明）；
 3. 盤中 `SUPPORT_BOUNCE` 每日筆數跟重播 B 的估計同一量級（T-091 窗口每日 61～91，A 是 74～125）；
 4. 其他類型（BREAKOUT、BREAKDOWN、VOLUME_SPIKE）與日 K 訊號的筆數跟換版前同一量級；
@@ -733,9 +749,19 @@ B6 造不出日 K 的 `SUPPORT_BOUNCE` 時改用單元測試涵蓋（`usesIntrad
 
 ### 11.8 回滾
 
-* 上版後決定退回 A：`./deploy.sh --rollback`（退回部署前的三個 image，也就是仍是 A 的版本）；⛔ 不碰 DB（B 寫的列格式跟 A 相同，A 照常讀）。
+回滾前一律先看狀態快照（同 T-098 的做法：`.deploy-last`、`.deploy-rollback` 的 `run_id` 與三個 image、三個容器正在跑的 image），由 Claude 判斷再給指令。⛔ 不碰 DB（B 寫的列格式跟 A 相同，A 照常讀）。
+
+* **第一條路：清單仍是 I-140 這一輪**（快照裡 `.deploy-rollback` 第一行的 `run_id`＝11.6 記下的 `run_id`，而且清單的三個 image＝記下的切換前 A image）：
+  **一律** `./deploy.sh --rollback --run-id <I-140 的 run_id>`，⛔ 不用不帶 `--run-id` 的 `--rollback`（第 2 輪實作複審 P2）。
+  `deploy.sh` 先拿部署鎖、才讀清單並核對 `--run-id`：快照之後、拿到鎖之前清單若被別的部署覆寫，會在鎖內以「`--run-id` 跟回滾清單的 run_id 不同」停下，⛔ 沒有改標籤、⛔ 沒有 `up`；
+  不帶 `--run-id` 時歸屬檢查只看 `.deploy-last` 跟清單一致，清單被一次成功的部署整組換掉時會照新清單退回（結果可能仍是 B）。
+  停下時⛔ 不重試同一條指令：重新看快照、重新判定，清單確實已被覆寫就改走第二條路。
+  `--run-id` 只能核對目前這份清單，⛔ 不能指定別輪的清單。
+  回滾後確認 backend 的 image＝切換前的 A image、新容器的 log 沒有 `signal dedup policy` 的 B（A 版本⛔ 沒有這則 log）。
   之後下一次部署前要先在 `init` revert `i140b` 的合併，否則下次部署會再切回 B。
-* 回滾前照 `deploy.sh` 的回滾分流先看狀態快照（同 T-098 的做法），由 Claude 判斷再給指令。
+* **第二條路：清單已被之後的部署覆寫**（`run_id` 或 image 對不上）：⛔ 不用 `--rollback`（會退回另一個可能也是 B 的版本）。
+  改成在 `init` revert `i140b` 的合併（只撤掉 B 的設定，其他變更保留）→ 照一般流程測試、推送 → `./deploy.sh` 部署；部署後確認啟動 log 沒有 B、觀察第 2 項的 15 分鐘內重複恢復成 A 的量級。
+  這條路是一次一般部署，照部署規範的時段。
 
 ### 11.9 風險
 
@@ -745,6 +771,7 @@ B6 造不出日 K 的 `SUPPORT_BOUNCE` 時改用單元測試涵蓋（`usesIntrad
 | 設定沒生效（仍是 A） | 啟動 log 與 11.4 的測試；觀察第 2 項的零重複 |
 | B 的 DB 判重查詢失敗 | 跟 A 一樣 fail-open 的既有行為（`architecture.md`「寫入失敗的一致性契約」），由保留鎖擋；觀察第 5 項 |
 | 部署失敗 | `deploy.sh` 的既有分流（無 migration，屬 A1／A2／C 類） |
+| 觀察期間有別的部署，`--rollback` 不再退回 A | 11.6 凍結部署、記下回滾依據；11.8 先核對清單歸屬，回滾固定帶 `--run-id`（在部署鎖內核對），覆寫了就走 revert＋部署（第 1、2 輪複審 P2） |
 
 ### 11.10 完成後要歸檔的位置
 
@@ -763,6 +790,8 @@ B6 造不出日 K 的 `SUPPORT_BOUNCE` 時改用單元測試涵蓋（`usesIntrad
 | v1.3 | 2026-11-24 | v1.2 複審（`Withhold` 還原、120 根暖身、覆蓋率門檻、`created_at` 共通變更已收斂）：D1 `now` 改在 B 的 DB 判重前取樣、三條路徑共用，補 DB 查詢橫跨到期秒的測試；Redis 保留操作認得自己的 token（同一 token 重試回已取得、沿用原到期時刻，只有其他 token 才算競爭失敗），A 的 `SETNX` 同一風險記為已知限制；D3 DB 對帳改成核對查詢實際取到的最近 20 筆與判重欄位（含支撐與壓力），保留鎖驗不了時標「歷史未確認」，分歧或未確認滿 15 分鐘觸發重新核對、通過後才計入覆蓋率，分群改成四群 |
 | v1.3（複審通過） | 2026-11-24 | 複審通過，可進入 7.1；D3 補判定：同一檔在 `data_at` 到 `eval_at` 之間另有寫入、或第 20 筆邊界同 `ts`（無法確定當時取到哪些列）時標「歷史未確認」、從可對帳樣本排除 |
 | v1.3（上版） | 2026-12-02 | live 上版（`f64ace8`→`65eeee7`，維持 A、migration 081），備用時段 15:18 開始；部署前後的確認都通過，紀錄在第九節「上版紀錄」；12-03 的確認還沒做 |
-| v1.4 | 2026-12-15 | 使用者裁決採用 B；新增第十一節切換計畫（設定改 B＋啟動 log＋鎖住設定的測試、B 那一半的 dev 驗收、上版、觀察 3 個交易日、回滾、歸檔），待確認 |
+| v1.4 | 2026-12-15 | 使用者裁決採用 B；新增第十一節切換計畫（設定改 B＋啟動 log＋鎖住設定的測試、B 那一半的 dev 驗收、上版、觀察 3 個交易日、回滾、歸檔），同日使用者確認；11.4 記 `i140b` 的實作與測試 |
+| v1.4（第 1 輪實作複審） | 2026-12-15 | P2：11.6 記回滾依據與觀察期間凍結部署、11.8 分清單仍是本輪／已被覆寫兩條路；P3：11.7 把排程完整性（55 個槽位都有紀錄）與失敗或降級原因（外部行情／內部）分開；P3：`newSignalEngine` 抽出、測試改成用它實跑 1m 反彈並有 A 對照 |
+| v1.4（第 2 輪實作複審） | 2026-12-15 | P2：11.8 第一條路固定用 `--rollback --run-id <I-140 的 run_id>`，讓 `deploy.sh` 在部署鎖內核對清單；不符就停下、重新判定（多半改走 revert＋部署） |
 | v1.3（T-091 窗口） | 2026-12-15 | 第十節末記 T-091 窗口（12-08～12-14）的預檢與正式重播：都通過，A 與 live 可對帳 2,719 筆全部一致、B 可裁決 99.7%；B 送出 −27.2%、15 分鐘內重複 206→0；第九節解除條件只剩遠距支撐複核與使用者裁決；複審 P2 補逐筆組成（只有 A 送出 174、只有 B 送出 36）與 36 筆清單，P3 補交接封存的暖身範圍；第二輪複審 P3：第九節解除條件與 `issue.md` 的複核範圍同步加上 36 筆 |
 | v1.3（F） | 2026-12-03 | 第九節記 F（通過，維持 A）與 14:24 的一般部署；`daily_close` 對 `5490` 用前一日 K 棒再送一次訊號，對照換版前確認是既有行為 |

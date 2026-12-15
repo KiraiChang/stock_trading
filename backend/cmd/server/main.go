@@ -36,6 +36,41 @@ import (
 //	docker compose … run --rm --no-deps backend ./trading-backend -check-config
 var checkConfigFlag = flag.Bool("check-config", false, "只檢查設定契約後結束（不連 DB）")
 
+// productionDedupPolicy：production 的盤中 1 分 K SUPPORT_BOUNCE 用哪條去重規則。
+// I-140 計畫書 v1.4 第十一節：2026-12-15 使用者裁決採用 B（同一檔 15 分鐘，⛔ 不比對支撐價位）；
+// 其他類型與日 K 一律 A。⛔ 不開環境變數（計畫書 3.1）。退回 A 要改這裡，並同步改 main_dedup_test.go。
+const productionDedupPolicy = signal.DedupIntradayBounceBySymbol
+
+// newSignalEngine 建立服務唯一的訊號引擎（排程與手動端點共用），並在任何評估之前套用 productionDedupPolicy。
+// main 只能經由它建立引擎（main_dedup_test.go 讀 AST 守住）；啟動 log 是上版後確認規則生效的依據。
+func newSignalEngine(
+	candleRepo store.CandleRepo,
+	signalRepo store.SignalRepo,
+	rdb *store.RedisClient,
+	indEngine *indicator.Engine,
+	chipScoreRepo store.ChipScoreRepo,
+	log *zap.Logger,
+) *signal.Engine {
+	e := signal.NewEngine(candleRepo, signalRepo, rdb, indEngine, chipScoreRepo, log)
+	e.SetDedupPolicy(productionDedupPolicy)
+	log.Info("signal dedup policy",
+		zap.String("intraday_support_bounce", dedupPolicyName(productionDedupPolicy)),
+		zap.String("others", "A"))
+	return e
+}
+
+// dedupPolicyName 給啟動 log 用。
+func dedupPolicyName(p signal.DedupPolicy) string {
+	switch p {
+	case signal.DedupPriceKey:
+		return "A"
+	case signal.DedupIntradayBounceBySymbol:
+		return "B"
+	default:
+		return "unknown"
+	}
+}
+
 func main() {
 	flag.Parse()
 	if *checkConfigFlag {
@@ -170,7 +205,7 @@ func main() {
 
 	// Engines
 	indEngine := indicator.NewEngine(candleRepo, indicatorRepo, rdb, log)
-	sigEngine := signal.NewEngine(candleRepo, signalRepo, rdb, indEngine, chipScoreRepo, log)
+	sigEngine := newSignalEngine(candleRepo, signalRepo, rdb, indEngine, chipScoreRepo, log)
 
 	// Backtest manager
 	btManager := backtest.NewManager(backtestRepo, cfg.Python.ServiceURL, cfg.Backtest.MaxSymbols, log)
